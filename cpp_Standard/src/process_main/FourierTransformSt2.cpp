@@ -25,7 +25,7 @@ namespace FourierTransformSt2 {
 // ==========================================
 // Function: Transform one chip's source stamps into Fourier-space products
 // Method: Gate on the Stage-1 norm, require the Stage-3 catalog and header, keep
-//         source-only smooth-2 diagnostics, and publish through checked writers.
+//         batched real FFTs, central smooth-2 SNR, and checked output writers.
 // ==========================================
 static void chipProcessFourierTSt2(
     const std::string& imageFile, const std::string& dirOutput,
@@ -134,53 +134,60 @@ static void chipProcessFourierTSt2(
         static_cast<std::size_t>(ns) * static_cast<std::size_t>(ns);
     std::vector<float> power_coll(
         static_cast<std::size_t>(nsource) * stamp_size, 0.0f);
-    std::vector<float> source(stamp_size);
-    std::vector<float> noise_product(stamp_size);
+    std::vector<float> source_power_batch;
+    std::vector<float> noise_power_batch;
+    std::vector<double> center_power_batch;
     std::vector<float> source_p(stamp_size);
     std::vector<float> raw_source_p(stamp_size);
     std::vector<float> noise_p(stamp_size);
 
-    for (int i = 0; i < nsource; ++i) {
-        if (bad_source_para[i]) {
-            continue;
+    for (std::size_t first = 0; first < static_cast<std::size_t>(nsource);
+         first += ImageProcessing::power_fft_batch_size) {
+        const int count = static_cast<int>(std::min(
+            static_cast<std::size_t>(ImageProcessing::power_fft_batch_size),
+            static_cast<std::size_t>(nsource) - first));
+        ImageProcessing::getPowerBatch(
+            ns, ns, source_coll, first, count, source_power_batch, &center_power_batch);
+        const float* prepared_noise = noise_coll.data() + first * stamp_size;
+        if constexpr (LensingConfig::NstampType != 3) {
+            ImageProcessing::getPowerBatch(
+                ns, ns, noise_coll, first, count, noise_power_batch);
+            prepared_noise = noise_power_batch.data();
         }
 
-        const std::size_t offset = static_cast<std::size_t>(i) * stamp_size;
-        std::copy_n(source_coll.data() + offset, stamp_size, source.data());
-        std::copy_n(
-            noise_coll.data() + offset, stamp_size, noise_product.data());
-        double pc = 0.0;
-
-        // SNR retains the main-branch source-only smooth-2 definition.
-        ImageProcessing::getPower(ns, ns, source, raw_source_p, 0, pc);
-        source_p = raw_source_p;
-        ImageProcessing::smoothImage55HoleLn(ns, ns, source_p, &smoothing_weights);
-
-        int ns_2 = LensingConfig::ns_2;
-        float cen_val = source_p[ns_2 * ns + ns_2];
-        source_para[i][10] = std::sqrt(std::max(static_cast<float>(pc), cen_val));
-        source_para[i][11] = source_para[i][10] / source_para[i][3] * ns;
-        for (int j = 0; j <= LensingConfig::iSNR_F; ++j) {
-            if (!std::isfinite(source_para[i][j])) {
-                std::fill(source_para[i].begin(), source_para[i].end(), -99999.0f);
-                bad_source_para[i] = true;
-                break;
+        for (int local = 0; local < count; ++local) {
+            const int i = static_cast<int>(first) + local;
+            if (bad_source_para[i]) continue;
+            const std::size_t batch_offset = static_cast<std::size_t>(local) * stamp_size;
+            const std::size_t output_offset = (first + local) * stamp_size;
+            std::copy_n(source_power_batch.data() + batch_offset,
+                        stamp_size, raw_source_p.data());
+            const float center = ImageProcessing::logSmoothedPowerCenter(
+                ns, ns, raw_source_p, &smoothing_weights);
+            const float pc = static_cast<float>(center_power_batch[local]);
+            source_para[i][10] = std::sqrt(std::max(pc, center));
+            source_para[i][11] = source_para[i][10] / source_para[i][3] * ns;
+            for (int j = 0; j <= LensingConfig::iSNR_F; ++j) {
+                if (!std::isfinite(source_para[i][j])) {
+                    std::fill(source_para[i].begin(), source_para[i].end(), -99999.0f);
+                    bad_source_para[i] = true;
+                    break;
+                }
             }
-        }
-        if (bad_source_para[i]) {
-            continue;
-        }
+            if (bad_source_para[i]) continue;
 
-        if (!ImageProcessing::prepareNoisePower(
-                ns, noise_product, LensingConfig::NstampType, noise_p)) {
-            MPIFailure::abortWorld("prepare source noise power", noise_fits);
+            std::copy_n(prepared_noise + batch_offset, stamp_size, noise_p.data());
+            if (!std::all_of(noise_p.begin(), noise_p.end(),
+                             [](float value) { return std::isfinite(value); })) {
+                MPIFailure::abortWorld("prepare source noise power", noise_fits);
+            }
+            if (!ImageProcessing::correctPower(
+                    ns, raw_source_p, noise_p, lensing.gal_smooth,
+                    source_p, &smoothing_weights)) {
+                MPIFailure::abortWorld("build corrected source power", noise_fits);
+            }
+            std::copy_n(source_p.data(), stamp_size, power_coll.data() + output_offset);
         }
-        if (!ImageProcessing::correctPower(
-                ns, raw_source_p, noise_p, lensing.gal_smooth, source_p, &smoothing_weights)) {
-            MPIFailure::abortWorld("build corrected source power", noise_fits);
-        }
-
-        std::copy_n(source_p.data(), stamp_size, power_coll.data() + offset);
     }
 
     MainIO::OutputFile fout(info_filename);
@@ -203,16 +210,17 @@ static void chipProcessFourierTSt2(
 
 // ==========================================
 // Function: Preserve standalone chip-level galaxy FFT processing
-// Method: Own weights for this call and delegate to the shared chip worker.
+// Method: Own weights and indices for this call and delegate to the chip worker.
 // ==========================================
 void chipProcessFourierTSt2(const std::string& imageFile, const std::string& dirOutput) {
-    const ImageProcessing::HoleSmoothingWeights smoothing_weights;
+    const ImageProcessing::HoleSmoothingWeights smoothing_weights(
+        LensingConfig::ns, LensingConfig::ns);
     chipProcessFourierTSt2(imageFile, dirOutput, smoothing_weights);
 }
 
 // ==========================================
 // Function: Run the Stage-6 galaxy FFT for one exposure
-// Method: Prepare smoothing weights once for this exposure and share them
+// Method: Prepare smoothing weights and indices once per exposure and share them
 //         across its serial chip processing.
 // ==========================================
 void procFourierTSt2(int iexpo) {
@@ -220,7 +228,8 @@ void procFourierTSt2(int iexpo) {
         std::cerr << "Error: invalid iexpo index: " << iexpo << std::endl;
         return;
     }
-    const ImageProcessing::HoleSmoothingWeights smoothing_weights;
+    const ImageProcessing::HoleSmoothingWeights smoothing_weights(
+        LensingConfig::ns, LensingConfig::ns);
     std::string expo_file_path = ProcessMain::state.exposure_files[iexpo - 1];
     std::vector<std::string> image_files;
     std::string dir_output;

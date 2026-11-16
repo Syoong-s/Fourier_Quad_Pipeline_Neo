@@ -7,6 +7,7 @@
 #include <cmath>
 #include <complex>
 #include <memory>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <vector>
@@ -16,11 +17,20 @@
 
 namespace ImageProcessing {
 
-    // ==========================================
-    // Function: Convert F77 stamp(x,y) coordinates to C++ row-major storage
-    // Method: Preserve F77 first-dimension-is-x semantics in vectors stored as y*n+x.
-    // ==========================================
     namespace {
+        // ==========================================
+        // Function: Resolve one periodic image coordinate
+        // Method: Normalize a signed remainder into the positive grid extent.
+        // ==========================================
+        int periodicIndex(std::int64_t coordinate, int extent) {
+            const int remainder = static_cast<int>(coordinate % extent);
+            return remainder < 0 ? remainder + extent : remainder;
+        }
+
+        // ==========================================
+        // Function: Convert F77 stamp(x,y) coordinates to C++ row-major storage
+        // Method: Preserve the first-dimension x convention in y*n+x vectors.
+        // ==========================================
         inline std::size_t stampIndex(int x, int y, int n) {
             return static_cast<std::size_t>(y) * n + x;
         }
@@ -205,6 +215,168 @@ namespace ImageProcessing {
                 workspace = std::make_unique<ComplexFFTWorkspace>(nx, ny, direction);
             }
             return *workspace;
+        }
+
+        // ==========================================
+        // Class: Own an aligned batch of real-to-complex Fourier transforms
+        // Method: Retain one FFTW plan and half spectra, then reconstruct each
+        //         full shifted power image with the original float operations.
+        // ==========================================
+        class RealPowerFFTWorkspace {
+        public:
+            // ==========================================
+            // Function: Prepare one fixed-shape real FFT batch
+            // Method: Allocate independent input/output buffers and bind the
+            //         exact batch length so a partial batch performs useful work.
+            // ==========================================
+            RealPowerFFTWorkspace(int nx, int ny, int count)
+                : nx_(nx), ny_(ny), count_(count), half_width_(nx / 2 + 1),
+                  elements_(static_cast<std::size_t>(nx) * ny),
+                  spectrum_elements_(static_cast<std::size_t>(half_width_) * ny),
+                  shifted_x_(nx), shifted_y_(ny) {
+                if (elements_ > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+                    throw std::invalid_argument("real FFT stamp exceeds FFTW batch stride range");
+                }
+                input_.reset(fftwf_alloc_real(elements_ * count_));
+                spectrum_.reset(reinterpret_cast<std::complex<float>*>(
+                    fftwf_alloc_complex(spectrum_elements_ * count_)));
+                if (!input_ || !spectrum_) throw std::bad_alloc();
+                std::uninitialized_default_construct_n(spectrum_.get(), spectrum_elements_ * count_);
+                const int dimensions[2] = {ny_, nx_};
+                plan_ = fftwf_plan_many_dft_r2c(
+                    2, dimensions, count_, input_.get(), nullptr,
+                    1, static_cast<int>(elements_),
+                    reinterpret_cast<fftwf_complex*>(spectrum_.get()), nullptr,
+                    1, static_cast<int>(spectrum_elements_), FFTW_ESTIMATE);
+                if (plan_ == nullptr) {
+                    std::destroy_n(spectrum_.get(), spectrum_elements_ * count_);
+                    throw std::runtime_error("cannot create real FFT batch plan");
+                }
+                for (int x = 0; x < nx_; ++x) {
+                    shifted_x_[x] = periodicIndex(static_cast<std::int64_t>(x) + nx_ / 2, nx_);
+                }
+                for (int y = 0; y < ny_; ++y) {
+                    shifted_y_[y] = periodicIndex(static_cast<std::int64_t>(y) + ny_ / 2, ny_);
+                }
+            }
+
+            // ==========================================
+            // Function: Release the batch plan before its bound buffers
+            // Method: Let the FFTW buffer owners complete cleanup after the plan.
+            // ==========================================
+            ~RealPowerFFTWorkspace() {
+                if (plan_ != nullptr) fftwf_destroy_plan(plan_);
+                std::destroy_n(spectrum_.get(), spectrum_elements_ * count_);
+            }
+
+            RealPowerFFTWorkspace(const RealPowerFFTWorkspace&) = delete;
+            RealPowerFFTWorkspace& operator=(const RealPowerFFTWorkspace&) = delete;
+
+            // ==========================================
+            // Function: Check the geometry and exact transform count
+            // Method: Reuse a plan only for its original FFTW layout.
+            // ==========================================
+            bool matches(int nx, int ny, int count) const {
+                return nx == nx_ && ny == ny_ && count == count_;
+            }
+
+            // ==========================================
+            // Function: Transform a complete contiguous real batch
+            // Method: Copy before output resizing so caller input/output aliasing
+            //         remains safe, execute the independent FFTs, and normalize
+            //         persistent complex objects before magnitude evaluation.
+            // ==========================================
+            void transform(const float* maps) {
+                std::copy_n(maps, elements_ * count_, input_.get());
+                fftwf_execute(plan_);
+                const float norm = 1.0f / static_cast<float>(elements_);
+                for (std::size_t index = 0; index < spectrum_elements_ * count_; ++index) {
+                    spectrum_.get()[index] *= norm;
+                }
+            }
+
+            // ==========================================
+            // Function: Reconstruct normalized full-grid shifted power
+            // Method: Normalize real/imaginary components before magnitude and
+            //         squaring, and mirror only omitted Hermitian coefficients.
+            // ==========================================
+            void writePower(float* output, double* center_power) const {
+                for (int stamp = 0; stamp < count_; ++stamp) {
+                    float* power = output + static_cast<std::size_t>(stamp) * elements_;
+                    const auto* spectrum = spectrum_.get()
+                        + static_cast<std::size_t>(stamp) * spectrum_elements_;
+                    for (int y = 0; y < ny_; ++y) {
+                        const std::size_t row = static_cast<std::size_t>(shifted_y_[y]) * nx_;
+                        const int mirror_y = y == 0 ? 0 : ny_ - y;
+                        const std::size_t mirror_row =
+                            static_cast<std::size_t>(shifted_y_[mirror_y]) * nx_;
+                        for (int x = 0; x < half_width_; ++x) {
+                            const std::size_t index = static_cast<std::size_t>(y) * half_width_ + x;
+                            const float magnitude = std::abs(spectrum[index]);
+                            const float squared = magnitude * magnitude;
+                            power[row + shifted_x_[x]] = squared;
+                            if (x > 0 && x != nx_ - x) {
+                                power[mirror_row + shifted_x_[nx_ - x]] = squared;
+                            }
+                        }
+                    }
+                    if (center_power != nullptr) {
+                        center_power[stamp] = power[static_cast<std::size_t>(ny_ / 2) * nx_ + nx_ / 2];
+                    }
+                }
+            }
+
+        private:
+            int nx_;
+            int ny_;
+            int count_;
+            int half_width_;
+            std::size_t elements_;
+            std::size_t spectrum_elements_;
+            std::vector<int> shifted_x_;
+            std::vector<int> shifted_y_;
+            std::unique_ptr<float, decltype(&fftwf_free)> input_{nullptr, &fftwf_free};
+            std::unique_ptr<std::complex<float>, decltype(&fftwf_free)> spectrum_{nullptr, &fftwf_free};
+            fftwf_plan plan_ = nullptr;
+        };
+
+        // ==========================================
+        // Function: Reuse single, full, and partial real FFT batch workspaces
+        // Method: Keep bounded per-thread plan slots so CCD tails preserve the
+        //         full-batch plan and standalone transforms retain their plan.
+        // ==========================================
+        RealPowerFFTWorkspace& realPowerFFTWorkspace(int nx, int ny, int count) {
+            thread_local std::unique_ptr<RealPowerFFTWorkspace> single;
+            thread_local std::unique_ptr<RealPowerFFTWorkspace> full;
+            thread_local std::unique_ptr<RealPowerFFTWorkspace> partial;
+            auto& workspace = count == 1 ? single
+                : count == power_fft_batch_size ? full : partial;
+            if (!workspace || !workspace->matches(nx, ny, count)) {
+                workspace = std::make_unique<RealPowerFFTWorkspace>(nx, ny, count);
+            }
+            return *workspace;
+        }
+
+        // ==========================================
+        // Function: Derive the signed-safe logarithmic smoothing offset
+        // Method: Validate every input pixel and retain the established extrema,
+        //         scale floor, and double-precision offset arithmetic.
+        // ==========================================
+        bool logarithmicPowerOffset(const std::vector<float>& map, double& offset) {
+            if (map.empty()) return false;
+            double minimum = static_cast<double>(map.front());
+            double maximum = minimum;
+            for (float value : map) {
+                if (!std::isfinite(value)) return false;
+                minimum = std::min(minimum, static_cast<double>(value));
+                maximum = std::max(maximum, static_cast<double>(value));
+            }
+            const double span = maximum - minimum;
+            const double scale = std::max({std::abs(minimum), std::abs(maximum), span, 1.0e-20});
+            const double legacy_offset = 1.0e-4 * span;
+            const double epsilon = 1.0e-4 * scale;
+            offset = std::max(legacy_offset, -minimum + epsilon);
+            return true;
         }
     }
 
@@ -1023,11 +1195,11 @@ namespace ImageProcessing {
     }
 
     // ==========================================
-    // Function: Precompute the center prediction for each hole position
-    // Method: Keep the original sample ordering and pivoted QR, then retain
-    //         its linear response to each valid neighborhood sample.
+    // Function: Prepare hole weights and optional fixed-grid neighborhoods
+    // Method: Preserve the pivoted QR responses and resolve each pixel's
+    //         periodic samples in the original x/y ordering once per grid.
     // ==========================================
-    HoleSmoothingWeights::HoleSmoothingWeights() {
+    HoleSmoothingWeights::HoleSmoothingWeights(int width, int height) : nx(width), ny(height) {
         for (int xh = -2; xh <= 2; ++xh) {
             for (int yh = -2; yh <= 2; ++yh) {
                 auto& kernel = kernels[(xh + 2) * 5 + yh + 2];
@@ -1050,21 +1222,64 @@ namespace ImageProcessing {
                     kernel.weights[sample] = response(0, sample);
             }
         }
+        if (nx == 0 && ny == 0) return;
+        const std::size_t elements = static_cast<std::size_t>(nx) * ny;
+        if (nx <= 0 || ny <= 0
+            || elements > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+            throw std::invalid_argument("invalid smoothing neighborhood dimensions");
+        }
+        sample_indices.resize(elements);
+        kernel_indices.resize(elements);
+        for (int y = 0; y < ny; ++y) {
+            for (int x = 0; x < nx; ++x) {
+                int xh = nx / 2 - x;
+                int yh = ny / 2 - y;
+                if (std::abs(xh) > 2 || std::abs(yh) > 2) xh = yh = 2;
+                const int key = (xh + 2) * 5 + yh + 2;
+                const int pixel = y * nx + x;
+                kernel_indices[pixel] = static_cast<unsigned char>(key);
+                const auto& kernel = kernels[key];
+                for (int sample = 0; sample < kernel.count; ++sample) {
+                    const int dx = kernel.indices[sample] / 5 - 2;
+                    const int dy = kernel.indices[sample] % 5 - 2;
+                    const int map_x = periodicIndex(static_cast<std::int64_t>(x) + dx, nx);
+                    const int map_y = periodicIndex(static_cast<std::int64_t>(y) + dy, ny);
+                    sample_indices[pixel][sample] = map_y * nx + map_x;
+                }
+            }
+        }
     }
 
     // ==========================================
     // Function: Smooth a periodic image while excluding a local hole
-    // Method: Reuse exposure-owned weights and preserve F77 (x,y) sample
-    //         ordering. Standalone callers prepare weights for this call.
+    // Method: Reuse exposure-owned weights and periodic sample indices while
+    //         retaining the original double dot-product order at every pixel.
     // ==========================================
     void smoothImage55Hole(int nx, int ny, std::vector<float>& map,
                            const HoleSmoothingWeights* weights) {
+        if (nx == 0 || ny == 0) {
+            map.clear();
+            return;
+        }
         std::optional<HoleSmoothingWeights> local_weights;
         if (weights == nullptr) {
-            local_weights.emplace();
+            local_weights.emplace(nx, ny);
             weights = &*local_weights;
         }
         std::vector<float> temp(nx * ny, 0.0f);
+        if (weights->nx == nx && weights->ny == ny) {
+            for (std::size_t pixel = 0; pixel < temp.size(); ++pixel) {
+                const auto& kernel = weights->kernels[weights->kernel_indices[pixel]];
+                double value = 0.0;
+                for (int sample = 0; sample < kernel.count; ++sample) {
+                    value += kernel.weights[sample]
+                        * map[weights->sample_indices[pixel][sample]];
+                }
+                temp[pixel] = static_cast<float>(value);
+            }
+            map = std::move(temp);
+            return;
+        }
         int cx = nx / 2;
         int cy = ny / 2;
         std::array<float, 25> f;
@@ -1073,8 +1288,8 @@ namespace ImageProcessing {
             for (int j = 0; j < ny; ++j) {
                 for (int u = -2; u <= 2; ++u) {
                     for (int v = -2; v <= 2; ++v) {
-                        int map_i = (i + u + nx) % nx;
-                        int map_j = (j + v + ny) % ny;
+                        int map_i = periodicIndex(static_cast<std::int64_t>(i) + u, nx);
+                        int map_j = periodicIndex(static_cast<std::int64_t>(j) + v, ny);
                         f[(u + 2) * 5 + (v + 2)] = map[map_j * nx + map_i];
                     }
                 }
@@ -1099,8 +1314,8 @@ namespace ImageProcessing {
 
     // ==========================================
     // Function: Smooth a signed power map in logarithmic space
-    // Method: Add the smallest scale-aware offset that makes every log argument positive, smooth
-    //         a temporary log map, and commit only a fully finite inverse transform.
+    // Method: Use the shared signed-safe offset, smooth a temporary log map,
+    //         and commit after the original inverse-transform validation.
     // ==========================================
     void smoothImage55HoleLn(int nx, int ny, std::vector<float>& map,
                              const HoleSmoothingWeights* weights) {
@@ -1110,20 +1325,8 @@ namespace ImageProcessing {
             return;
         }
 
-        double minimum = static_cast<double>(map.front());
-        double maximum = minimum;
-        for (float value : map) {
-            if (!std::isfinite(value)) return;
-            minimum = std::min(minimum, static_cast<double>(value));
-            maximum = std::max(maximum, static_cast<double>(value));
-        }
-
-        const double span = maximum - minimum;
-        const double scale = std::max({std::abs(minimum), std::abs(maximum),
-                                       span, 1.0e-20});
-        const double legacyOffset = 1.0e-4 * span;
-        const double epsilon = 1.0e-4 * scale;
-        const double offset = std::max(legacyOffset, -minimum + epsilon);
+        double offset = 0.0;
+        if (!logarithmicPowerOffset(map, offset)) return;
 
         std::vector<float> transformed(map.size(), 0.0f);
         for (std::size_t i = 0; i < map.size(); ++i) {
@@ -1142,6 +1345,49 @@ namespace ImageProcessing {
             value = static_cast<float>(restored);
         }
         map = std::move(transformed);
+    }
+
+    // ==========================================
+    // Function: Evaluate the logarithmically smoothed central power pixel
+    // Method: Validate the complete input and retain the offset, float log
+    //         storage, double dot product, float prediction, and inverse order.
+    //         Fixed QR kernels have L1 norm below two, so finite float inputs
+    //         keep every smoothed log within the finite double-exp range.
+    // ==========================================
+    float logSmoothedPowerCenter(int nx, int ny, const std::vector<float>& map,
+                                 const HoleSmoothingWeights* weights) {
+        if (nx <= 0 || ny <= 0
+            || map.size() != static_cast<std::size_t>(nx) * ny) {
+            return std::numeric_limits<float>::quiet_NaN();
+        }
+        const std::size_t center = static_cast<std::size_t>(ny / 2) * nx + nx / 2;
+        double offset = 0.0;
+        if (!logarithmicPowerOffset(map, offset)) return map[center];
+        std::optional<HoleSmoothingWeights> local_weights;
+        if (weights == nullptr) {
+            local_weights.emplace();
+            weights = &*local_weights;
+        }
+        const auto& kernel = weights->kernels[12];
+        const bool prepared = weights->nx == nx && weights->ny == ny;
+        double value = 0.0;
+        for (int sample = 0; sample < kernel.count; ++sample) {
+            std::size_t index;
+            if (prepared) {
+                index = static_cast<std::size_t>(weights->sample_indices[center][sample]);
+            } else {
+                const int dx = kernel.indices[sample] / 5 - 2;
+                const int dy = kernel.indices[sample] % 5 - 2;
+                const int x = periodicIndex(static_cast<std::int64_t>(nx / 2) + dx, nx);
+                const int y = periodicIndex(static_cast<std::int64_t>(ny / 2) + dy, ny);
+                index = static_cast<std::size_t>(y) * nx + x;
+            }
+            const float logged = static_cast<float>(
+                std::log(static_cast<double>(map[index]) + offset));
+            value += kernel.weights[sample] * logged;
+        }
+        const float prediction = static_cast<float>(value);
+        return static_cast<float>(std::exp(static_cast<double>(prediction)) - offset);
     }
 
     // ==========================================
@@ -1525,6 +1771,37 @@ namespace ImageProcessing {
         } else if (smooth == 2) {
             smoothImage55HoleLn(n1, n2, power);
         }
+    }
+
+    // ==========================================
+    // Function: Transform a contiguous real-stamp range to full shifted power
+    // Method: Validate the input range, execute a retained r2c batch plan, and
+    //         reconstruct normalized full images with optional DC outputs.
+    // ==========================================
+    void getPowerBatch(int nx, int ny, const std::vector<float>& maps,
+                       std::size_t first_stamp, int stamp_count,
+                       std::vector<float>& power,
+                       std::vector<double>* center_power) {
+        if (nx <= 0 || ny <= 0 || stamp_count < 0) {
+            throw std::invalid_argument("invalid real FFT batch dimensions");
+        }
+        const std::size_t elements = static_cast<std::size_t>(nx) * ny;
+        const std::size_t available = maps.size() / elements;
+        if (first_stamp > available
+            || static_cast<std::size_t>(stamp_count) > available - first_stamp) {
+            throw std::invalid_argument("real FFT batch exceeds its input range");
+        }
+        if (stamp_count == 0) {
+            power.clear();
+            if (center_power != nullptr) center_power->clear();
+            return;
+        }
+        auto& workspace = realPowerFFTWorkspace(nx, ny, stamp_count);
+        workspace.transform(maps.data() + first_stamp * elements);
+        if (center_power != nullptr) center_power->reserve(stamp_count);
+        power.resize(elements * stamp_count);
+        if (center_power != nullptr) center_power->resize(stamp_count);
+        workspace.writePower(power.data(), center_power == nullptr ? nullptr : center_power->data());
     }
 
     // ==========================================

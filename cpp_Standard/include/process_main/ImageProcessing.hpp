@@ -5,6 +5,7 @@
 #include <array>
 #include <complex>
 #include <functional>
+#include <cstddef>
 
 namespace ImageProcessing {
     // Source detection & masking
@@ -57,12 +58,17 @@ namespace ImageProcessing {
         };
 
         std::array<Kernel, 25> kernels{};
+        int nx = 0;
+        int ny = 0;
+        std::vector<std::array<int, 21>> sample_indices;
+        std::vector<unsigned char> kernel_indices;
 
         // ==========================================
-        // Function: Precompute the center prediction for each hole position
-        // Method: Solve unit RHS columns through the existing pivoted QR model.
+        // Function: Prepare hole weights and optional fixed-grid neighborhoods
+        // Method: Solve the pivoted QR responses and retain periodic sample
+        //         indices when positive grid dimensions are supplied.
         // ==========================================
-        HoleSmoothingWeights();
+        explicit HoleSmoothingWeights(int nx = 0, int ny = 0);
     };
 
     // Image smoothing with holes (excludes central pixel)
@@ -71,6 +77,14 @@ namespace ImageProcessing {
                            const HoleSmoothingWeights* weights = nullptr);
     void smoothImage55HoleLn(int nx, int ny, std::vector<float>& map,
                              const HoleSmoothingWeights* weights = nullptr);
+
+    // ==========================================
+    // Function: Evaluate the logarithmically smoothed central power pixel
+    // Method: Preserve the global offset and float intermediates while
+    //         evaluating the center's original hole kernel.
+    // ==========================================
+    float logSmoothedPowerCenter(int nx, int ny, const std::vector<float>& map,
+                                 const HoleSmoothingWeights* weights = nullptr);
 
     // Power spectrum utilities
     void subtractNoisePower(int n, std::vector<float>& sourcePower,
@@ -111,6 +125,19 @@ namespace ImageProcessing {
     // 2D FFT wrappers using FFTW3
     void FFT2D(int n1, int n2, std::vector<std::complex<float>>& arr, int direction);
     void getPower(int n1, int n2, const std::vector<float>& map, std::vector<float>& power, int smooth, double& pc);
+
+    // Bound the Stage-4/6 temporary power arrays to one batch of stamps.
+    inline constexpr int power_fft_batch_size = 64;
+
+    // ==========================================
+    // Function: Transform a contiguous range of real stamps to shifted power
+    // Method: Reuse an aligned batched r2c plan, reconstruct the full grid,
+    //         and optionally return each normalized DC power.
+    // ==========================================
+    void getPowerBatch(int nx, int ny, const std::vector<float>& maps,
+                       std::size_t first_stamp, int stamp_count,
+                       std::vector<float>& power,
+                       std::vector<double>* center_power = nullptr);
 
     // Drawing utilities for diagnostic shape catalogs
     void drawDot(int nx, int ny, std::vector<float>& map, double x, double y, double intensity, double thickness);

@@ -13,6 +13,7 @@
 #include <string>
 #include <fstream>
 #include <algorithm>
+#include <cmath>
 
 
 namespace FourierTransformSt1 {
@@ -23,7 +24,7 @@ namespace FourierTransformSt1 {
 
     // ==========================================
     // Function: Run the Stage-4 star FFT for one exposure
-    // Method: Prepare smoothing weights once for this exposure and share them
+    // Method: Prepare smoothing weights and indices once per exposure and share them
     //         across its serial chip processing.
     // ==========================================
     void procFourierTSt1(int iexpo) {
@@ -31,7 +32,8 @@ namespace FourierTransformSt1 {
             std::cerr << "Error: invalid iexpo index: " << iexpo << std::endl;
             return;
         }
-        const ImageProcessing::HoleSmoothingWeights smoothing_weights;
+        const ImageProcessing::HoleSmoothingWeights smoothing_weights(
+            LensingConfig::ns, LensingConfig::ns);
         std::string expo_file_path = ProcessMain::state.exposure_files[iexpo - 1];
         std::vector<std::string> image_files;
         std::string dir_output;
@@ -45,7 +47,7 @@ namespace FourierTransformSt1 {
     // ==========================================
     // Function: Transform one chip's star-candidate stamps to Fourier power
     // Method: Gate on the Stage-1 norm, require the Stage-3 candidate catalog and
-    //         header, then build and regularize the shared corrected-power path.
+    //         header, batch real FFTs, then correct and regularize each star power.
     // ==========================================
     static void chipProcessFourierTSt1(
         const std::string& imageFile, const std::string& dirOutput,
@@ -127,36 +129,45 @@ namespace FourierTransformSt1 {
                 static_cast<std::size_t>(ns) * static_cast<std::size_t>(ns);
             std::vector<float> power_coll(
                 static_cast<std::size_t>(nsource) * stamp_size, 0.0f);
-            std::vector<float> source(stamp_size);
-            std::vector<float> noise_product(stamp_size);
+            std::vector<float> source_power_batch;
+            std::vector<float> noise_power_batch;
             std::vector<float> source_p(stamp_size);
             std::vector<float> noise_p(stamp_size);
 
-            for (int i = 0; i < nsource; ++i) {
-                const std::size_t offset = static_cast<std::size_t>(i) * stamp_size;
-                std::copy_n(source_coll.data() + offset, stamp_size, source.data());
-                std::copy_n(
-                    noise_coll.data() + offset, stamp_size, noise_product.data());
-                double source_pc = 0.0;
-
-                if (!ImageProcessing::prepareNoisePower(
-                        ns, noise_product, LensingConfig::NstampType, noise_p)) {
-                    MPIFailure::abortWorld(
-                        "prepare star-candidate noise power",
-                        filename_star_can_noise);
+            for (std::size_t first = 0; first < static_cast<std::size_t>(nsource);
+                 first += ImageProcessing::power_fft_batch_size) {
+                const int count = static_cast<int>(std::min(
+                    static_cast<std::size_t>(ImageProcessing::power_fft_batch_size),
+                    static_cast<std::size_t>(nsource) - first));
+                ImageProcessing::getPowerBatch(
+                    ns, ns, source_coll, first, count, source_power_batch);
+                const float* prepared_noise = noise_coll.data() + first * stamp_size;
+                if constexpr (LensingConfig::NstampType != 3) {
+                    ImageProcessing::getPowerBatch(
+                        ns, ns, noise_coll, first, count, noise_power_batch);
+                    prepared_noise = noise_power_batch.data();
                 }
-                if (!ImageProcessing::buildCorrectedPower(
-                        ns, ns, source, noise_p, lensing.star_smooth,
-                        source_p, source_pc, &smoothing_weights)) {
-                    MPIFailure::abortWorld(
-                        "build corrected star-candidate power",
-                        filename_star_can_noise);
-                }
-                ImageProcessing::regularizePower(ns, ns, source_p,
-                                                 lensing.star_smooth);
 
-                std::copy_n(source_p.data(), stamp_size,
-                            power_coll.data() + offset);
+                for (int local = 0; local < count; ++local) {
+                    const std::size_t batch_offset = static_cast<std::size_t>(local) * stamp_size;
+                    const std::size_t output_offset = (first + local) * stamp_size;
+                    std::copy_n(source_power_batch.data() + batch_offset,
+                                stamp_size, source_p.data());
+                    std::copy_n(prepared_noise + batch_offset, stamp_size, noise_p.data());
+                    if (!std::all_of(noise_p.begin(), noise_p.end(),
+                                     [](float value) { return std::isfinite(value); })) {
+                        MPIFailure::abortWorld(
+                            "prepare star-candidate noise power", filename_star_can_noise);
+                    }
+                    if (!ImageProcessing::correctPower(
+                            ns, source_p, noise_p, lensing.star_smooth,
+                            source_p, &smoothing_weights)) {
+                        MPIFailure::abortWorld(
+                            "build corrected star-candidate power", filename_star_can_noise);
+                    }
+                    ImageProcessing::regularizePower(ns, ns, source_p, lensing.star_smooth);
+                    std::copy_n(source_p.data(), stamp_size, power_coll.data() + output_offset);
+                }
             }
 
             std::string filename_star_can_power = OutputLayout::chipPath(
@@ -167,11 +178,12 @@ namespace FourierTransformSt1 {
     }
     // ==========================================
     // Function: Preserve standalone chip-level star FFT processing
-    // Method: Own weights for this call and delegate to the shared chip worker.
+    // Method: Own weights and indices for this call and delegate to the chip worker.
     // ==========================================
     void chipProcessFourierTSt1(const std::string& imageFile,
                                 const std::string& dirOutput) {
-        const ImageProcessing::HoleSmoothingWeights smoothing_weights;
+        const ImageProcessing::HoleSmoothingWeights smoothing_weights(
+            LensingConfig::ns, LensingConfig::ns);
         chipProcessFourierTSt1(imageFile, dirOutput, smoothing_weights);
     }
 }
