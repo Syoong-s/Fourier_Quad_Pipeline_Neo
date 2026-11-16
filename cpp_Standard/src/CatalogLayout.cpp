@@ -264,12 +264,6 @@ bool resolveCatalogLayout(const RuntimeConfig& config,
     resolved.source.cos2 = resolved.source_base + LensingConfig::icos2;
     resolved.source.sin2 = resolved.source_base + LensingConfig::isin2;
     resolved.source.parity = resolved.source_base + LensingConfig::iparity;
-    resolved.source.galsizeT = resolved.source_base + LensingConfig::igalsizeT;
-    resolved.source.psfsizeT = resolved.source_base + LensingConfig::ipsfsizeT;
-    resolved.source.delta_chi2 =
-        resolved.source_base + LensingConfig::idelta_chi2;
-    resolved.source.orth_ext =
-        resolved.source_base + LensingConfig::iorth_ext;
     resolved.source.chi2 = resolved.source_base + LensingConfig::ichi2;
 
     if (resolved.expo != resolved.external_columns
@@ -287,8 +281,8 @@ bool resolveCatalogLayout(const RuntimeConfig& config,
 
 // ==========================================
 // Function: Resolve process_rearr's minimal runtime schema
-// Method: Reuse the external layout when enabled or derive the 31-field internal
-//         `[EXPO_NUM]+[CCD_NUM]+28 Stage-7 fields+Chi2` contract from fixed indices.
+// Method: Reuse the external layout when enabled or derive the 27-field internal
+//         `[EXPO_NUM]+[CCD_NUM]+24 Stage-7 fields+Chi2` contract from fixed indices.
 // ==========================================
 bool resolveRearrCatalogSchema(const RuntimeConfig& config,
                                const CatalogLayout* external_layout,

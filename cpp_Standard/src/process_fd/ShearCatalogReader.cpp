@@ -190,8 +190,6 @@ void ShearCatalogReader::readExposure(int iexpo, FDData& data,
             data.src_snr[idx] =
                 row[layout.source.h_flux]
                 / std::sqrt(row[layout.source.h_area]);
-            data.delta_chi2[idx] = row[layout.source.delta_chi2];
-            data.orth_ext[idx] = row[layout.source.orth_ext];
             data.rra[idx] = row[layout.source.ra];
             data.ddec[idx] = row[layout.source.dec];
 

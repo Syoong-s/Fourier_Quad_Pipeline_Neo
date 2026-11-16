@@ -1,7 +1,9 @@
 #include "CatalogLayout.hpp"
+#include "LensingConfig.hpp"
 #include "process_fd/FDMagnitudeSelector.hpp"
 #include "process_fd/ShearCatalogReader.hpp"
 #include "process_main/ExternalCatalogReader.hpp"
+#include "process_rearr/CatalogRearranger.hpp"
 
 #include <cstdio>
 #include <cmath>
@@ -81,7 +83,7 @@ void clearMagnitudeColumns(RuntimeConfig& options) {
 
 // ==========================================
 // Function: Verify the default pass-through schema
-// Method: Check the 18 + 2 + 29 contract and its terminal source field.
+// Method: Check the 18 + 2 + 25 contract and its terminal source field.
 // ==========================================
 void testDefaultLayout(int& failures) {
     RuntimeConfig options = makeDefaultRuntimeConfig();
@@ -95,11 +97,11 @@ void testDefaultLayout(int& failures) {
     expect(layout.ccd == 19, "default CCD index should be 19", failures);
     expect(layout.source_base == 20, "default source base should be 20",
            failures);
-    expect(layout.source_columns == 29,
-           "process_main suffix should contain 29 fields", failures);
-    expect(layout.all_columns == 49, "default row width should be 49", failures);
-    expect(layout.source.chi2 == 48, "default chi2 index should be 48", failures);
-    expect(PipelineCatalog::describeCatalogLayout(layout).find("all_columns=49")
+    expect(layout.source_columns == 25,
+           "process_main suffix should contain 25 fields", failures);
+    expect(layout.all_columns == 45, "default row width should be 45", failures);
+    expect(layout.source.chi2 == 44, "default chi2 index should be 44", failures);
+    expect(PipelineCatalog::describeCatalogLayout(layout).find("all_columns=45")
                != std::string::npos,
            "layout description should contain the total width", failures);
 }
@@ -129,8 +131,8 @@ void testCompactPassThroughLayout(int& failures) {
     expect(layout.expo == 8 && layout.ccd == 9 && layout.source_base == 10,
            "compact pass-through exposure/CCD/source offsets should be 8/9/10",
            failures);
-    expect(layout.all_columns == 39,
-           "compact pass-through row width should be 39", failures);
+    expect(layout.all_columns == 35,
+           "compact pass-through row width should be 35", failures);
     expect(layout.external.ra == 0 && layout.external.dec == 1
                && layout.external.mag_g == std::size_t{2}
                && layout.external.mag_r == std::size_t{3}
@@ -162,8 +164,8 @@ void testRequiredOnlyPassThroughLayout(int& failures) {
            failures);
     expect(layout.external_columns == 3 && layout.expo == 3
                && layout.ccd == 4 && layout.source_base == 5
-               && layout.all_columns == 34,
-           "required-only layout should derive 3 + 2 + 29 columns", failures);
+               && layout.all_columns == 30,
+           "required-only layout should derive 3 + 2 + 25 columns", failures);
     expect(!layout.external.mag_g.has_value()
                && !layout.external.mag_r.has_value()
                && !layout.external.mag_i.has_value()
@@ -193,8 +195,8 @@ void testOrderedProjection(int& failures) {
            failures);
     expect(layout.ccd == 9 && layout.source_base == 10,
            "ordered projection CCD/source offsets should be 9/10", failures);
-    expect(layout.all_columns == 39,
-           "ordered projection row width should be 39", failures);
+    expect(layout.all_columns == 35,
+           "ordered projection row width should be 35", failures);
     expect(layout.external.ra == 0 && layout.external.dec == 1
                && layout.external.zp == 7,
            "ordered projection should map RA/Dec/ZP to 0/1/7", failures);
@@ -245,7 +247,7 @@ void testExtraUnmodeledColumns(int& failures) {
     expect(PipelineCatalog::resolveCatalogLayout(options, layout, error),
            "projection with extra unmodeled columns should resolve: " + error,
            failures);
-    expect(layout.external_columns == 10 && layout.all_columns == 41,
+    expect(layout.external_columns == 10 && layout.all_columns == 37,
            "extra fields should affect width but require no layout members",
            failures);
     expect(layout.external.zp == 0 && layout.external.ra == 1
@@ -415,8 +417,8 @@ void testFdRowWidth(int& failures) {
     std::string error;
     expect(PipelineCatalog::resolveCatalogLayout(options, layout, error),
            "row-width test layout should resolve: " + error, failures);
-    expect(layout.all_columns == 39,
-           "eight-field FD row width should be 39", failures);
+    expect(layout.all_columns == 35,
+           "eight-field FD row width should be 35", failures);
 
     std::vector<float> values;
     expect(ShearCatalogReader::parseCatalogRow(
@@ -430,6 +432,48 @@ void testFdRowWidth(int& failures) {
     expect(!ShearCatalogReader::parseCatalogRow(
                numericRow(layout.all_columns + 1), layout.all_columns, values),
            "FD reader should reject a row with trailing columns", failures);
+}
+
+// ==========================================
+// Function: Verify compact source schemas through the rearrangement reader
+// Method: Resolve external and internal catalogs, retain sky offsets, and
+//         require the exact new row width for both forms.
+// ==========================================
+void testRearrRowWidth(int& failures) {
+    static_assert(LensingConfig::shear_cat_ncols == 24,
+                  "Stage 7 must publish 24 shear fields");
+    static_assert(LensingConfig::expo_cat_ncols == 25,
+                  "Stage 9 must append Chi2 as the 25th source field");
+    static_assert(LensingConfig::ichi2 == 24,
+                  "exposure Chi2 must immediately follow WCS parity");
+    RuntimeConfig options = makeDefaultRuntimeConfig();
+    PipelineCatalog::CatalogLayout layout;
+    std::string error;
+    expect(PipelineCatalog::resolveCatalogLayout(options, layout, error),
+           "rearr layout should resolve: " + error, failures);
+    for (int external : {0, 1}) {
+        options.lensing.ext_cat = external;
+        PipelineCatalog::RearrCatalogSchema schema;
+        expect(PipelineCatalog::resolveRearrCatalogSchema(
+                   options, external == 1 ? &layout : nullptr, schema, error),
+               "rearr schema should resolve: " + error, failures);
+        const std::size_t expected_columns = external == 1 ? 45U : 27U;
+        expect(schema.all_columns == expected_columns,
+               "rearr schema must track the compact source payload", failures);
+        const std::size_t expected_ra = external == 1
+            ? layout.external.ra : 2U + LensingConfig::ira;
+        const std::size_t expected_dec = external == 1
+            ? layout.external.dec : 2U + LensingConfig::idec;
+        expect(schema.ra_column == expected_ra && schema.dec_column == expected_dec,
+               "rearr sky columns must retain their resolved positions", failures);
+        std::vector<double> values;
+        expect(ProcessRearr::parseCatalogRow(
+                   numericRow(expected_columns), schema.all_columns, values, error),
+               "rearr reader should accept the compact row: " + error, failures);
+        expect(!ProcessRearr::parseCatalogRow(
+                   numericRow(expected_columns + 4), schema.all_columns, values, error),
+               "rearr reader should reject surplus source columns", failures);
+    }
 }
 
 }  // namespace
@@ -456,6 +500,7 @@ int main() {
     testFdMagnitudeSelection(failures);
     testSelectedMagnitudeReader(failures);
     testFdRowWidth(failures);
+    testRearrRowWidth(failures);
 
     if (failures != 0) {
         std::cerr << failures << " catalog-layout test(s) failed\n";

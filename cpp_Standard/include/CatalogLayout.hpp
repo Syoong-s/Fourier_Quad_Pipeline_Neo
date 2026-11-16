@@ -56,10 +56,6 @@ struct SourceFields {
     std::size_t cos2 = 0;
     std::size_t sin2 = 0;
     std::size_t parity = 0;
-    std::size_t galsizeT = 0;
-    std::size_t psfsizeT = 0;
-    std::size_t delta_chi2 = 0;
-    std::size_t orth_ext = 0;
     std::size_t chi2 = 0;
 };
 

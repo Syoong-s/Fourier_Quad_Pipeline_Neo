@@ -204,14 +204,6 @@ namespace LensingConfig {
 
     constexpr int gal_smooth = 0;  // Galaxy-stamp smoothing radius.
     constexpr int star_smooth = 2;  // Star-stamp smoothing radius.
-    constexpr int size_fit_rmax = 4;  // Maximum radius for curvature-size fitting.
-
-    // Point-source Fourier-power morphology statistics. The beta value is a
-    // single survey-wide template shape, not a per-source fitted parameter.
-    constexpr double point_stat_beta = 0.10;  // Fixed point-source template beta.
-    constexpr double point_stat_k_frac = 0.90;  // Fourier-radius fraction used by point statistics.
-    constexpr double point_stat_eps = 1.0e-20;  // Numerical denominator floor.
-    constexpr double point_stat_min_corr = 1.0e-6;  // Minimum accepted template correlation.
 
     constexpr double SNR_PSF = 100.0;  // Minimum PSF-star signal-to-noise ratio.
 
@@ -241,11 +233,7 @@ namespace LensingConfig {
     constexpr int icos2 = 22 - 1;  // Spin-2 cosine field index.
     constexpr int isin2 = 23 - 1;  // Spin-2 sine field index.
     constexpr int iparity = 24 - 1;  // WCS parity field index.
-    constexpr int igalsizeT = 25 - 1;  // Curvature galaxy-size field index.
-    constexpr int ipsfsizeT = 26 - 1;  // Curvature PSF-size field index.
-    constexpr int idelta_chi2 = 27 - 1;  // Point-template delta-chi-square field index.
-    constexpr int iorth_ext = 28 - 1;  // Orthogonal point-template extension field index.
-    constexpr int shear_cat_ncols = iorth_ext + 1;  // Stage-7 shear catalog width.
+    constexpr int shear_cat_ncols = iparity + 1;  // Stage-7 shear catalog width.
     constexpr int expo_cat_ncols = shear_cat_ncols + 1;  // Exposure catalog width including chi-square.
     constexpr int ichi2 = shear_cat_ncols;  // Exposure chi-square field index.
 

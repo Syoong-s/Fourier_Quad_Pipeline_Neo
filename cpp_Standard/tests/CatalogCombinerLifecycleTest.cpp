@@ -252,6 +252,13 @@ public:
     }
 
     const std::string& outputFile() const noexcept { return output_file_; }
+
+    // ==========================================
+    // Function: Expose the input path for malformed-header regressions
+    // Method: Return the production-layout shear filename owned by the fixture.
+    // ==========================================
+    const std::string& shearFile() const noexcept { return shear_file_; }
+
     int chipIndex() const { return UniversalUtils::getChipId(image_file_); }
 
 private:
@@ -466,6 +473,42 @@ void testFatalPairingCases(TemporaryCatalogTree& tree) {
         "zero-line shear catalog must fail before row subtraction");
 }
 
+// ==========================================
+// Function: Verify exact Stage-7 header and data widths at the Stage-9 boundary
+// Method: Reject surplus numeric data and short or wide headers independently.
+// ==========================================
+void testShearColumnCounts(TemporaryCatalogTree& tree) {
+    const std::string valid = TemporaryCatalogTree::shearRow();
+    const std::string row_diagnostics = requireAbort(
+        [&]() {
+            tree.writeCatalogRows({valid + " 1 2 3 4"}, {"180 0"});
+            tree.combine(0.0f);
+        },
+        "surplus shear data columns must fail");
+    require(row_diagnostics.find("unexpected shear column count") != std::string::npos,
+            "surplus shear data must report a schema error");
+
+    for (int columns : {23, 28}) {
+        const std::string header_diagnostics = requireAbort(
+            [&]() {
+                tree.writeCatalogRows({valid}, {"180 0"});
+                std::ofstream shear(tree.shearFile(), std::ios::trunc);
+                require(static_cast<bool>(shear), "malformed header fixture must open");
+                for (int column = 0; column < columns; ++column) {
+                    shear << (column == 0 ? "s0" : " s" + std::to_string(column));
+                }
+                shear << '\n' << valid << '\n';
+                shear.close();
+                tree.combine(0.0f);
+            },
+            "incorrect shear header width must fail");
+        require(header_diagnostics.find("expected_columns=24") != std::string::npos
+                    && header_diagnostics.find("actual_columns=" + std::to_string(columns))
+                        != std::string::npos,
+                "header width failure must report expected and actual counts");
+    }
+}
+
 }  // namespace
 
 // ==========================================
@@ -485,6 +528,7 @@ int main() {
     testScientificInvalidPairConsumption(tree);
     testSentinelOutput(tree);
     testFatalPairingCases(tree);
+    testShearColumnCounts(tree);
     std::cout << "CatalogCombiner lifecycle tests passed\n";
     return EXIT_SUCCESS;
 }

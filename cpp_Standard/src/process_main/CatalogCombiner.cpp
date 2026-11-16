@@ -119,7 +119,7 @@ std::size_t determinePairedDataRows(const std::string& filename_shear,
 
 // ==========================================
 // Function: Parse one Stage-7 shear row
-// Method: Reuse the caller-owned live-schema buffer and reject incomplete rows.
+// Method: Require exactly the live-schema column count in the caller's buffer.
 // ==========================================
 bool parseShearRow(const std::string& line, int num_cols,
                    std::vector<float>& cat) {
@@ -127,7 +127,8 @@ bool parseShearRow(const std::string& line, int num_cols,
     for (int column = 0; column < num_cols; ++column) {
         if (!(stream >> cat[column])) return false;
     }
-    return true;
+    std::string extra;
+    return !(stream >> extra);
 }
 
 // ==========================================
@@ -176,6 +177,7 @@ void applyCombinedCatalogCalibration(std::vector<float>& cat,
 // Function: Combine one exposure's chip catalogs into the final result catalog
 // Method: Preflight external physical row counts with one fresh retry, preserve
 //         header-only shear sentinels, and consume matched pairs in a fixed loop.
+//         Require the live-schema column count in shear headers and data rows.
 // ==========================================
 void combineExpoCatalog(int nchip, const std::vector<std::string>& imageFiles,
                         const std::string& dirOutput, int expo_index,
@@ -254,6 +256,16 @@ void combineExpoCatalog(int nchip, const std::vector<std::string>& imageFiles,
         if (shear_header.empty()) {
             MPIFailure::abortWorld(
                 "parse Stage 7 shear catalog header", filename_shear);
+        }
+        std::istringstream header_stream(shear_header);
+        std::string name;
+        int header_columns = 0;
+        while (header_stream >> name) ++header_columns;
+        if (header_columns != num_cols) {
+            MPIFailure::abortWorld(
+                "parse Stage 7 shear catalog header",
+                filename_shear + " expected_columns=" + std::to_string(num_cols)
+                    + " actual_columns=" + std::to_string(header_columns));
         }
 
         std::ifstream fin15;
@@ -360,7 +372,7 @@ void combineExpoCatalog(int nchip, const std::vector<std::string>& imageFiles,
             if (!parseShearRow(line10, num_cols, cat)) {
                 if (use_external_catalog) {
                     std::ostringstream detail;
-                    detail << "incomplete shear data row prefix=" << prefix
+                    detail << "unexpected shear column count prefix=" << prefix
                            << " pair_index=" << pair_index
                            << " shear=" << filename_shear
                            << " orig=" << filename_orig;
