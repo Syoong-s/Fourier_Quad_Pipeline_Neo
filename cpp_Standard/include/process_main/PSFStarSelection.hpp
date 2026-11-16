@@ -459,7 +459,7 @@ struct MinChiPairResult {
 
 // ==========================================
 // Function: Compute one chip's minChi values and threshold-pair sample
-// Method: Visit every unordered locus-locus pair once, update both endpoints,
+// Method: Validate each normalized window once, visit unordered locus pairs,
 //         and sample the distance when either endpoint is a reference.
 // ==========================================
 MinChiPairResult computeMinChiAndThresholdPairs(
@@ -471,6 +471,15 @@ MinChiPairResult computeMinChiAndThresholdPairs(
 //         directly to two cached central windows.
 // ==========================================
 float normalizedChiDistance(
+    const std::vector<float>& first,
+    const std::vector<float>& second);
+
+// ==========================================
+// Function: Compare PSF windows whose pixels have already passed validation
+// Method: Reuse the exact distance arithmetic without repeating pixel checks.
+//         Callers must keep both finite windows unchanged after validation.
+// ==========================================
+float normalizedChiDistanceForFiniteWindows(
     const std::vector<float>& first,
     const std::vector<float>& second);
 

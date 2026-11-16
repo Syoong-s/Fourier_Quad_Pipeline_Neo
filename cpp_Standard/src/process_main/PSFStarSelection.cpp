@@ -1476,11 +1476,12 @@ bool hasNearestGaiaMatch(
 }
 
 // ==========================================
-// Function: Compute the exact normalized PSF chi distance
-// Method: Apply the legacy sqrt(sum squared difference / mean signed flux)
-//         directly to two cached central windows.
+// Function: Evaluate the normalized PSF distance with optional pixel validation
+// Method: Share the exact signed-flux and squared-difference accumulation order
+//         between the general entry point and already-validated selection data.
 // ==========================================
-float normalizedChiDistance(
+template <bool check_pixels>
+static float computeNormalizedChiDistance(
     const std::vector<float>& first,
     const std::vector<float>& second) {
     if (first.empty() || first.size() != second.size()) {
@@ -1491,8 +1492,10 @@ float normalizedChiDistance(
     for (std::size_t index = 0; index < first.size(); ++index) {
         const double first_value = first[index];
         const double second_value = second[index];
-        if (!std::isfinite(first_value) || !std::isfinite(second_value)) {
-            return std::numeric_limits<float>::infinity();
+        if constexpr (check_pixels) {
+            if (!std::isfinite(first_value) || !std::isfinite(second_value)) {
+                return std::numeric_limits<float>::infinity();
+            }
         }
         flux += 0.5 * (first_value + second_value);
         const double difference = first_value - second_value;
@@ -1506,6 +1509,26 @@ float normalizedChiDistance(
     return std::isfinite(distance)
         ? static_cast<float>(distance)
         : std::numeric_limits<float>::infinity();
+}
+
+// ==========================================
+// Function: Compute the exact normalized PSF chi distance
+// Method: Validate arbitrary window pixels while evaluating the legacy formula.
+// ==========================================
+float normalizedChiDistance(
+    const std::vector<float>& first,
+    const std::vector<float>& second) {
+    return computeNormalizedChiDistance<true>(first, second);
+}
+
+// ==========================================
+// Function: Compare PSF windows whose pixels have already passed validation
+// Method: Retain shape and distance-result gates while reusing finite pixels.
+// ==========================================
+float normalizedChiDistanceForFiniteWindows(
+    const std::vector<float>& first,
+    const std::vector<float>& second) {
+    return computeNormalizedChiDistance<false>(first, second);
 }
 
 // ==========================================
@@ -1698,7 +1721,7 @@ std::vector<MinChiReferenceCandidate> selectMinChiReferenceStars(
 
 // ==========================================
 // Function: Compute one chip's minChi values and threshold-pair sample
-// Method: Visit every unordered locus-locus pair once, update both endpoints,
+// Method: Validate each normalized window once, preserve pair visitation order,
 //         and sample the distance when either endpoint is a reference.
 // ==========================================
 MinChiPairResult computeMinChiAndThresholdPairs(
@@ -1706,18 +1729,22 @@ MinChiPairResult computeMinChiAndThresholdPairs(
     MinChiPairResult result;
     result.min_chi.assign(
         candidates.size(), std::numeric_limits<float>::infinity());
+    std::vector<bool> finite_windows(candidates.size(), false);
+    for (std::size_t index = 0; index < candidates.size(); ++index) {
+        const MinChiCandidateView& candidate = candidates[index];
+        finite_windows[index] = candidate.in_size_locus
+            && candidate.chi_window != nullptr
+            && !candidate.chi_window->empty()
+            && std::all_of(
+                candidate.chi_window->begin(), candidate.chi_window->end(),
+                [](float value) { return std::isfinite(value); });
+    }
     for (std::size_t first = 0; first + 1 < candidates.size(); ++first) {
-        if (!candidates[first].in_size_locus
-            || candidates[first].chi_window == nullptr) {
-            continue;
-        }
+        if (!finite_windows[first]) continue;
         for (std::size_t second = first + 1;
              second < candidates.size(); ++second) {
-            if (!candidates[second].in_size_locus
-                || candidates[second].chi_window == nullptr) {
-                continue;
-            }
-            const float chi = normalizedChiDistance(
+            if (!finite_windows[second]) continue;
+            const float chi = normalizedChiDistanceForFiniteWindows(
                 *candidates[first].chi_window,
                 *candidates[second].chi_window);
             if (!std::isfinite(chi)) continue;

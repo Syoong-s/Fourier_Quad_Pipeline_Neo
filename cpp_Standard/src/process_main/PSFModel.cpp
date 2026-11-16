@@ -1130,7 +1130,8 @@ namespace PSFModel {
 
     // ==========================================
     // Structure: Store the shared minChi survivors for every exposure chip
-    // Method: Address candidates by their original per-chip indices.
+    // Method: Address candidates by their original per-chip indices. Their
+    //         normalized windows passed finite-pixel validation in minChi.
     // ==========================================
     using ActiveIndicesByChip = std::vector<std::vector<int>>;
 
@@ -1440,9 +1441,135 @@ namespace PSFModel {
     }
 
     // ==========================================
+    // Function: Allocate one validity bit per unordered active star pair
+    // Method: Check triangular pair-count arithmetic and fall back to distance
+    //         recomputation when the optional bitmap cannot be represented.
+    // ==========================================
+    static bool preparePairValidityCache(
+        const ActiveIndicesByChip& active_indices,
+        std::vector<bool>& pair_validity) {
+        std::size_t pair_count = 0;
+        for (const std::vector<int>& active : active_indices) {
+            if (active.size() < 2) continue;
+            std::size_t first_factor = active.size();
+            std::size_t second_factor = active.size() - 1;
+            if (first_factor % 2 == 0) first_factor /= 2;
+            else second_factor /= 2;
+            const std::size_t remaining =
+                std::numeric_limits<std::size_t>::max() - pair_count;
+            if (first_factor > remaining / second_factor) return false;
+            pair_count += first_factor * second_factor;
+        }
+        try {
+            pair_validity.assign(pair_count, false);
+            return true;
+        } catch (const std::bad_alloc&) {
+            return false;
+        } catch (const std::length_error&) {
+            return false;
+        }
+    }
+
+    // ==========================================
+    // Function: Collect adaptive threshold samples and optional pair validity
+    // Method: Compare minChi survivors with prevalidated pixels, preserve finite
+    //         sample order, and align bitmap bits with the full pair traversal.
+    // ==========================================
+    static bool collectAdaptivePairDistances(
+        int nchip,
+        const ExposurePSFState& state,
+        const ActiveIndicesByChip& active_indices,
+        std::vector<float>& pair_chi,
+        std::vector<bool>* pair_validity) {
+        std::size_t pair_index = 0;
+        try {
+            for (int chip_index = 0; chip_index < nchip; ++chip_index) {
+                const ChipPSFState& chip = state.chips[chip_index];
+                const std::vector<int>& active = active_indices[chip_index];
+                for (std::size_t first = 0; first + 1 < active.size(); ++first) {
+                    for (std::size_t second = first + 1;
+                         second < active.size(); ++second) {
+                        const float chi = Internal::normalizedChiDistanceForFiniteWindows(
+                            chip.selection[active[first]].chi_window,
+                            chip.selection[active[second]].chi_window);
+                        const bool finite = std::isfinite(chi);
+                        if (pair_validity != nullptr) {
+                            (*pair_validity)[pair_index++] = finite;
+                        }
+                        if (finite) pair_chi.push_back(chi);
+                    }
+                }
+            }
+            return true;
+        } catch (const std::bad_alloc&) {
+            return false;
+        } catch (const std::length_error&) {
+            return false;
+        }
+    }
+
+    // ==========================================
+    // Function: Count finite and bad adaptive pairs for every active star
+    // Method: Replay validated cached distances through the original pair order,
+    //         or recompute with the same formula when the cache is unavailable.
+    // ==========================================
+    static bool countAdaptivePairs(
+        int nchip,
+        const ExposurePSFState& state,
+        const ActiveIndicesByChip& active_indices,
+        double pair_chi_cut,
+        const std::vector<float>& pair_chi,
+        const std::vector<bool>* pair_validity,
+        std::vector<std::vector<std::size_t>>& total_pairs,
+        std::vector<std::vector<std::size_t>>& bad_pairs) {
+        std::size_t pair_index = 0;
+        std::size_t finite_index = 0;
+        try {
+            total_pairs.resize(static_cast<std::size_t>(nchip));
+            bad_pairs.resize(static_cast<std::size_t>(nchip));
+            for (int chip_index = 0; chip_index < nchip; ++chip_index) {
+                total_pairs[chip_index].assign(
+                    static_cast<std::size_t>(state.getNStar(chip_index)), 0U);
+                bad_pairs[chip_index].assign(
+                    static_cast<std::size_t>(state.getNStar(chip_index)), 0U);
+                const ChipPSFState& chip = state.chips[chip_index];
+                const std::vector<int>& active = active_indices[chip_index];
+                for (std::size_t first = 0; first + 1 < active.size(); ++first) {
+                    for (std::size_t second = first + 1;
+                         second < active.size(); ++second) {
+                        const int first_index = active[first];
+                        const int second_index = active[second];
+                        float chi;
+                        if (pair_validity != nullptr) {
+                            if (!(*pair_validity)[pair_index++]) continue;
+                            chi = pair_chi[finite_index++];
+                        } else {
+                            chi = Internal::normalizedChiDistanceForFiniteWindows(
+                                chip.selection[first_index].chi_window,
+                                chip.selection[second_index].chi_window);
+                            if (!std::isfinite(chi)) continue;
+                        }
+                        total_pairs[chip_index][first_index]++;
+                        total_pairs[chip_index][second_index]++;
+                        if (static_cast<double>(chi) > pair_chi_cut) {
+                            bad_pairs[chip_index][first_index]++;
+                            bad_pairs[chip_index][second_index]++;
+                        }
+                    }
+                }
+            }
+            return true;
+        } catch (const std::bad_alloc&) {
+            return false;
+        } catch (const std::length_error&) {
+            return false;
+        }
+    }
+
+    // ==========================================
     // Function: Select minChi survivors with adaptive pair/fraction elbows
-    // Method: Estimate an exposure pair-chi cut, recompute same-chip finite
-    //         pairs into per-star bad fractions, then commit a direct pre-PRESS gate.
+    // Method: Estimate an exposure pair-chi cut, reuse finite distances for
+    //         per-star bad fractions, then commit a direct pre-PRESS gate.
     // ==========================================
     static void applyAdaptivePairFractionSelection(
         int nchip,
@@ -1479,30 +1606,19 @@ namespace PSFModel {
         }
 
         std::vector<float> pair_chi;
-        try {
-            for (int chip_index = 0; chip_index < nchip; ++chip_index) {
-                const ChipPSFState& chip = state.chips[chip_index];
-                const std::vector<int>& active = active_indices[chip_index];
-                for (std::size_t first = 0;
-                     first + 1 < active.size(); ++first) {
-                    for (std::size_t second = first + 1;
-                         second < active.size(); ++second) {
-                        const float chi = Internal::normalizedChiDistance(
-                            chip.selection[active[first]].chi_window,
-                            chip.selection[active[second]].chi_window);
-                        if (std::isfinite(chi)) pair_chi.push_back(chi);
-                    }
-                }
-            }
-        } catch (const std::bad_alloc&) {
-            Internal::PSFUpperElbowHistogramResult allocation_failure;
-            allocation_failure.status =
-                Internal::PSFUpperElbowStatus::AllocationFailure;
-            logAdaptiveHistogram(
-                "PSF_ADAPTIVE_PAIR", allocation_failure, "FAIL_OPEN");
-            commitAdaptivePairSelection(nchip, ccdnums, active_indices, state);
-            return;
-        } catch (const std::length_error&) {
+        std::vector<bool> pair_validity;
+        bool cache_available = preparePairValidityCache(active_indices, pair_validity);
+        bool collected = collectAdaptivePairDistances(
+            nchip, state, active_indices, pair_chi,
+            cache_available ? &pair_validity : nullptr);
+        if (!collected && cache_available) {
+            cache_available = false;
+            std::vector<bool>().swap(pair_validity);
+            std::vector<float>().swap(pair_chi);
+            collected = collectAdaptivePairDistances(
+                nchip, state, active_indices, pair_chi, nullptr);
+        }
+        if (!collected) {
             Internal::PSFUpperElbowHistogramResult allocation_failure;
             allocation_failure.status =
                 Internal::PSFUpperElbowStatus::AllocationFailure;
@@ -1528,49 +1644,21 @@ namespace PSFModel {
             return;
         }
         logAdaptiveHistogram("PSF_ADAPTIVE_PAIR", pair_result, "APPLY");
-        std::vector<float>().swap(pair_chi);
+        if (!cache_available) std::vector<float>().swap(pair_chi);
 
         std::vector<std::vector<std::size_t>> total_pairs;
         std::vector<std::vector<std::size_t>> bad_pairs;
-        try {
-            total_pairs.resize(static_cast<std::size_t>(nchip));
-            bad_pairs.resize(static_cast<std::size_t>(nchip));
-            for (int chip_index = 0; chip_index < nchip; ++chip_index) {
-                total_pairs[chip_index].assign(
-                    static_cast<std::size_t>(state.getNStar(chip_index)), 0U);
-                bad_pairs[chip_index].assign(
-                    static_cast<std::size_t>(state.getNStar(chip_index)), 0U);
-                const ChipPSFState& chip = state.chips[chip_index];
-                const std::vector<int>& active = active_indices[chip_index];
-                for (std::size_t first = 0;
-                     first + 1 < active.size(); ++first) {
-                    for (std::size_t second = first + 1;
-                         second < active.size(); ++second) {
-                        const int first_index = active[first];
-                        const int second_index = active[second];
-                        const float chi = Internal::normalizedChiDistance(
-                            chip.selection[first_index].chi_window,
-                            chip.selection[second_index].chi_window);
-                        if (!std::isfinite(chi)) continue;
-                        total_pairs[chip_index][first_index]++;
-                        total_pairs[chip_index][second_index]++;
-                        if (Internal::isPSFType3BadPair(
-                                static_cast<double>(chi), pair_result.cut)) {
-                            bad_pairs[chip_index][first_index]++;
-                            bad_pairs[chip_index][second_index]++;
-                        }
-                    }
-                }
-            }
-        } catch (const std::bad_alloc&) {
-            Internal::PSFUpperElbowHistogramResult allocation_failure;
-            allocation_failure.status =
-                Internal::PSFUpperElbowStatus::AllocationFailure;
-            logAdaptiveHistogram(
-                "PSF_ADAPTIVE_FRACTION", allocation_failure, "FAIL_OPEN");
-            commitAdaptivePairSelection(nchip, ccdnums, active_indices, state);
-            return;
-        } catch (const std::length_error&) {
+        bool counted = countAdaptivePairs(
+            nchip, state, active_indices, pair_result.cut, pair_chi,
+            cache_available ? &pair_validity : nullptr, total_pairs, bad_pairs);
+        if (!counted && cache_available) {
+            std::vector<float>().swap(pair_chi);
+            std::vector<bool>().swap(pair_validity);
+            counted = countAdaptivePairs(
+                nchip, state, active_indices, pair_result.cut, pair_chi,
+                nullptr, total_pairs, bad_pairs);
+        }
+        if (!counted) {
             Internal::PSFUpperElbowHistogramResult allocation_failure;
             allocation_failure.status =
                 Internal::PSFUpperElbowStatus::AllocationFailure;
@@ -1579,6 +1667,8 @@ namespace PSFModel {
             commitAdaptivePairSelection(nchip, ccdnums, active_indices, state);
             return;
         }
+        std::vector<float>().swap(pair_chi);
+        std::vector<bool>().swap(pair_validity);
 
         std::vector<double> fraction_values;
         std::size_t positive_fraction_count = 0;

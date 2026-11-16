@@ -3,6 +3,7 @@
 #include "process_main/UniversalUtils.hpp"
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <cmath>
 #include <complex>
 #include <memory>
@@ -782,7 +783,12 @@ namespace ImageProcessing {
         map = std::move(temp);
     }
 
-    void smoothGrid55(std::vector<float>& f) {
+    // ==========================================
+    // Function: Fit and evaluate a quadratic 5x5 smoothing patch
+    // Method: Preserve moment and coefficient arithmetic while evaluating only
+    //         the center when the image caller has no boundary outputs to use.
+    // ==========================================
+    static void smoothGrid55Impl(std::vector<float>& f, bool center_only) {
         static const Eigen::Matrix<double, 6, 6> matx_inv = []() {
             Eigen::Matrix<double, 6, 6> mat = Eigen::Matrix<double, 6, 6>::Zero();
             std::array<double, 5> coords = {-2.0, -1.0, 0.0, 1.0, 2.0};
@@ -816,6 +822,13 @@ namespace ImageProcessing {
 
         Eigen::Matrix<double, 6, 1> a = matx_inv * vec;
 
+        if (center_only) {
+            const double x = 0.0;
+            const double y = 0.0;
+            f[12] = static_cast<float>(
+                a[0] + a[1]*x + a[2]*y + a[3]*x*x + a[4]*x*y + a[5]*y*y);
+            return;
+        }
         for (int i = 0; i < 5; ++i) {
             for (int j = 0; j < 5; ++j) {
                 double x = coords[i];
@@ -825,7 +838,20 @@ namespace ImageProcessing {
         }
     }
 
-    void smoothGrid55_3rd_order(std::vector<float>& f) {
+    // ==========================================
+    // Function: Smooth every output of a quadratic 5x5 patch
+    // Method: Retain the public full-patch contract through the shared fitter.
+    // ==========================================
+    void smoothGrid55(std::vector<float>& f) {
+        smoothGrid55Impl(f, false);
+    }
+
+    // ==========================================
+    // Function: Fit and evaluate a cubic 5x5 smoothing patch
+    // Method: Retain the original ten-term arithmetic and restrict evaluation
+    //         to the center for interior image patches.
+    // ==========================================
+    static void smoothGrid55ThirdOrderImpl(std::vector<float>& f, bool center_only) {
         static const Eigen::Matrix<double, 10, 10> matx_inv = []() {
             Eigen::Matrix<double, 10, 10> mat = Eigen::Matrix<double, 10, 10>::Zero();
             std::array<double, 5> coords = {-2.0, -1.0, 0.0, 1.0, 2.0};
@@ -863,6 +889,14 @@ namespace ImageProcessing {
 
         Eigen::Matrix<double, 10, 1> a = matx_inv * vec;
 
+        if (center_only) {
+            const double x = 0.0;
+            const double y = 0.0;
+            f[12] = static_cast<float>(
+                a[0] + a[1]*x + a[2]*y + a[3]*x*x + a[4]*x*y + a[5]*y*y +
+                a[6]*x*x*x + a[7]*x*x*y + a[8]*x*y*y + a[9]*y*y*y);
+            return;
+        }
         for (int i = 0; i < 5; ++i) {
             for (int j = 0; j < 5; ++j) {
                 double x = coords[i];
@@ -875,22 +909,37 @@ namespace ImageProcessing {
         }
     }
 
+    // ==========================================
+    // Function: Smooth every output of a cubic 5x5 patch
+    // Method: Retain the public full-patch contract through the shared fitter.
+    // ==========================================
+    void smoothGrid55_3rd_order(std::vector<float>& f) {
+        smoothGrid55ThirdOrderImpl(f, false);
+    }
+
+    // ==========================================
+    // Function: Smooth an image with overlapping ordinary 5x5 fits
+    // Method: Visit centers in row-major order, evaluate one interior output,
+    //         and retain the complete original edge and corner scatter.
+    // ==========================================
     void smoothImage55(int nx, int ny, std::vector<float>& map, int ord) {
         std::vector<float> temp(nx * ny, 0.0f);
         std::vector<float> f(25);
 
-        for (int i = 2; i < nx - 2; ++i) {
-            for (int j = 2; j < ny - 2; ++j) {
+        for (int j = 2; j < ny - 2; ++j) {
+            for (int i = 2; i < nx - 2; ++i) {
                 for (int u = 0; u < 5; ++u) {
                     for (int v = 0; v < 5; ++v) {
                         f[u * 5 + v] = map[(j + v - 2) * nx + (i + u - 2)];
                     }
                 }
 
+                const bool center_only =
+                    i > 2 && i < nx - 3 && j > 2 && j < ny - 3;
                 if (ord == 1) {
-                    smoothGrid55(f);
+                    smoothGrid55Impl(f, center_only);
                 } else {
-                    smoothGrid55_3rd_order(f);
+                    smoothGrid55ThirdOrderImpl(f, center_only);
                 }
 
                 temp[j * nx + i] = f[2 * 5 + 2];
@@ -1316,39 +1365,72 @@ namespace ImageProcessing {
         med = pix[npp / 2 - 1];
     }
 
+    // ==========================================
+    // Function: Compute periodic five-bin local entropy
+    // Method: Classify each input once, slide exact integer column histograms,
+    //         and sum cached count*log(count) terms in the original bin order.
+    // ==========================================
     void getEntropy(int nx, int ny, const std::vector<float>& image, double sig, double med, int r, std::vector<float>& entropy) {
         entropy.assign(nx * ny, 0.0f);
-        std::array<double, 5> a = {0.25 * sig, 0.52 * sig, 0.85 * sig, 1.28 * sig, 100.0 * sig};
+        if (nx <= 0 || ny <= 0 || r < 0) return;
+        const std::array<double, 5> edges = {
+            0.25 * sig, 0.52 * sig, 0.85 * sig, 1.28 * sig, 100.0 * sig};
+        std::vector<unsigned char> bins(entropy.size());
+        for (std::size_t index = 0; index < bins.size(); ++index) {
+            const double value = std::abs(image[index] - med);
+            unsigned char bin = 0;
+            while (bin < 4 && value > edges[bin]) ++bin;
+            bins[index] = bin;
+        }
 
-        auto wrap = [](int val, int limit) {
-            int res = val % limit;
-            return res < 0 ? res + limit : res;
+        const std::size_t side = 2 * static_cast<std::size_t>(r) + 1;
+        const std::size_t area = side * side;
+        std::vector<double> entropy_terms(area + 1, 0.0);
+        for (std::size_t count = 1; count <= area; ++count) {
+            const double value = static_cast<double>(count);
+            entropy_terms[count] = value * std::log(value);
+        }
+        const auto wrap = [](std::int64_t coordinate, int limit) {
+            const int remainder = static_cast<int>(coordinate % limit);
+            return remainder < 0 ? remainder + limit : remainder;
         };
 
-        for (int i = 0; i < nx; ++i) {
-            for (int j = 0; j < ny; ++j) {
-                std::array<double, 5> p = {0.0, 0.0, 0.0, 0.0, 0.0};
+        using Histogram = std::array<std::size_t, 5>;
+        std::vector<Histogram> columns(static_cast<std::size_t>(nx));
+        for (int x = 0; x < nx; ++x) {
+            for (std::int64_t y = -static_cast<std::int64_t>(r); y <= r; ++y) {
+                ++columns[x][bins[static_cast<std::size_t>(wrap(y, ny)) * nx + x]];
+            }
+        }
 
-                for (int ii = i - r; ii <= i + r; ++ii) {
-                    int ix = wrap(ii, nx);
-                    for (int jj = j - r; jj <= j + r; ++jj) {
-                        int iy = wrap(jj, ny);
-                        double val = std::abs(image[iy * nx + ix] - med);
-                        int k = 0;
-                        while (k < 4 && val > a[k]) {
-                            k++;
-                        }
-                        p[k] += 1.0;
+        for (int y = 0; y < ny; ++y) {
+            Histogram counts{};
+            for (std::int64_t x = -static_cast<std::int64_t>(r); x <= r; ++x) {
+                const Histogram& column = columns[wrap(x, nx)];
+                for (int bin = 0; bin < 5; ++bin) counts[bin] += column[bin];
+            }
+            for (int x = 0; x < nx; ++x) {
+                double value = 0.0;
+                for (int bin = 0; bin < 5; ++bin) {
+                    if (counts[bin] > 0) {
+                        value += entropy_terms[counts[bin]];
                     }
                 }
-
-                double ent = 0.0;
-                for (int k = 0; k < 5; ++k) {
-                    if (p[k] > 0.0) {
-                        ent += p[k] * std::log(p[k]);
-                    }
+                entropy[static_cast<std::size_t>(y) * nx + x] = static_cast<float>(value);
+                const Histogram& leaving = columns[wrap(static_cast<std::int64_t>(x) - r, nx)];
+                const Histogram& entering = columns[wrap(static_cast<std::int64_t>(x) + r + 1, nx)];
+                for (int bin = 0; bin < 5; ++bin) {
+                    counts[bin] -= leaving[bin];
+                    counts[bin] += entering[bin];
                 }
-                entropy[j * nx + i] = static_cast<float>(ent);
+            }
+            const std::size_t leaving =
+                static_cast<std::size_t>(wrap(static_cast<std::int64_t>(y) - r, ny)) * nx;
+            const std::size_t entering =
+                static_cast<std::size_t>(wrap(static_cast<std::int64_t>(y) + r + 1, ny)) * nx;
+            for (int x = 0; x < nx; ++x) {
+                --columns[x][bins[leaving + x]];
+                ++columns[x][bins[entering + x]];
             }
         }
     }
