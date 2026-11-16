@@ -23,15 +23,50 @@ Prepare the four input data classes below before launching scientific processing
 
 ### 1. Science FITS/FZ Archives
 
-`process_init` scans `[init].science_root` and `[init].dq_root` for compressed multi-extension FITS archives, extracts individual CCD images identified by their physical `CCDNUM` header keyword (never by HDU index), and writes per-dataset exposure lists.
+`process_init` scans matching FITS/FZ archives, selects image extensions, normalizes detector identity into output `CCDNUM`, and writes per-dataset exposure lists. With `[init].DecomType=2` it reads separate Science/DQ roots. With `DecomType=1` it reads both products from each archive under `science_root`. Setting `Init_Dq=0` schedules Science extraction only and permits an empty DQ root.
 
 | Convention | Default Value | Where to Configure | Rebuild Required? |
 | :--- | :--- | :--- | :---: |
-| **Archive suffix** | `.fits.fz` | `InitConfig::ARCHIVE_SUFFIX` (`config/InitConfig.hpp`) | Yes |
+| **Archive suffix** | `.fits.fz`, plus ordinary `.fits` | `InitConfig::ARCHIVE_SUFFIX` (`config/InitConfig.hpp`) | Yes |
 | **CCD identity keyword** | `CCDNUM` | `InitConfig::CCDNUM_KEYWORD` (`config/InitConfig.hpp`) | Yes |
 | **DQ stem replacement** | `ood` → `ooi` | `DQ_STEM_REPLACE_FROM` / `DQ_STEM_REPLACE_TO` | Yes |
 | **Dataset mapping** | `gband:c4d_` | `[init].datasets` (`TARGET:PREFIX` pairs) | No (INI) |
 | **Basename token filter** | `v1` | `[init].contains` (case-sensitive OR match; empty `contains =` disables) | No (INI) |
+| **Archive organization** | `2` | `[init].DecomType` (`1` shared, `2` separate) | No (INI) |
+| **DQ extraction** | `1` | `[init].Init_Dq` (`0` Science only, `1` Science and DQ) | No (INI) |
+| **Science/DQ extensions** | Empty disables extension filtering | `[init].Science_Ext`, `[init].Dq_Ext` | No (INI) |
+
+For a Euclid NIR calibrated frame with 16 detectors and `SCI`, `RMS`, and `DQ` layers, use the following initializer settings and supply the input/output roots. Adjust `datasets` to the archive basename prefix and clear `contains` when a token filter is unnecessary.
+
+```ini
+[init]
+DecomType = 1
+Init_Dq = 1
+Science_Ext = SCI
+Dq_Ext = DQ
+datasets = nir:EUC_NIR_
+contains =
+```
+
+The reader selects `DETnn.SCI` and `DETnn.DQ` and writes matched Science/DQ images under the same exposure stem. `RMS` can be selected through the internal multi-product extraction API. Integer selectors address physical FITS extensions, with `1` denoting the first extension after PRIMARY. Each CCD with one image bypasses its selector. An archive containing 16 CCDs with one image each therefore extracts all 16 images even when the selector name or number differs. Each CCD with multiple image layers applies the selector independently. Image headers must supply a supported detector identity. Science images continue to require `CRPIX1/2`, `CRVAL1/2`, and all four `CDi_j` cards.
+
+### Initialization regression validation
+
+Local validation uses GCC 15.2.0, Open MPI 5.0.10, and CFITSIO 4.6.4. Production requires a Linux C++17/MPI toolchain and the scientific dependencies in the [build guide](CPP_GUIDE.md#environment-and-dependencies). From `cpp_Standard`, build the executable and focused extension regression with the following commands. A site stack prefix can be supplied through the Makefile's `STACK_PREFIX` and compiler include/link flags.
+
+```sh
+make -j4
+mpicxx -std=c++17 -O2 -Wall -Wextra -Iinclude -Iconfig \
+  tests/InitializerExtensionsTest.cpp src/RuntimeConfig.o \
+  src/process_init/process_init.o src/process_init/Initializer.o \
+  src/process_init/FitsExtractor.o src/general/MPIScheduler.o \
+  src/general/MPIUtils.o src/general/PathUtils.o -lcfitsio \
+  -o /tmp/InitializerExtensionsTest
+mpirun -np 1 /tmp/InitializerExtensionsTest
+mpirun -np 2 /tmp/InitializerExtensionsTest
+```
+
+The same regression commands apply to Linux cluster allocations with the site's MPI launcher. Passing a new directory to the regression preserves its FITS fixtures and INI files for an executable `--config` smoke run.
 
 ### 2. Data Quality (DQ) Masks
 

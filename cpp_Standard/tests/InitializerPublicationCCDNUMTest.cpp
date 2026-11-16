@@ -68,6 +68,10 @@ void createArchive(const std::filesystem::path& path) {
     for (int ccdnum : {7, 1, 3}) {
         long axes[2] = {2, 2};
         fits_create_img(file, FLOAT_IMG, 2, axes, &status);
+        double wcs = 1.0;
+        for (const char* key : {"CRPIX1", "CRPIX2", "CRVAL1", "CRVAL2",
+                                "CD1_1", "CD1_2", "CD2_1", "CD2_2"})
+            fits_update_key(file, TDOUBLE, key, &wcs, nullptr, &status);
         fits_update_key(file, TINT, "CCDNUM", &ccdnum, nullptr, &status);
         float pixels[4] = {
             static_cast<float>(ccdnum), 1.0f, 2.0f, 3.0f};

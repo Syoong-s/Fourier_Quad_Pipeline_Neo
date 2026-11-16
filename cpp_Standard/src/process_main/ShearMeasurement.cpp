@@ -350,11 +350,13 @@ void expoShear(int nchip, const std::vector<std::string>& imageFiles, const std:
                << "ra dec gf1 gf2 g1 g2 de h1 h2 cos2 sin2 parity "
                << "gal_size_T psf_size_T delta_chi2 orth_ext\n";
 
+        std::vector<float> gal_p(ns * ns);
+        std::vector<float> psf_model(ns * ns);
+        std::vector<float> psf_model0(ns * ns);
         for (int i = 0; i < ngal; ++i) {
             bool bad_source = gal_para[i][0] < -99990.0f;
 
             if (!bad_source) {
-                std::vector<float> gal_p(ns * ns);
                 std::copy(
                     gal_p_coll.begin() + i * ns * ns,
                     gal_p_coll.begin() + (i + 1) * ns * ns,
@@ -363,8 +365,8 @@ void expoShear(int nchip, const std::vector<std::string>& imageFiles, const std:
                 double x = gal_para[i][1];
                 double y = gal_para[i][2];
 
-                std::vector<float> psf_model(ns * ns, 0.0f);
-                std::vector<float> psf_model0(ns * ns, 0.0f);
+                std::fill(psf_model.begin(), psf_model.end(), 0.0f);
+                std::fill(psf_model0.begin(), psf_model0.end(), 0.0f);
                 if (lensing.ext_psf == 1) {
                     PSFModel::getPSFModel(
                         ns, npl, local_coe, x, y, psf_model, psf_model0);

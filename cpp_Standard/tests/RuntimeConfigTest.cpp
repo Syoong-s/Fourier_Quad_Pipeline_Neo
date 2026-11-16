@@ -32,6 +32,10 @@ bool scan(std::vector<std::string> words,std::string& path) {
     return findRuntimeConfigPath(static_cast<int>(argv.size()),argv.data(),path,error);
 }
 }
+// ==========================================
+// Function: Exercise runtime defaults, typed INI overrides, and validation
+// Method: Apply valid and invalid configurations through the production parser.
+// ==========================================
 int main(int argc,char* argv[]) {
     std::string path,error;
     setenv("FQ_PIPELINE_CONFIG","/must/not/be/read.ini",1);
@@ -84,6 +88,33 @@ int main(int argc,char* argv[]) {
                "partial INI overrides one field without resetting others");
     }
     auto c=defaults;
+    expect(defaults.init.decom_type == InitConfig::DecomType
+           && defaults.init.init_dq == InitConfig::Init_Dq
+           && defaults.init.science_ext == InitConfig::Science_Ext
+           && defaults.init.dq_ext == InitConfig::Dq_Ext,
+           "initializer defaults originate in InitConfig");
+    expect(applyRuntimeConfigText("[init]\nDecomType=1\nInit_Dq=0\nScience_Ext=SCI\nDq_Ext=3\n",
+                                  "extensions", c, error), error);
+    expect(c.init.decom_type == 1 && c.init.init_dq == 0
+           && std::get<std::string>(c.init.science_ext) == "SCI"
+           && std::get<int>(c.init.dq_ext) == 3, "typed extension selectors are preserved");
+    expect(applyRuntimeConfigText("[init]\nScience_Ext=\"1\"\nDq_Ext=DET11.DQ\n",
+                                  "quoted extensions", c, error), error);
+    expect(std::get<std::string>(c.init.science_ext) == "1"
+           && std::get<std::string>(c.init.dq_ext) == "DET11.DQ", "quoted numeric EXTNAME stays a string");
+    expect(applyRuntimeConfigText("[init]\nScience_Ext=1-1.SCI\n", "digit-prefixed name", c, error)
+           && std::get<std::string>(c.init.science_ext) == "1-1.SCI", "digit-prefixed EXTNAME stays a string");
+    for (const std::string entry : {"Science_Ext=-1", "Dq_Ext=+", "Dq_Ext=99999999999999"})
+        expect(!applyRuntimeConfigText("[init]\n" + entry + "\n", "invalid extension", c, error),
+               "invalid extension number rejected");
+    c = defaults;
+    c.process.run_process_init = true;
+    c.init.decom_type = 3;
+    expect(!validateRuntimeConfig(c, error), "invalid DecomType rejected");
+    c.init.decom_type = 2;
+    c.init.init_dq = 2;
+    expect(!validateRuntimeConfig(c, error), "invalid Init_Dq rejected");
+    c = defaults;
     expect(applyRuntimeConfigText("[process]\n# run_process_init =\n[lensing]\n# chipnx =\n", "comments", c,error),error);
     expect(c.process.run_process_init==defaults.process.run_process_init && c.lensing.chipnx==defaults.lensing.chipnx,
            "commented blanks inherit defaults");

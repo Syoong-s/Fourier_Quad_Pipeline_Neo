@@ -3008,7 +3008,8 @@ namespace PSFModel {
 
     // ==========================================
     // Function: Fit all PSF-frequency pixels with a shared spatial design
-    // Method: Factor the constant and polynomial designs once, then reuse both QR objects for every RHS pixel.
+    // Method: Factor the constant and polynomial designs once, then solve
+    //         contiguous Fourier-pixel blocks as double-precision RHS matrices.
     // ==========================================
     static LinearSolve::SolveStatus fitPSFCoefficients(
         int nsam, const std::vector<float>& image,
@@ -3096,31 +3097,37 @@ namespace PSFModel {
             }
         }
 
-        Eigen::VectorXd rhs(nsam);
-        Eigen::VectorXd constant_solution;
-        Eigen::VectorXd polynomial_solution;
-        for (int i = 0; i < ns; ++i) {
-            for (int j = 0; j < ns; ++j) {
-                const int pixel = j * ns + i;
-                for (int sample = 0; sample < nsam; ++sample) {
-                    rhs(sample) = image[static_cast<size_t>(sample) * pixel_count + pixel];
-                }
+        constexpr int pixels_per_block = 256;
+        Eigen::MatrixXd rhs;
+        Eigen::MatrixXd constant_solution;
+        Eigen::MatrixXd polynomial_solution;
+        for (int first_pixel = 0; first_pixel < pixel_count; first_pixel += pixels_per_block) {
+            const int block_size = std::min(pixels_per_block, pixel_count - first_pixel);
+            rhs.resize(nsam, block_size);
+            for (int sample = 0; sample < nsam; ++sample)
+                for (int column = 0; column < block_size; ++column)
+                    rhs(sample, column) = image[
+                        static_cast<size_t>(sample) * pixel_count + first_pixel + column];
 
-                status = constant_solver.solve(rhs, constant_solution);
-                if (status != LinearSolve::SolveStatus::Normal) {
-                    PSF_coe.assign(static_cast<size_t>(pixel_count) * (npp + 1), 0.0);
-                    return status;
-                }
-                status = polynomial_solver.solve(rhs, polynomial_solution);
-                if (status != LinearSolve::SolveStatus::Normal) {
-                    PSF_coe.assign(static_cast<size_t>(pixel_count) * (npp + 1), 0.0);
-                    return status;
-                }
+            status = constant_solver.solve(rhs, constant_solution);
+            if (status != LinearSolve::SolveStatus::Normal) {
+                PSF_coe.assign(static_cast<size_t>(pixel_count) * (npp + 1), 0.0);
+                return status;
+            }
+            status = polynomial_solver.solve(rhs, polynomial_solution);
+            if (status != LinearSolve::SolveStatus::Normal) {
+                PSF_coe.assign(static_cast<size_t>(pixel_count) * (npp + 1), 0.0);
+                return status;
+            }
 
+            for (int column = 0; column < block_size; ++column) {
+                const int pixel = first_pixel + column;
                 for (int term = 0; term < npp; ++term) {
-                    PSF_coe[static_cast<size_t>(pixel) * (npp + 1) + term] = polynomial_solution(term);
+                    PSF_coe[static_cast<size_t>(pixel) * (npp + 1) + term]
+                        = polynomial_solution(term, column);
                 }
-                PSF_coe[static_cast<size_t>(pixel) * (npp + 1) + npp] = constant_solution(0);
+                PSF_coe[static_cast<size_t>(pixel) * (npp + 1) + npp]
+                    = constant_solution(0, column);
             }
         }
         return LinearSolve::SolveStatus::Normal;
@@ -3156,21 +3163,35 @@ namespace PSFModel {
             PSF_coe, diagnostics, leverage);
     }
 
+    // ==========================================
+    // Function: Evaluate a spatial PSF model at one source position
+    // Method: Compute the shared polynomial basis once and preserve the original
+    //         per-pixel coefficient summation and NaN sentinel behavior.
+    // ==========================================
     void getPSFModel(int ns, int npp, const std::vector<double>& PSF_coe, double xx, double yy, std::vector<float>& modelp, std::vector<float>& model0) {
         modelp.assign(static_cast<size_t>(ns) * ns, 0.0f);
         model0.assign(static_cast<size_t>(ns) * ns, 0.0f);
-        std::vector<double> coep(npp);
-        std::vector<double> coe0(1);
+        thread_local std::vector<double> basis;
+        basis.resize(npp);
+        for (int k = 0; k < npp; ++k) {
+            basis[k] = UniversalUtils::fitFunc2(xx, yy, k);
+        }
+        const double constant_basis = npp > 0
+            ? basis[0] : UniversalUtils::fitFunc2(xx, yy, 0);
         for (int i = 0; i < ns; ++i) {
             for (int j = 0; j < ns; ++j) {
+                const size_t pixel = static_cast<size_t>(j) * ns + i;
+                const size_t coefficient_offset = pixel * (npp + 1);
+                double value = 0.0;
                 for (int k = 0; k < npp; ++k) {
-                    coep[k] = PSF_coe[(j * ns + i) * (npp + 1) + k];
+                    value += basis[k] * PSF_coe[coefficient_offset + k];
                 }
-                coe0[0] = PSF_coe[(j * ns + i) * (npp + 1) + npp];
-                model0[j * ns + i] = static_cast<float>(UniversalUtils::funcVal2(xx, yy, 1, coe0));
-                modelp[j * ns + i] = static_cast<float>(UniversalUtils::funcVal2(xx, yy, npp, coep));
-                if (std::isnan(modelp[j * ns + i])) {
-                    modelp[0] = modelp[j * ns + i];
+                double constant_value = 0.0;
+                constant_value += constant_basis * PSF_coe[coefficient_offset + npp];
+                model0[pixel] = static_cast<float>(constant_value);
+                modelp[pixel] = static_cast<float>(value);
+                if (std::isnan(modelp[pixel])) {
+                    modelp[0] = modelp[pixel];
                     return;
                 }
             }

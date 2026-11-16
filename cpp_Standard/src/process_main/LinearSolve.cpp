@@ -200,7 +200,8 @@ namespace LinearSolve {
 
     // ==========================================
     // Function: Solve multiple least-squares RHS columns
-    // Method: Apply the retained QR to a finite RHS matrix and reject any non-finite result.
+    // Method: Apply the retained QR and the single-RHS division convention to
+    //         every finite RHS column, rejecting any non-finite result.
     // ==========================================
     SolveStatus LeastSquaresQR::solve(const Eigen::MatrixXd& rhs, Eigen::MatrixXd& solution) const {
         if (!ready_ || rhs.rows() != rows_) {
@@ -211,7 +212,7 @@ namespace LinearSolve {
         }
 
         Eigen::MatrixXd scaled_solution = qr_.solve(rhs);
-        solution = column_scales_.cwiseInverse().asDiagonal() * scaled_solution;
+        solution = scaled_solution.array().colwise() / column_scales_.array();
         if (solution.rows() != cols_ || solution.cols() != rhs.cols() || !solution.allFinite()) {
             return SolveStatus::FailedSolver;
         }

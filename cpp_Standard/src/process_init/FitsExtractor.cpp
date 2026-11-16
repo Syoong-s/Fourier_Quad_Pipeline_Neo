@@ -29,6 +29,8 @@ constexpr std::size_t kCopyBufferBytes = 16U * 1024U * 1024U;
 constexpr std::uint64_t kFitsBlock = 2880;
 constexpr unsigned kMaxHeaderBlocks = 8192;
 
+enum class ImageState { Pending, Staged, Available, Failed };
+
 struct PlannedImage {
     int hdu = 0;
     int ccdnum = 0;
@@ -39,6 +41,13 @@ struct PlannedImage {
     std::uint64_t offset = 0;
     std::uint64_t header_length = 0;
     std::uint64_t total_length = 0;
+    std::string extname;
+    ImageState state = ImageState::Pending;
+};
+
+struct ImageTask {
+    std::size_t request_index;
+    std::size_t image_index;
 };
 struct RawHdu {
     int hdu = 0;
@@ -47,6 +56,10 @@ struct RawHdu {
     int naxis = 0;
     int ccdnum = 0;
     bool has_ccdnum = false;
+    bool ccdnum_present = false;
+    std::string extname;
+    std::string detector_id;
+    int extver = 0;
 };
 
 std::string fitsDiagnostic(int status) {
@@ -188,15 +201,14 @@ bool nativeKey(fitsfile* f, const char* key, bool integer, bool optional = false
     const auto token = trim(raw.substr(0, raw.find('/')));
     return integer ? validInteger(token) : validNumber(token);
 }
+// ==========================================
+// Function: Validate image and science metadata after detector planning
+// Method: Require two-dimensional pixels, Science WCS, and valid scaling cards.
+// ==========================================
 void validateRequired(fitsfile* f, ProductKind kind) {
-    int status = 0, naxis = 0, ccdnum = 0;
+    int status = 0, naxis = 0;
     fits_get_img_dim(f, &naxis, &status);
     if (status || naxis != 2) throw std::runtime_error("required NAXIS != 2");
-    if (!nativeKey(f, InitConfig::CCDNUM_KEYWORD, true))
-        throw std::runtime_error("required CCDNUM is missing or not a FITS integer");
-    status = 0;
-    fits_read_key(f, TINT, InitConfig::CCDNUM_KEYWORD, &ccdnum, nullptr, &status);
-    if (status) throw std::runtime_error("CCDNUM cannot be represented as int: " + fitsDiagnostic(status));
     if (kind == ProductKind::Science) {
         for (const char* k : {"CRPIX1", "CRPIX2", "CRVAL1", "CRVAL2",
                               "CD1_1", "CD1_2", "CD2_1", "CD2_2"})
@@ -212,8 +224,14 @@ void validateRequired(fitsfile* f, ProductKind kind) {
 
 struct HeaderFailure : std::runtime_error { using std::runtime_error::runtime_error; };
 // Same normal extraction as Neo: no pixel prescan, 16MiB read/write chunks.
+// ==========================================
+// Function: Stream an image into an uncompressed primary HDU
+// Method: Preserve metadata and raw pixels with an archive-owned reusable buffer,
+//         and write the resolved CCDNUM.
+// ==========================================
 void copyCurrentImage(fitsfile* input, const fs::path& output_path, bool relaxed,
-                      const fs::path& source, int physical_hdu) {
+                      const fs::path& source, int physical_hdu, int ccdnum,
+                      std::vector<double>& buffer) {
     int status = 0, bitpix = 0, naxis = 0;
     long naxes[9] = {1,1,1,1,1,1,1,1,1};
     fits_get_img_param(input, 9, &bitpix, &naxis, naxes, &status);
@@ -266,6 +284,8 @@ void copyCurrentImage(fitsfile* input, const fs::path& output_path, bool relaxed
             std::cerr << "[init] " << source << " HDU=" << physical_hdu
                       << " DROP rejected optional header " << key << ": " << msg << '\n';
         }
+        fits_update_key(output, TINT, InitConfig::CCDNUM_KEYWORD, &ccdnum, nullptr, &status);
+        if (status) throw std::runtime_error("cannot write detector identity: " + fitsDiagnostic(status));
         const auto [datatype, bytes_per_pixel] = imageDatatype(bitpix);
         LONGLONG total = 1;
         for (int a = 0; a < naxis; ++a) {
@@ -273,9 +293,11 @@ void copyCurrentImage(fitsfile* input, const fs::path& output_path, bool relaxed
                 throw std::runtime_error("invalid FITS image axis/pixel count");
             total *= naxes[a];
         }
-        const LONGLONG chunk = std::max<LONGLONG>(1, kCopyBufferBytes / bytes_per_pixel);
+        const LONGLONG chunk = std::min(total,
+            std::max<LONGLONG>(1, kCopyBufferBytes / bytes_per_pixel));
         const auto bufbytes = static_cast<std::size_t>(chunk) * bytes_per_pixel;
-        std::vector<double> buffer((bufbytes + sizeof(double)-1) / sizeof(double));
+        const auto buffer_elements = (bufbytes + sizeof(double)-1) / sizeof(double);
+        if (buffer.size() < buffer_elements) buffer.resize(buffer_elements);
         double nullvalue = 0;
         int anynull = 0;
         fits_set_bscale(input, 1.0, 0.0, &status);
@@ -358,6 +380,10 @@ ScannedHeader readHeader(std::ifstream& in, std::uint64_t offset, bool primary) 
     if (!ended) throw std::runtime_error("missing FITS END card");
     return h;
 }
+// ==========================================
+// Function: Inspect physical HDUs without decoding image pixels
+// Method: Read bounded FITS cards and retain extension and detector metadata.
+// ==========================================
 std::vector<RawHdu> scanRaw(const fs::path& source, bool& incomplete) {
     const auto size = fs::file_size(source);
     std::ifstream in(source, std::ios::binary);
@@ -423,6 +449,12 @@ std::vector<RawHdu> scanRaw(const fs::path& source, bool& incomplete) {
                     (pos==0 || (h.count("XTENSION") && h.at("XTENSION")=="IMAGE"));
         }
         r.naxis=static_cast<int>(dim);
+        r.ccdnum_present = h.count(InitConfig::CCDNUM_KEYWORD) != 0;
+        if (h.count("EXTNAME")) r.extname = h.at("EXTNAME");
+        if (h.count("DET_ID")) r.detector_id = h.at("DET_ID");
+        long long extver = 0;
+        if (!head.string_values.count("EXTVER") && integerFrom(h, "EXTVER", extver)
+            && extver > 0 && extver <= INT_MAX) r.extver = static_cast<int>(extver);
         long long ccd=0;
         if (!head.string_values.count(InitConfig::CCDNUM_KEYWORD) &&
             integerFrom(h,InitConfig::CCDNUM_KEYWORD,ccd) &&
@@ -513,72 +545,96 @@ void emptyPrimary(std::ofstream& out) {
     out.write(block.data(),block.size());
 }
 
-std::vector<PlannedImage> makeRawPlans(const fs::path& source,ProductKind kind,
-         const fs::path& target,const fs::path& stage,
-         const std::vector<RawHdu>& hdus,int& skipped) {
-    const std::string stem=kind==ProductKind::Science?archiveStem(source):dqOutputStem(source);
+// ==========================================
+// Function: Decode a positive physical detector identifier
+// Method: Accept decimal integer text within the pipeline's integer range.
+// ==========================================
+int detectorNumber(const std::string& value) {
+    if (!validInteger(value)) return 0;
+    try {
+        const long long number = std::stoll(value);
+        if (number > 0 && number <= INT_MAX) return static_cast<int>(number);
+    } catch (const std::exception&) {}
+    return 0;
+}
+
+// ==========================================
+// Function: Resolve a stable detector identity for one image
+// Method: Prefer CCDNUM, then DET_ID, DETnn names, and EXTVER.
+// ==========================================
+int detectorIdentity(const RawHdu& hdu) {
+    if (hdu.ccdnum_present) return hdu.has_ccdnum && hdu.ccdnum > 0 ? hdu.ccdnum : 0;
+    if (!hdu.detector_id.empty()) return detectorNumber(hdu.detector_id);
+    const auto separator = hdu.extname.find('.');
+    if (hdu.extname.compare(0, 3, "DET") == 0)
+        return detectorNumber(hdu.extname.substr(3, separator - 3));
+    if (hdu.extver > 0) return hdu.extver;
+    return 0;
+}
+
+// ==========================================
+// Function: Match one image to an internal extension selector
+// Method: Bypass a detector's only image, otherwise match FITS extension number,
+//         full EXTNAME, or its dot-delimited layer name. Empty disables filtering.
+// ==========================================
+bool matchesExtension(const RawHdu& hdu, const InitConfig::ExtensionSelector& selector,
+                      bool single_detector_image) {
+    if (single_detector_image) return true;
+    if (const auto* number = std::get_if<int>(&selector)) return hdu.hdu - 1 == *number;
+    const auto& name = std::get<std::string>(selector);
+    if (name.empty() || hdu.extname == name) return true;
+    const auto separator = hdu.extname.rfind('.');
+    return separator != std::string::npos && hdu.extname.substr(separator + 1) == name;
+}
+
+// ==========================================
+// Function: Plan selected image outputs from physical HDU metadata
+// Method: Count layers by detector, bypass selectors for single-layer detectors,
+//         then deduplicate selected images and retain the HDU salvage path.
+// ==========================================
+std::vector<PlannedImage> makePlans(const fs::path& source,
+        const ExtractionRequest& request, const fs::path& stage,
+        const std::vector<RawHdu>& hdus, bool isolated, int& skipped) {
+    std::string stem = request.output_stem;
+    if (stem.empty()) stem = request.kind == ProductKind::DqMask
+                                ? dqOutputStem(source) : archiveStem(source);
+    std::map<int, std::size_t> detector_image_counts;
+    for (const auto& hdu : hdus) {
+        if (!hdu.image) continue;
+        const int ccdnum = detectorIdentity(hdu);
+        if (ccdnum > 0) ++detector_image_counts[ccdnum];
+    }
     std::set<int> numbers;
     std::vector<PlannedImage> plans;
-    for (const auto& h:hdus) {
-        if (!h.image) continue;
-        if (h.unsafe || h.naxis!=2 || !h.has_ccdnum) {
+    for (const auto& hdu : hdus) {
+        if (!hdu.image) continue;
+        const int ccdnum = detectorIdentity(hdu);
+        const bool single_detector_image = ccdnum > 0 && detector_image_counts.at(ccdnum) == 1;
+        if (!matchesExtension(hdu, request.extension, single_detector_image)) continue;
+        if (hdu.unsafe || hdu.naxis != 2 || ccdnum <= 0) {
             ++skipped;
-            std::cerr << "[init] " << source << " HDU=" << h.hdu
-                      << " SKIP unsafe structure, axes or native-integer CCDNUM\n";
+            std::cerr << "[init] " << source << " HDU=" << hdu.hdu
+                      << " SKIP unsafe structure, axes or detector identity\n";
             continue;
         }
-        if (!numbers.insert(h.ccdnum).second) {
+        if (!numbers.insert(ccdnum).second) {
             ++skipped;
-            std::cerr << "[init] " << source << " HDU=" << h.hdu
-                      << " SKIP duplicate CCDNUM=" << h.ccdnum << '\n';
+            std::cerr << "[init] " << source << " HDU=" << hdu.hdu
+                      << " SKIP duplicate CCDNUM=" << ccdnum << '\n';
             continue;
         }
-        auto filename=stem+"_"+std::to_string(h.ccdnum)+".fits";
-        plans.push_back({h.hdu,h.ccdnum,target/filename,stage/filename,true,h.sanitize,
-                         h.offset,h.header_length,h.total_length});
-    }
-    return plans;
-}
-std::vector<PlannedImage> makeNormalPlans(fitsfile* input,const fs::path& source,
-       ProductKind kind,const fs::path& target,const fs::path& stage,int& skipped) {
-    int count=0,status=0;
-    fits_get_num_hdus(input,&count,&status);
-    if (status) throw std::runtime_error("cannot count FITS HDUs: "+fitsDiagnostic(status));
-    const std::string stem=kind==ProductKind::Science?archiveStem(source):dqOutputStem(source);
-    std::set<int> seen;
-    std::vector<PlannedImage> plans;
-    for (int h=1;h<=count;++h) {
-        int type=0,s=0,naxis=0;
-        fits_movabs_hdu(input,h,&type,&s);
-        if (s || type!=IMAGE_HDU) { fits_clear_errmsg(); continue; }
-        fits_get_img_dim(input,&naxis,&s);
-        if (s || naxis!=2) { fits_clear_errmsg(); continue; }
-        if (!nativeKey(input,InitConfig::CCDNUM_KEYWORD,true)) {
-            ++skipped;
-            std::cerr << "[init] " << source << " HDU=" << h
-                      << " SKIP CCDNUM is not native FITS integer\n";
-            continue;
-        }
-        int ccd=0;
-        fits_read_key(input,TINT,InitConfig::CCDNUM_KEYWORD,&ccd,nullptr,&s);
-        if (s) {
-            ++skipped;
-            std::cerr << "[init] " << source << " HDU=" << h
-                      << " SKIP CCDNUM conversion: " << fitsDiagnostic(s) << '\n';
-            continue;
-        }
-        if (!seen.insert(ccd).second) {
-            ++skipped;
-            std::cerr << "[init] " << source << " HDU=" << h
-                      << " SKIP duplicate CCDNUM=" << ccd << '\n';
-            continue;
-        }
-        auto filename=stem+"_"+std::to_string(ccd)+".fits";
-        plans.push_back({h,ccd,target/filename,stage/filename});
+        const auto filename = stem + "_" + std::to_string(ccdnum) + ".fits";
+        plans.push_back({hdu.hdu, ccdnum, request.final_directory / filename,
+                         stage / filename, isolated, hdu.sanitize,
+                         hdu.offset, hdu.header_length, hdu.total_length, hdu.extname});
     }
     return plans;
 }
 
+// ==========================================
+// Function: Check whether a published image can satisfy a resume request
+// Method: Require an uncompressed primary image with matching CCDNUM and EXTNAME.
+// ==========================================
 bool validateOutput(const PlannedImage& plan) {
     fitsfile* f=nullptr;
     int status=0,naxis=0;
@@ -591,11 +647,21 @@ bool validateOutput(const PlannedImage& plan) {
     }
     int ccd=0;
     fits_read_key(f,TINT,InitConfig::CCDNUM_KEYWORD,&ccd,nullptr,&status);
+    if (!status && !plan.extname.empty()) {
+        char extname[FLEN_VALUE] = {};
+        fits_read_key(f, TSTRING, "EXTNAME", extname, nullptr, &status);
+        if (!status && plan.extname != extname) status = BAD_KEYCHAR;
+    }
     closeFits(f);
     return status==0 && ccd==plan.ccdnum;
 }
+// ==========================================
+// Function: Extract one planned image using the shared reader or a repair slice
+// Method: Validate required cards, stream through the shared pixel buffer, and
+//         clean temporary slices.
+// ==========================================
 void extractOne(const fs::path& source,const PlannedImage& plan,ProductKind kind,
-                const fs::path& stage,fitsfile* original) {
+                const fs::path& stage,fitsfile* original,std::vector<double>& buffer) {
     fitsfile* f=original;
     fs::path slice;
     if (plan.isolated) {
@@ -626,12 +692,12 @@ void extractOne(const fs::path& source,const PlannedImage& plan,ProductKind kind
     }
     try {
         validateRequired(f,kind);
-        try { copyCurrentImage(f,plan.staged_path,plan.sanitize,source,plan.hdu); }
+        try { copyCurrentImage(f,plan.staged_path,plan.sanitize,source,plan.hdu,plan.ccdnum,buffer); }
         catch (const HeaderFailure& e) {
             std::cerr << "[init] " << source << " HDU=" << plan.hdu
                       << " retry optional-header copy: " << e.what() << '\n';
             fits_clear_errmsg();
-            copyCurrentImage(f,plan.staged_path,true,source,plan.hdu);
+            copyCurrentImage(f,plan.staged_path,true,source,plan.hdu,plan.ccdnum,buffer);
         }
         if (plan.isolated) {
             closeFits(f);
@@ -645,102 +711,183 @@ void extractOne(const fs::path& source,const PlannedImage& plan,ProductKind kind
         throw;
     }
 }
-} // namespace
-
-std::string archiveStem(const fs::path& source) {
-    const auto name=source.filename().string();
-    const auto n=std::strlen(InitConfig::ARCHIVE_SUFFIX);
-    if (name.size()<=n || name.compare(name.size()-n,n,InitConfig::ARCHIVE_SUFFIX)!=0)
-        throw std::runtime_error("archive suffix mismatch: "+source.string());
-    return name.substr(0,name.size()-n);
-}
-std::string dqOutputStem(const fs::path& source) {
-    auto stem=archiveStem(source);
-    replaceAll(stem,InitConfig::DQ_STEM_REPLACE_FROM,InitConfig::DQ_STEM_REPLACE_TO);
-    return stem;
-}
-ExtractionResult extractArchive(const fs::path& source,ProductKind kind,
-      const fs::path& final_directory,const fs::path& staging_directory,
-      ExistingPolicy policy) {
-    ExtractionResult result;
-    fitsfile* input=nullptr;
+// ==========================================
+// Function: Prepare one product for shared source-order extraction
+// Method: Mark reusable images and create the product's staging and final roots.
+// ==========================================
+bool prepareProduct(const ExtractionRequest& request, std::vector<PlannedImage>& plans,
+        const fs::path& staging_directory, ExistingPolicy policy, ExtractionResult& result) {
     try {
-        bool incomplete=false, salvage=false;
-        const auto hdus=scanRaw(source,incomplete);
-        salvage=incomplete;
-        for (const auto& h:hdus) salvage|=h.unsafe || h.sanitize;
-        int skipped=incomplete?1:0;
-        std::vector<PlannedImage> plans;
-        if (!salvage) {
-            int s=0;
-            fits_open_file(&input,source.string().c_str(),READONLY,&s);
-            if (s) throw std::runtime_error("cannot open archive: "+fitsDiagnostic(s));
-            try { plans=makeNormalPlans(input,source,kind,final_directory,staging_directory,skipped); }
-            catch (const std::exception& e) {
-                closeFits(input);
-                skipped=incomplete?1:0;
-                salvage=true;
-                std::cerr << "[init] " << source << " fallback after HDU discovery error: "
-                          << e.what() << '\n';
+        if (plans.empty()) throw std::runtime_error("no extractable images match the requested extension");
+        result.resumed = true;
+        for (auto& plan : plans) {
+            if (policy == ExistingPolicy::Resume && fs::exists(plan.final_path)
+                && validateOutput(plan)) {
+                plan.state = ImageState::Available;
+            } else {
+                result.resumed = false;
             }
-        }
-        if (salvage) {
-            closeFits(input);
-            std::cerr << "[init] " << source
-                      << " malformed or dangerous FITS header detected; salvaging other HDUs\n";
-            plans=makeRawPlans(source,kind,final_directory,staging_directory,hdus,skipped);
-        }
-        if (plans.empty()) throw std::runtime_error("archive contains no extractable two-dimensional image HDUs");
-        bool existing=false;
-        for (const auto& p:plans) existing|=fs::exists(p.final_path);
-        if (existing && policy==ExistingPolicy::Fail)
-            throw std::runtime_error("output already exists: "+final_directory.string());
-        std::vector<PlannedImage> pending;
-        for (const auto& p:plans) {
-            if (policy==ExistingPolicy::Resume && fs::exists(p.final_path) && validateOutput(p)) {
-                result.output_paths.push_back(p.final_path);
-            } else pending.push_back(p);
-        }
-        if (pending.empty()) {
-            result.success=!result.output_paths.empty();
-            result.resumed=result.success;
-            result.skipped_hdus=skipped;
-            closeFits(input);
-            return result;
         }
         fs::create_directories(staging_directory);
-        fs::create_directories(final_directory);
-        std::vector<PlannedImage> successful;
-        for (const auto& p:pending) {
-            try { extractOne(source,p,kind,staging_directory,input); successful.push_back(p); }
-            catch (const std::exception& e) {
-                ++skipped;
-                std::cerr << "[init] " << source << " HDU=" << p.hdu
-                          << " SKIP: " << e.what() << '\n';
-                fits_clear_errmsg();
-                std::error_code ec; fs::remove(p.staged_path,ec);
-            }
-        }
-        closeFits(input);
-        for (const auto& p:successful) {
-            if (std::rename(p.staged_path.c_str(),p.final_path.c_str()) != 0) {
-                ++skipped;
-                std::cerr << "[init] " << source << " HDU=" << p.hdu
-                          << " SKIP commit " << p.final_path << ": " << std::strerror(errno) << '\n';
-                continue;
-            }
-            result.output_paths.push_back(p.final_path);
-        }
-        result.skipped_hdus=skipped;
-        result.success=!result.output_paths.empty();
-        if (!result.success) result.error="all planned HDUs failed extraction";
-        std::error_code ec; fs::remove_all(staging_directory,ec);
-        return result;
+        fs::create_directories(request.final_directory);
+        return true;
     } catch (const std::exception& e) {
-        closeFits(input);
-        result.error=e.what();
-        std::error_code ec; fs::remove_all(staging_directory,ec);
-        return result;
+        result.error = e.what();
+        return false;
     }
+}
+
+// ==========================================
+// Function: Commit one product after shared source-order pixel extraction
+// Method: Rename staged images and collect available paths in product HDU order.
+// ==========================================
+void commitProduct(const fs::path& source, std::vector<PlannedImage>& plans,
+                   ExtractionResult& result) {
+    for (auto& plan : plans) {
+        if (plan.state == ImageState::Staged) {
+            if (std::rename(plan.staged_path.c_str(), plan.final_path.c_str()) != 0) {
+                ++result.skipped_hdus;
+                plan.state = ImageState::Failed;
+                std::cerr << "[init] " << source << " HDU=" << plan.hdu
+                          << " SKIP commit " << plan.final_path << ": " << std::strerror(errno) << '\n';
+            } else {
+                plan.state = ImageState::Available;
+            }
+        }
+        if (plan.state == ImageState::Available) result.output_paths.push_back(plan.final_path);
+    }
+    result.success = !result.output_paths.empty();
+    if (!result.success) result.error = "all planned HDUs failed extraction";
+}
+} // namespace
+
+// ==========================================
+// Function: Recognize configured and ordinary FITS archive suffixes
+// Method: Require the same suffix rule used to derive output exposure stems.
+// ==========================================
+bool isArchive(const fs::path& source) {
+    const auto name = source.filename().string();
+    for (const std::string suffix : {InitConfig::ARCHIVE_SUFFIX, ".fits"})
+        if (!suffix.empty() && name.size() > suffix.size()
+            && name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0) return true;
+    return false;
+}
+
+// ==========================================
+// Function: Derive a supported archive's exposure name
+// Method: Remove the configured suffix first, then the ordinary .fits suffix.
+// ==========================================
+std::string archiveStem(const fs::path& source) {
+    const auto name = source.filename().string();
+    for (const std::string suffix : {InitConfig::ARCHIVE_SUFFIX, ".fits"})
+        if (!suffix.empty() && name.size() > suffix.size()
+            && name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0)
+            return name.substr(0, name.size() - suffix.size());
+    throw std::runtime_error("archive suffix mismatch: " + source.string());
+}
+
+// ==========================================
+// Function: Map the exposure name of a separate DQ archive
+// Method: Apply the configured DQ-to-Science stem replacement.
+// ==========================================
+std::string dqOutputStem(const fs::path& source) {
+    auto stem = archiveStem(source);
+    replaceAll(stem, InitConfig::DQ_STEM_REPLACE_FROM, InitConfig::DQ_STEM_REPLACE_TO);
+    return stem;
+}
+
+// ==========================================
+// Function: Extract several selected products through one archive reader
+// Method: Preflight all products, extract pending images in ascending physical
+//         HDU order through one reader, then publish each product's ordered set.
+// ==========================================
+std::vector<ExtractionResult> extractArchive(const fs::path& source,
+        const std::vector<ExtractionRequest>& requests, const fs::path& staging_directory,
+        ExistingPolicy policy) {
+    std::vector<ExtractionResult> results(requests.size());
+    if (requests.empty()) return results;
+    fitsfile* input = nullptr;
+    try {
+        bool incomplete = false;
+        const auto hdus = scanRaw(source, incomplete);
+        const bool salvage = incomplete || std::any_of(hdus.begin(), hdus.end(),
+            [](const RawHdu& hdu) { return hdu.unsafe || hdu.sanitize; });
+        std::vector<std::vector<PlannedImage>> plans;
+        std::vector<int> skipped(requests.size(), incomplete ? 1 : 0);
+        std::set<fs::path> destinations;
+        for (std::size_t index = 0; index < requests.size(); ++index) {
+            if (requests[index].final_directory.empty())
+                throw std::runtime_error("extraction destination must not be empty");
+            if (const auto* number = std::get_if<int>(&requests[index].extension))
+                if (*number < 0) throw std::runtime_error("extension number must be non-negative");
+            plans.push_back(makePlans(source, requests[index],
+                staging_directory / std::to_string(index), hdus, salvage, skipped[index]));
+            for (const auto& plan : plans.back()) {
+                if (!destinations.insert(fs::absolute(plan.final_path).lexically_normal()).second)
+                    throw std::runtime_error("selected products share an output path: " + plan.final_path.string());
+                if (policy == ExistingPolicy::Fail && fs::exists(plan.final_path))
+                    throw std::runtime_error("output already exists: " + plan.final_path.string());
+            }
+        }
+        if (!salvage) {
+            int status = 0;
+            fits_open_file(&input, source.string().c_str(), READONLY, &status);
+            if (status) throw std::runtime_error("cannot open archive: " + fitsDiagnostic(status));
+        }
+        std::vector<bool> prepared(requests.size(), false);
+        std::vector<ImageTask> image_tasks;
+        for (std::size_t index = 0; index < requests.size(); ++index) {
+            results[index].skipped_hdus = skipped[index];
+            prepared[index] = prepareProduct(requests[index], plans[index],
+                staging_directory / std::to_string(index), policy, results[index]);
+            if (!prepared[index]) continue;
+            for (std::size_t image = 0; image < plans[index].size(); ++image) {
+                if (plans[index][image].state == ImageState::Pending)
+                    image_tasks.push_back({index, image});
+            }
+        }
+        std::stable_sort(image_tasks.begin(), image_tasks.end(),
+            [&plans](const ImageTask& first, const ImageTask& second) {
+                return plans[first.request_index][first.image_index].hdu
+                       < plans[second.request_index][second.image_index].hdu;
+            });
+        std::vector<double> pixel_buffer;
+        for (const auto& task : image_tasks) {
+            auto& plan = plans[task.request_index][task.image_index];
+            try {
+                extractOne(source, plan, requests[task.request_index].kind,
+                           staging_directory / std::to_string(task.request_index), input, pixel_buffer);
+                plan.state = ImageState::Staged;
+            } catch (const std::exception& error) {
+                ++results[task.request_index].skipped_hdus;
+                plan.state = ImageState::Failed;
+                std::cerr << "[init] " << source << " HDU=" << plan.hdu
+                          << " SKIP: " << error.what() << '\n';
+                fits_clear_errmsg();
+                std::error_code ec;
+                fs::remove(plan.staged_path, ec);
+            }
+        }
+        closeFits(input);
+        for (std::size_t index = 0; index < requests.size(); ++index)
+            if (prepared[index]) commitProduct(source, plans[index], results[index]);
+    } catch (const std::exception& error) {
+        closeFits(input);
+        for (auto& result : results) result.error = error.what();
+    }
+    std::error_code ec;
+    fs::remove_all(staging_directory, ec);
+    return results;
+}
+
+// ==========================================
+// Function: Preserve the existing one-product extraction entry point
+// Method: Delegate with an unrestricted selector to the shared reader.
+// ==========================================
+ExtractionResult extractArchive(const fs::path& source, ProductKind kind,
+        const fs::path& final_directory, const fs::path& staging_directory,
+        ExistingPolicy policy) {
+    return extractArchive(source, {{kind, std::string{}, final_directory, {}}},
+                          staging_directory, policy).front();
 }
 } // namespace fqinit

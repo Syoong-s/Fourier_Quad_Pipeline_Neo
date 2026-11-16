@@ -9,9 +9,12 @@
 // ==========================================
 
 #include <string>
+#include <variant>
 #include <vector>
 
 namespace InitConfig {
+
+using ExtensionSelector = std::variant<std::string, int>;
 
 struct DatasetSpec {
     std::string target;  // Dataset output directory name.
@@ -24,6 +27,14 @@ inline const std::vector<DatasetSpec> DATASETS = {
 };  // Datasets processed sequentially.
 // "Contains1", "Contains2" ...
 inline const std::vector<std::string> CONTAINS = {"v1"};  // OR-matched archive basename tokens.
+
+inline constexpr int DecomType = 2;  // 1: Science/DQ share each archive; 2: separate roots.
+inline constexpr int Init_Dq = 1;  // 0: Science only; 1: also extract DQ.
+// Empty disables extension filtering. Use "SCI"/"DQ"
+// for layered archives, a full EXTNAME, or an integer FITS extension number
+// (1 is the first extension after PRIMARY). Each CCD's sole image bypasses selection.
+inline const ExtensionSelector Science_Ext = std::string{};
+inline const ExtensionSelector Dq_Ext = std::string{};
 
 // Input archive and detector naming conventions.
 inline constexpr const char* ARCHIVE_SUFFIX = ".fits.fz";

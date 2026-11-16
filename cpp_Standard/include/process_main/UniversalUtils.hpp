@@ -23,6 +23,35 @@ namespace UniversalUtils {
     double funcVal(double x, double y, int nc, int nx, const std::vector<double>& c);
     void fit2D(const std::vector<Point3D>& points, int nc, int nx, std::vector<double>& c);
 
+    // ==========================================
+    // Class: Reuse tensor-product polynomial powers over one image region
+    // Method: Store independent x/y powers while preserving funcVal's term
+    //         ordering and double-precision arithmetic.
+    // ==========================================
+    class PolynomialGridBasis {
+    public:
+        // ==========================================
+        // Function: Prepare powers for the current region and polynomial shape
+        // Method: Evaluate each required std::pow once per coordinate.
+        // ==========================================
+        PolynomialGridBasis(const std::vector<double>& x_coordinates,
+                            const std::vector<double>& y_coordinates,
+                            int term_count, int x_terms);
+
+        // ==========================================
+        // Function: Evaluate one pixel using region-local coordinate indices
+        // Method: Sum coefficient terms in the same order as funcVal.
+        // ==========================================
+        double evaluate(int x, int y, const std::vector<double>& coefficients) const;
+
+    private:
+        int term_count_;
+        int x_terms_;
+        int y_terms_;
+        std::vector<double> x_powers_;
+        std::vector<double> y_powers_;
+    };
+
     // 2D Polynomial functions (Type 2: standard ordered polynomial terms: 1, x, y, x^2, xy, y^2, ...)
     void getPolynomialPowers(int term_idx, int& px, int& py);
     double fitFunc2(double x, double y, int term_idx);

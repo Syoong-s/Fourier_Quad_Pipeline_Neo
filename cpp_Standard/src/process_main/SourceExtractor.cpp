@@ -63,7 +63,8 @@ namespace SourceExtractor {
         // ==========================================
         // Function: Subtract the Stage-1 background model from one science chip
         // Method: Rebuild the independent normalized coordinate frame used by each Stage-1
-        //         amplifier fit and evaluate the caller-supplied coefficient block once per pixel.
+        //         amplifier fit, prepare axis powers once for that region, and
+        //         evaluate the caller-supplied coefficient block once per pixel.
         // ==========================================
         void subtractBackground(int nx, int ny, std::vector<float>& array,
                                 const std::vector<double>& bg_coeffs, int ccd_split,
@@ -101,12 +102,17 @@ namespace SourceExtractor {
                     bg_coeffs.begin() + static_cast<std::ptrdiff_t>(coefficient_start
                                                                      + static_cast<std::size_t>(nbg)));
 
+                std::vector<double> x_coordinates(x_end - x_start);
+                std::vector<double> y_coordinates(ny);
+                for (int x = x_start; x < x_end; ++x)
+                    x_coordinates[x - x_start] = (static_cast<double>(x + 1) - x_mid) * x_half_inv;
+                for (int y = 0; y < ny; ++y)
+                    y_coordinates[y] = (static_cast<double>(y + 1) - y_mid) * y_half_inv;
+                const UniversalUtils::PolynomialGridBasis basis(
+                    x_coordinates, y_coordinates, nbg, ncx);
                 for (int y = 0; y < ny; ++y) {
-                    const double yn = (static_cast<double>(y + 1) - y_mid) * y_half_inv;
                     for (int x = x_start; x < x_end; ++x) {
-                        const double xn = (static_cast<double>(x + 1) - x_mid) * x_half_inv;
-                        const double background = UniversalUtils::funcVal(
-                            xn, yn, nbg, ncx, amplifier_coeffs);
+                        const double background = basis.evaluate(x - x_start, y, amplifier_coeffs);
                         if (!std::isfinite(background)) {
                             MPIFailure::abortWorld(
                                 "subtract Stage-1 background", "nonfinite background model");

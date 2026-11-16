@@ -10,6 +10,7 @@
 #include <sstream>
 #include <iomanip>
 #include <algorithm>
+#include <stdexcept>
 #include <Eigen/Dense>
 
 namespace UniversalUtils {
@@ -175,6 +176,45 @@ namespace UniversalUtils {
             val += fitFunc(x, y, nx, i) * c[i];
         }
         return val;
+    }
+
+    // ==========================================
+    // Function: Prepare powers for one background-model coordinate grid
+    // Method: Retain the original std::pow values in independent axis tables.
+    // ==========================================
+    PolynomialGridBasis::PolynomialGridBasis(
+        const std::vector<double>& x_coordinates,
+        const std::vector<double>& y_coordinates, int term_count, int x_terms)
+        : term_count_(term_count), x_terms_(x_terms) {
+        if (term_count <= 0 || x_terms <= 0
+            || x_coordinates.empty() || y_coordinates.empty())
+            throw std::invalid_argument("invalid polynomial coordinate grid");
+        y_terms_ = 1 + (term_count - 1) / x_terms;
+        x_powers_.resize(x_coordinates.size() * x_terms_);
+        y_powers_.resize(y_coordinates.size() * y_terms_);
+        for (std::size_t x = 0; x < x_coordinates.size(); ++x)
+            for (int power = 0; power < x_terms_; ++power)
+                x_powers_[x * x_terms_ + power] = std::pow(x_coordinates[x], power);
+        for (std::size_t y = 0; y < y_coordinates.size(); ++y)
+            for (int power = 0; power < y_terms_; ++power)
+                y_powers_[y * y_terms_ + power] = std::pow(y_coordinates[y], power);
+    }
+
+    // ==========================================
+    // Function: Evaluate one pixel from the current background coordinate grid
+    // Method: Preserve the original multiplication grouping and coefficient order.
+    // ==========================================
+    double PolynomialGridBasis::evaluate(
+        int x, int y, const std::vector<double>& coefficients) const {
+        const std::size_t x_offset = static_cast<std::size_t>(x) * x_terms_;
+        const std::size_t y_offset = static_cast<std::size_t>(y) * y_terms_;
+        double value = 0.0;
+        for (int term = 0; term < term_count_; ++term) {
+            const double basis = x_powers_[x_offset + term % x_terms_]
+                               * y_powers_[y_offset + term / x_terms_];
+            value += basis * coefficients[term];
+        }
+        return value;
     }
 
     // ==========================================

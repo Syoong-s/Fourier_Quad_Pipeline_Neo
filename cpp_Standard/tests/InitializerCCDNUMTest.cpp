@@ -74,6 +74,10 @@ void appendImage(fitsfile* file, KeyKind key_kind, int ccdnum) {
     int status = 0;
     long axes[2] = {2, 2};
     fits_create_img(file, FLOAT_IMG, 2, axes, &status);
+    double wcs = 1.0;
+    for (const char* key : {"CRPIX1", "CRPIX2", "CRVAL1", "CRVAL2",
+                            "CD1_1", "CD1_2", "CD2_1", "CD2_2"})
+        fits_update_key(file, TDOUBLE, key, &wcs, nullptr, &status);
     if (key_kind == KeyKind::Integer) {
         fits_update_key(file, TINT, "CCDNUM", &ccdnum, nullptr, &status);
     } else if (key_kind == KeyKind::Malformed) {
@@ -189,8 +193,8 @@ void testCanonicalExtractionAndResume() {
 }
 
 // ==========================================
-// Function: Verify malformed persistent identities fail before publication
-// Method: Exercise duplicate, non-positive, and unconvertible CCDNUM values independently.
+// Function: Verify duplicate and malformed detector handling
+// Method: Retain the first duplicate and reject non-positive or invalid identities.
 // ==========================================
 void testMalformedIdentities() {
     const auto extractionFails = [](
@@ -205,9 +209,15 @@ void testMalformedIdentities() {
         return !result.success && !result.error.empty();
     };
 
-    require(extractionFails("duplicate", {
-                {KeyKind::Integer, 3}, {KeyKind::Integer, 3}}),
-            "duplicate CCDNUM must fail the archive");
+    {
+        TemporaryTree tree("duplicate");
+        const auto archive = tree.root() / "bad.fits.fz";
+        createArchive(archive, {{KeyKind::Integer, 3}, {KeyKind::Integer, 3}});
+        const auto result = fqinit::extractArchive(archive, fqinit::ProductKind::Science,
+            tree.root() / "out", tree.root() / "stage", fqinit::ExistingPolicy::Overwrite);
+        require(result.success && result.output_paths.size() == 1 && result.skipped_hdus == 1,
+                "duplicate CCDNUM must skip the later HDU");
+    }
     require(extractionFails("zero", {{KeyKind::Integer, 0}}),
             "non-positive CCDNUM must fail the archive");
     require(extractionFails("malformed", {{KeyKind::Malformed, 0}}),

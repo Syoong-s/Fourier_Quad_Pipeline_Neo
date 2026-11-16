@@ -1,14 +1,17 @@
 #include "RuntimeConfig.hpp"
 #include "process_main/FitsIO.hpp"
 #include "process_main/PSFModelState.hpp"
+#include "process_main/UniversalUtils.hpp"
 
 #include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -260,6 +263,71 @@ void testFullFitModelDiagnostics(const TemporaryTree& tree) {
             "StarComp row does not serialize the ordinary full-fit model");
 }
 
+// ==========================================
+// Function: Reproduce the former per-pixel PSF evaluation
+// Method: Rebuild the position basis through funcVal2 for each Fourier pixel.
+// ==========================================
+void referencePSFModel(int ns, int npp, const std::vector<double>& coefficients,
+                       double x, double y, std::vector<float>& model,
+                       std::vector<float>& constant_model) {
+    model.assign(static_cast<std::size_t>(ns) * ns, 0.0f);
+    constant_model.assign(model.size(), 0.0f);
+    std::vector<double> pixel_coefficients(npp);
+    std::vector<double> constant(1);
+    for (int i = 0; i < ns; ++i) {
+        for (int j = 0; j < ns; ++j) {
+            const auto pixel = static_cast<std::size_t>(j) * ns + i;
+            for (int k = 0; k < npp; ++k)
+                pixel_coefficients[k] = coefficients[pixel * (npp + 1) + k];
+            constant[0] = coefficients[pixel * (npp + 1) + npp];
+            constant_model[pixel] = UniversalUtils::funcVal2(x, y, 1, constant);
+            model[pixel] = UniversalUtils::funcVal2(x, y, npp, pixel_coefficients);
+            if (std::isnan(model[pixel])) {
+                model[0] = model[pixel];
+                return;
+            }
+        }
+    }
+}
+
+// ==========================================
+// Function: Verify cached PSF bases and reused output buffers
+// Method: Compare each stored float to the former evaluator across basis sizes,
+//         positions, NaN sentinels, and alternating stamp dimensions.
+// ==========================================
+void testCachedPositionBasis() {
+    std::vector<float> model;
+    std::vector<float> constant_model;
+    for (int ns : {8, 16, 8}) {
+        for (int npp : {0, 1, 6, 10}) {
+            std::vector<double> coefficients(static_cast<std::size_t>(ns) * ns * (npp + 1));
+            for (std::size_t i = 0; i < coefficients.size(); ++i)
+                coefficients[i] = std::sin(i * 0.23) * 0.01;
+            for (double x : {-1.0, -0.0, 0.31, 2.0}) {
+                for (bool invalid : {false, true}) {
+                    auto input = coefficients;
+                    if (invalid) input[input.size() / 2] = std::numeric_limits<double>::quiet_NaN();
+                    std::vector<float> expected;
+                    std::vector<float> expected_constant;
+                    referencePSFModel(ns, npp, input, x, 0.47, expected, expected_constant);
+                    PSFModel::getPSFModel(ns, npp, input, x, 0.47, model, constant_model);
+                    require(model.size() == expected.size() && constant_model.size() == expected.size(),
+                            "cached PSF output shape changed");
+                    for (std::size_t i = 0; i < expected.size(); ++i) {
+                        const bool same_model = std::isnan(expected[i])
+                            ? std::isnan(model[i])
+                            : std::memcmp(&expected[i], &model[i], sizeof(float)) == 0;
+                        const bool same_constant = std::isnan(expected_constant[i])
+                            ? std::isnan(constant_model[i])
+                            : std::memcmp(&expected_constant[i], &constant_model[i], sizeof(float)) == 0;
+                        require(same_model && same_constant, "cached PSF value or early-return state changed");
+                    }
+                }
+            }
+        }
+    }
+}
+
 }  // namespace
 
 // ==========================================
@@ -274,6 +342,7 @@ int main() {
     TemporaryTree tree;
     testExposureTables(tree);
     testFullFitModelDiagnostics(tree);
+    testCachedPositionBasis();
     std::cout << "PSF exposure-table CCDNUM tests passed\n";
     return EXIT_SUCCESS;
 }

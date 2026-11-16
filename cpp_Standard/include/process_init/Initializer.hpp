@@ -20,6 +20,10 @@ struct Config {
     ExistingPolicy existing_policy = ExistingPolicy::Fail;
     int f77_max_path = InitConfig::F77_MAX_PATH;
     int max_chip = 62;
+    int decom_type = InitConfig::DecomType;
+    int init_dq = InitConfig::Init_Dq;
+    InitConfig::ExtensionSelector science_ext = InitConfig::Science_Ext;
+    InitConfig::ExtensionSelector dq_ext = InitConfig::Dq_Ext;
 };
 
 // ==========================================

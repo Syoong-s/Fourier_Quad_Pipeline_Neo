@@ -17,22 +17,28 @@
 
 namespace FourierTransformSt1 {
 
+    static void chipProcessFourierTSt1(
+        const std::string& imageFile, const std::string& dirOutput,
+        const ImageProcessing::HoleSmoothingWeights& smoothing_weights);
+
     // ==========================================
     // Function: Run the Stage-4 star FFT for one exposure
-    // Method: Resolve the exposure's chip list and process each chip serially.
+    // Method: Prepare smoothing weights once for this exposure and share them
+    //         across its serial chip processing.
     // ==========================================
     void procFourierTSt1(int iexpo) {
         if (iexpo <= 0 || iexpo > static_cast<int>(ProcessMain::state.exposure_files.size())) {
             std::cerr << "Error: invalid iexpo index: " << iexpo << std::endl;
             return;
         }
+        const ImageProcessing::HoleSmoothingWeights smoothing_weights;
         std::string expo_file_path = ProcessMain::state.exposure_files[iexpo - 1];
         std::vector<std::string> image_files;
         std::string dir_output;
         UniversalUtils::getImageList(expo_file_path, image_files, dir_output);
 
         for (const auto& image_file : image_files) {
-            chipProcessFourierTSt1(image_file, dir_output);
+            chipProcessFourierTSt1(image_file, dir_output, smoothing_weights);
         }
     }
 
@@ -41,8 +47,9 @@ namespace FourierTransformSt1 {
     // Method: Gate on the Stage-1 norm, require the Stage-3 candidate catalog and
     //         header, then build and regularize the shared corrected-power path.
     // ==========================================
-    void chipProcessFourierTSt1(const std::string& imageFile,
-                                const std::string& dirOutput) {
+    static void chipProcessFourierTSt1(
+        const std::string& imageFile, const std::string& dirOutput,
+        const ImageProcessing::HoleSmoothingWeights& smoothing_weights) {
         const LensingRuntimeConfig& lensing =
             RuntimeConfigStore::get().lensing;
         const Universalblock::NormStatus normStatus =
@@ -140,7 +147,7 @@ namespace FourierTransformSt1 {
                 }
                 if (!ImageProcessing::buildCorrectedPower(
                         ns, ns, source, noise_p, lensing.star_smooth,
-                        source_p, source_pc)) {
+                        source_p, source_pc, &smoothing_weights)) {
                     MPIFailure::abortWorld(
                         "build corrected star-candidate power",
                         filename_star_can_noise);
@@ -157,5 +164,14 @@ namespace FourierTransformSt1 {
             FitsIO::writeStampCube(filename_star_can_power, ns, ns, nsource,
                                    power_coll);
         }
+    }
+    // ==========================================
+    // Function: Preserve standalone chip-level star FFT processing
+    // Method: Own weights for this call and delegate to the shared chip worker.
+    // ==========================================
+    void chipProcessFourierTSt1(const std::string& imageFile,
+                                const std::string& dirOutput) {
+        const ImageProcessing::HoleSmoothingWeights smoothing_weights;
+        chipProcessFourierTSt1(imageFile, dirOutput, smoothing_weights);
     }
 }

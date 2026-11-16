@@ -31,6 +31,10 @@ int process_init(const RuntimeConfig& runtime_config,
     config.filename_tokens = init.contains;
     config.f77_max_path = init.f77_max_path;
     config.max_chip = runtime_config.lensing.nmax_chip;
+    config.decom_type = init.decom_type;
+    config.init_dq = init.init_dq;
+    config.science_ext = init.science_ext;
+    config.dq_ext = init.dq_ext;
 
     if (init.existing == "fail") {
         config.existing_policy = fqinit::ExistingPolicy::Fail;

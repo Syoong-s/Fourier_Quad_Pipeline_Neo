@@ -5,6 +5,9 @@
 #include <cstddef>
 #include <iostream>
 #include <vector>
+#include <complex>
+#include <utility>
+#include <fftw3.h>
 
 namespace {
 
@@ -236,6 +239,88 @@ namespace {
             && !ImageProcessing::prepareNoisePower(n + 1, noiseStamp, 1, rejected);
     }
 
+    // ==========================================
+    // Function: Compare cached transforms against a fresh FFTW plan
+    // Method: Alternate dimensions and directions, including oversized caller
+    //         storage, and check forward normalization plus real-source powers.
+    // ==========================================
+    bool testCachedTransforms() {
+        for (int repeat = 0; repeat < 3; ++repeat) {
+            for (const auto shape : {std::pair<int, int>{8, 8}, {7, 5}, {8, 8}, {16, 8}}) {
+                const int nx = shape.first;
+                const int ny = shape.second;
+                const std::size_t count = static_cast<std::size_t>(nx) * ny;
+                for (int direction : {1, -1}) {
+                    std::vector<std::complex<float>> expected(count + 2);
+                    for (std::size_t i = 0; i < expected.size(); ++i)
+                        expected[i] = {static_cast<float>(std::sin(i * 0.31)),
+                                       static_cast<float>(std::cos(i * 0.17))};
+                    auto actual = expected;
+                    auto* data = reinterpret_cast<fftwf_complex*>(expected.data());
+                    auto plan = fftwf_plan_dft_2d(ny, nx, data, data,
+                        direction == 1 ? FFTW_FORWARD : FFTW_BACKWARD, FFTW_ESTIMATE);
+                    fftwf_execute(plan);
+                    fftwf_destroy_plan(plan);
+                    if (direction == 1)
+                        for (auto& value : expected) value *= 1.0f / static_cast<float>(count);
+                    ImageProcessing::FFT2D(nx, ny, actual, direction);
+                    for (std::size_t i = 0; i < actual.size(); ++i)
+                        if (std::abs(actual[i] - expected[i])
+                            > 2.0e-6f * std::max(1.0f, std::abs(expected[i]))) return false;
+                }
+                std::vector<float> input(count + 2, 0.0f);
+                for (std::size_t i = 0; i < count; ++i) input[i] = std::sin(i * 0.2f);
+                std::vector<float> power;
+                double pc = 0.0;
+                ImageProcessing::getPower(nx, ny, input, power, 0, pc);
+                if (power.size() != count || !std::isfinite(pc)) return false;
+            }
+        }
+        return true;
+    }
+
+    // ==========================================
+    // Function: Verify reuse of one source FFT for SNR and corrected power
+    // Method: Compare both diagnostics and all noise/smoothing modes against
+    //         the original two-source-transform sequence, including in-place output.
+    // ==========================================
+    bool testSharedSourceTransform() {
+        constexpr int n = 8;
+        std::vector<float> source(n * n);
+        std::vector<float> noise(n * n);
+        for (int i = 0; i < n * n; ++i) {
+            source[i] = 0.3f * std::sin(0.7f * i) + 0.1f * i;
+            noise[i] = 0.2f * std::cos(0.3f * i);
+        }
+        std::vector<float> raw;
+        double pc = 0.0;
+        ImageProcessing::getPower(n, n, source, raw, 0, pc);
+        auto snr_power = raw;
+        ImageProcessing::smoothImage55HoleLn(n, n, snr_power);
+        std::vector<float> old_snr_power;
+        double old_pc = 0.0;
+        ImageProcessing::getPower(n, n, source, old_snr_power, 2, old_pc);
+        if (pc != old_pc || !vectorsNear(snr_power, old_snr_power, 2.0e-7, "shared SNR")) return false;
+        for (int type : {1, 2, 3}) {
+            std::vector<float> noise_power;
+            if (!ImageProcessing::prepareNoisePower(n, noise, type, noise_power)) return false;
+            for (int mode : {0, 1, 2, 3}) {
+                std::vector<float> expected;
+                if (!ImageProcessing::buildCorrectedPower(
+                        n, n, source, noise_power, mode, expected, old_pc)) return false;
+                std::vector<float> actual;
+                if (!ImageProcessing::correctPower(n, raw, noise_power, mode, actual)
+                    || !vectorsNear(actual, expected, 2.0e-7, "shared raw power")) return false;
+                actual = raw;
+                if (!ImageProcessing::correctPower(n, actual, noise_power, mode, actual)
+                    || !vectorsNear(actual, expected, 2.0e-7, "in-place raw power")) return false;
+            }
+        }
+        std::vector<float> rejected;
+        return !ImageProcessing::correctPower(n, raw, noise, -1, rejected)
+            && !ImageProcessing::correctPower(n + 1, raw, noise, 0, rejected);
+    }
+
 }
 
 // ==========================================
@@ -254,6 +339,10 @@ int main() {
     }
     if (!testNoiseProductModeEquivalence()) {
         std::cerr << "noise-product mode equivalence tests failed\n";
+        return 1;
+    }
+    if (!testCachedTransforms() || !testSharedSourceTransform()) {
+        std::cerr << "cached/shared FFT regression failed\n";
         return 1;
     }
     std::cout << "Power processing tests passed\n";

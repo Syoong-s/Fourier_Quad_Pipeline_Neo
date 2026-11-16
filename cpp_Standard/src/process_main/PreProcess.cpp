@@ -629,7 +629,8 @@ namespace PreProcess {
     // Function: Estimate and subtract one amplifier's global background model
     // Method: Use a deterministic rough bilinear predictor, full weight-valid block residuals,
     //         and iterative MAD rejection against the final 12-term polynomial before one
-    //         validated image subtraction.
+    //         validated image subtraction. Axis powers are prepared locally
+    //         for the rough and final models over this amplifier region.
     // ==========================================
     void setBackground(int x_start, int x_end, int y_start, int y_end, int nx, int ny,
                        std::vector<float>& image, const std::vector<int>& weight,
@@ -740,6 +741,13 @@ namespace PreProcess {
             return UniversalUtils::funcVal(x, y, 4, 2, rough_coeffs);
         };
 
+        std::vector<double> x_coordinates(width);
+        std::vector<double> y_coordinates(height);
+        for (int x = 0; x < width; ++x) x_coordinates[x] = frame.normX(x_start + x);
+        for (int y = 0; y < height; ++y) y_coordinates[y] = frame.normY(y_start + y);
+        const UniversalUtils::PolynomialGridBasis rough_basis(
+            x_coordinates, y_coordinates, 4, 2);
+
         const int nbx = std::max(
             static_cast<int>(std::lround(static_cast<double>(width) / blocksize)), 1);
         const int nby = std::max(
@@ -773,7 +781,8 @@ namespace PreProcess {
                         const size_t index = static_cast<size_t>(y) * static_cast<size_t>(nx)
                                            + static_cast<size_t>(x);
                         if (weight[index] <= 0 || !std::isfinite(image[index])) continue;
-                        const double rough = evaluateRough(frame.normX(x), frame.normY(y));
+                        const double rough = rough_basis.evaluate(
+                            x - x_start, y - y_start, rough_coeffs);
                         const double residual = static_cast<double>(image[index]) - rough;
                         if (std::isfinite(residual)) residual_values.push_back(residual);
                     }
@@ -955,12 +964,14 @@ namespace PreProcess {
 
         // Apply only the final validated model. The rough predictor and block residuals never
         // write to image, so this is the one and only background subtraction.
+        const UniversalUtils::PolynomialGridBasis final_basis(
+            x_coordinates, y_coordinates, nct, ncx);
         for (int y = y_start; y < y_end; ++y) {
             for (int x = x_start; x < x_end; ++x) {
                 const size_t index = static_cast<size_t>(y) * static_cast<size_t>(nx)
                                    + static_cast<size_t>(x);
-                const double background = UniversalUtils::funcVal(
-                    frame.normX(x), frame.normY(y), nct, ncx, final_coeffs);
+                const double background = final_basis.evaluate(
+                    x - x_start, y - y_start, final_coeffs);
                 image[index] -= static_cast<float>(background);
             }
         }

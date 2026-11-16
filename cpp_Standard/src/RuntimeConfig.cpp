@@ -139,6 +139,33 @@ std::string formatConfigError(const std::string& source,const std::string& secti
 bool valueInSet(int value,std::initializer_list<int> values) {
     return std::find(values.begin(),values.end(),value)!=values.end();
 }
+// ==========================================
+// Function: Parse one typed FITS extension selector
+// Method: Preserve quoted names and decode unquoted integer extension numbers.
+// ==========================================
+bool parseExtensionSelector(const std::string& input,
+                            InitConfig::ExtensionSelector& selector,
+                            std::string& reason) {
+    const std::string raw = trim(stripInlineComment(input));
+    std::string value;
+    if (!decodeString(input, value, reason)) return false;
+    if (!raw.empty() && raw.find_first_not_of("+-0123456789") == std::string::npos) {
+        int number = 0;
+        if (!parseSignedInteger(raw, number, false, true)) {
+            reason = "expected a non-negative FITS extension number or a quoted EXTNAME";
+            return false;
+        }
+        selector = number;
+    } else {
+        selector = std::move(value);
+    }
+    return true;
+}
+
+// ==========================================
+// Function: Apply a supported INI field to a candidate runtime configuration
+// Method: Decode fields by section before transactional publication.
+// ==========================================
 bool applyIniValue(const std::string& section,const std::string& key,const std::string& raw,RuntimeConfig& config,std::string& reason) {
     if (section=="process") {
         if (key=="run_process_astrocat") return parseBoolean(raw,config.process.run_process_astrocat) || (reason="expected boolean",false);
@@ -189,6 +216,10 @@ bool applyIniValue(const std::string& section,const std::string& key,const std::
         reason="unknown key"; return false;
     }
     if (section=="init") {
+        if (key=="decomtype") return parseSignedInteger(raw,config.init.decom_type,false,false) || (reason="expected 1 or 2",false);
+        if (key=="init_dq") return parseSignedInteger(raw,config.init.init_dq,false,false) || (reason="expected 0 or 1",false);
+        if (key=="science_ext") return parseExtensionSelector(raw,config.init.science_ext,reason);
+        if (key=="dq_ext") return parseExtensionSelector(raw,config.init.dq_ext,reason);
         if (key=="science_root") { std::string v; if (!decodeString(raw,v,reason)) return false; config.init.science_root=v; return true; }
         if (key=="dq_root") { std::string v; if (!decodeString(raw,v,reason)) return false; config.init.dq_root=v; return true; }
         if (key=="output_root") { std::string v; if (!decodeString(raw,v,reason)) return false; config.init.output_root=v; return true; }
@@ -225,6 +256,10 @@ bool applyIniValue(const std::string& section,const std::string& key,const std::
     reason="unknown section"; return false;
 }
 } // namespace
+// ==========================================
+// Function: Seed the unified runtime configuration from compiled defaults
+// Method: Copy each owning configuration header before applying INI overrides.
+// ==========================================
 RuntimeConfig makeDefaultRuntimeConfig() {
     RuntimeConfig config;
     config.process.run_process_astrocat = ProcessConfig::RUN_PROCESS_ASTROCAT;
@@ -273,6 +308,10 @@ RuntimeConfig makeDefaultRuntimeConfig() {
     config.init.contains = InitConfig::CONTAINS;
     config.init.existing = InitConfig::EXISTING;
     config.init.f77_max_path = InitConfig::F77_MAX_PATH;
+    config.init.decom_type = InitConfig::DecomType;
+    config.init.init_dq = InitConfig::Init_Dq;
+    config.init.science_ext = InitConfig::Science_Ext;
+    config.init.dq_ext = InitConfig::Dq_Ext;
     config.lensing.process_stage = LensingConfig::PROCESS_stage;
     config.lensing.astrometry_cat = LensingConfig::ASTROMETRY_CAT;
     config.lensing.ccd_split = LensingConfig::CCD_split;
@@ -351,6 +390,10 @@ bool applyRuntimeConfigText(const std::string& text,const std::string& source,
     config=std::move(candidate); error.clear(); return true;
 }
 
+// ==========================================
+// Function: Validate runtime option domains before MPI phase execution
+// Method: Check independent fields and coupled workflow requirements.
+// ==========================================
 bool validateRuntimeConfig(const RuntimeConfig& config,std::string& error) {
     error.clear();
     const auto& process=config.process; const auto& astrocat=config.astrocat;
@@ -397,6 +440,11 @@ bool validateRuntimeConfig(const RuntimeConfig& config,std::string& error) {
     else if (extcat.use_explicit_columns && extcat.input_columns_one_based.empty()) error="extcat explicit input column list must not be empty";
     else if (init.existing!="fail" && init.existing!="resume" && init.existing!="overwrite") error="init.existing must be fail, resume, or overwrite";
     else if (init.f77_max_path<0) error="init.f77_max_path must be non-negative";
+    else if (!valueInSet(init.decom_type,{1,2})) error="init.DecomType must be 1 or 2";
+    else if (!valueInSet(init.init_dq,{0,1})) error="init.Init_Dq must be 0 or 1";
+    else if ((std::holds_alternative<int>(init.science_ext) && std::get<int>(init.science_ext)<0)
+             || (std::holds_alternative<int>(init.dq_ext) && std::get<int>(init.dq_ext)<0))
+        error="init extension numbers must be non-negative";
     if (!error.empty()) return false;
     std::set<std::string> targets;
     for (const auto& ds:init.datasets) {

@@ -64,6 +64,10 @@ struct InitRuntimeConfig {
     std::vector<std::string> contains;
     std::string existing;
     int f77_max_path{};
+    int decom_type{};
+    int init_dq{};
+    InitConfig::ExtensionSelector science_ext;
+    InitConfig::ExtensionSelector dq_ext;
 };
 
 struct LensingRuntimeConfig {

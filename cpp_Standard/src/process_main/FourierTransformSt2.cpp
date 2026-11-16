@@ -27,7 +27,9 @@ namespace FourierTransformSt2 {
 // Method: Gate on the Stage-1 norm, require the Stage-3 catalog and header, keep
 //         source-only smooth-2 diagnostics, and publish through checked writers.
 // ==========================================
-void chipProcessFourierTSt2(const std::string& imageFile, const std::string& dirOutput) {
+static void chipProcessFourierTSt2(
+    const std::string& imageFile, const std::string& dirOutput,
+    const ImageProcessing::HoleSmoothingWeights& smoothing_weights) {
     const LensingRuntimeConfig& lensing =
         RuntimeConfigStore::get().lensing;
     const Universalblock::NormStatus normStatus =
@@ -135,6 +137,7 @@ void chipProcessFourierTSt2(const std::string& imageFile, const std::string& dir
     std::vector<float> source(stamp_size);
     std::vector<float> noise_product(stamp_size);
     std::vector<float> source_p(stamp_size);
+    std::vector<float> raw_source_p(stamp_size);
     std::vector<float> noise_p(stamp_size);
 
     for (int i = 0; i < nsource; ++i) {
@@ -149,7 +152,9 @@ void chipProcessFourierTSt2(const std::string& imageFile, const std::string& dir
         double pc = 0.0;
 
         // SNR retains the main-branch source-only smooth-2 definition.
-        ImageProcessing::getPower(ns, ns, source, source_p, 2, pc);
+        ImageProcessing::getPower(ns, ns, source, raw_source_p, 0, pc);
+        source_p = raw_source_p;
+        ImageProcessing::smoothImage55HoleLn(ns, ns, source_p, &smoothing_weights);
 
         int ns_2 = LensingConfig::ns_2;
         float cen_val = source_p[ns_2 * ns + ns_2];
@@ -170,8 +175,8 @@ void chipProcessFourierTSt2(const std::string& imageFile, const std::string& dir
                 ns, noise_product, LensingConfig::NstampType, noise_p)) {
             MPIFailure::abortWorld("prepare source noise power", noise_fits);
         }
-        if (!ImageProcessing::buildCorrectedPower(
-                ns, ns, source, noise_p, lensing.gal_smooth, source_p, pc)) {
+        if (!ImageProcessing::correctPower(
+                ns, raw_source_p, noise_p, lensing.gal_smooth, source_p, &smoothing_weights)) {
             MPIFailure::abortWorld("build corrected source power", noise_fits);
         }
 
@@ -197,21 +202,32 @@ void chipProcessFourierTSt2(const std::string& imageFile, const std::string& dir
 }
 
 // ==========================================
+// Function: Preserve standalone chip-level galaxy FFT processing
+// Method: Own weights for this call and delegate to the shared chip worker.
+// ==========================================
+void chipProcessFourierTSt2(const std::string& imageFile, const std::string& dirOutput) {
+    const ImageProcessing::HoleSmoothingWeights smoothing_weights;
+    chipProcessFourierTSt2(imageFile, dirOutput, smoothing_weights);
+}
+
+// ==========================================
 // Function: Run the Stage-6 galaxy FFT for one exposure
-// Method: Resolve the exposure's chip list and process each chip serially.
+// Method: Prepare smoothing weights once for this exposure and share them
+//         across its serial chip processing.
 // ==========================================
 void procFourierTSt2(int iexpo) {
     if (iexpo <= 0 || iexpo > static_cast<int>(ProcessMain::state.exposure_files.size())) {
         std::cerr << "Error: invalid iexpo index: " << iexpo << std::endl;
         return;
     }
+    const ImageProcessing::HoleSmoothingWeights smoothing_weights;
     std::string expo_file_path = ProcessMain::state.exposure_files[iexpo - 1];
     std::vector<std::string> image_files;
     std::string dir_output;
     UniversalUtils::getImageList(expo_file_path, image_files, dir_output);
 
     for (const auto& image_file : image_files) {
-        chipProcessFourierTSt2(image_file, dir_output);
+        chipProcessFourierTSt2(image_file, dir_output, smoothing_weights);
     }
 }
 

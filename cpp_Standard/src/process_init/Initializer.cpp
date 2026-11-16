@@ -14,11 +14,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <limits>
 #include <map>
+#include <numeric>
+#include <queue>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -37,13 +40,63 @@ struct Task {
     fs::path source;
 };
 
+struct ArchiveSchedule {
+    std::vector<int> job_indices;
+    std::vector<int> ranks;
+};
+
 // ==========================================
-// Function: Test whether a string ends with one exact suffix
-// Method: Compare the final suffix-sized span without locale transformations.
+// Function: Distribute archive jobs by estimated byte-processing cost
+// Method: Assign larger files first to the least-loaded rank with deterministic
+//         rank/index ties. Unreadable file metadata receives a minimal weight.
 // ==========================================
-bool endsWith(const std::string& value, const std::string& suffix) {
-    return value.size() >= suffix.size()
-           && value.compare(value.size() - suffix.size(), suffix.size(), suffix) == 0;
+ArchiveSchedule buildArchiveSchedule(const std::vector<fs::path>& sources, int rank_count) {
+    if (sources.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+        throw std::runtime_error("initializer job count exceeds the MPI int range");
+    ArchiveSchedule schedule;
+    schedule.job_indices.resize(sources.size());
+    schedule.ranks.reserve(sources.size());
+    std::iota(schedule.job_indices.begin(), schedule.job_indices.end(), 0);
+    std::vector<std::uintmax_t> weights(sources.size(), 1);
+    for (std::size_t index = 0; index < sources.size(); ++index) {
+        std::error_code error;
+        const auto size = fs::file_size(sources[index], error);
+        if (!error) weights[index] = std::max<std::uintmax_t>(1, size);
+    }
+    std::stable_sort(schedule.job_indices.begin(), schedule.job_indices.end(),
+        [&weights](int first, int second) { return weights[first] > weights[second]; });
+    using RankLoad = std::pair<long double, int>;
+    std::priority_queue<RankLoad, std::vector<RankLoad>, std::greater<RankLoad>> ranks;
+    for (int rank = 0; rank < rank_count; ++rank) ranks.push({0.0L, rank});
+    for (const auto job_index : schedule.job_indices) {
+        const auto rank = ranks.top();
+        ranks.pop();
+        schedule.ranks.push_back(rank.second);
+        ranks.push({rank.first + weights[job_index], rank.second});
+    }
+    return schedule;
+}
+
+// ==========================================
+// Function: Retain usable Science/DQ detector pairs from a shared archive
+// Method: Intersect generated filenames while preserving each product's HDU order.
+// ==========================================
+void retainPairedImages(std::vector<ExtractionResult>& results) {
+    std::set<fs::path> science_names;
+    std::set<fs::path> dq_names;
+    for (const auto& path : results[0].output_paths) science_names.insert(path.filename());
+    for (const auto& path : results[1].output_paths) dq_names.insert(path.filename());
+    for (std::size_t index = 0; index < results.size(); ++index) {
+        auto& result = results[index];
+        const auto& counterpart = index == 0 ? dq_names : science_names;
+        const auto before = result.output_paths.size();
+        result.output_paths.erase(std::remove_if(result.output_paths.begin(), result.output_paths.end(),
+            [&counterpart](const fs::path& path) { return !counterpart.count(path.filename()); }),
+            result.output_paths.end());
+        result.skipped_hdus += static_cast<int>(before - result.output_paths.size());
+        result.success = !result.output_paths.empty();
+        if (!result.success && result.error.empty()) result.error = "no usable Science/DQ detector pairs";
+    }
 }
 
 // ==========================================
@@ -115,7 +168,7 @@ std::vector<fs::path> discoverArchives(const fs::path& root,
         }
         if (regular) {
             const std::string filename = entry.path().filename().string();
-            if (endsWith(filename, InitConfig::ARCHIVE_SUFFIX)
+            if (isArchive(entry.path())
                 && startsWith(filename, prefix)
                 && matchesAnyToken(filename, tokens)) {
                 paths.push_back(PathUtils::normalizedAbsolute(entry.path()));
@@ -397,9 +450,17 @@ void createExposureDirectoriesFromPublishedList(const Config& config,
 }
 
 // ==========================================
-// Function: Serialize one durable initialization manifest
-// Method: Record fixed naming/order decisions, direct-read provenance, counts,
-//         existing-output policy, and every failed source path.
+// Function: Serialize a typed extension selector for initialization provenance
+// Method: Keep integer selectors numeric and escape string selectors as JSON.
+// ==========================================
+std::string selectorJson(const InitConfig::ExtensionSelector& selector) {
+    if (const auto* number = std::get_if<int>(&selector)) return std::to_string(*number);
+    return '"' + jsonEscape(std::get<std::string>(selector)) + '"';
+}
+
+// ==========================================
+// Function: Describe the products published by one initialization run
+// Method: Aggregate product results and record roots, selectors, and mode.
 // ==========================================
 std::string makeManifest(const Config& config,
                          const std::vector<Task>& tasks,
@@ -451,6 +512,10 @@ std::string makeManifest(const Config& config,
              << jsonEscape(InitConfig::CCDNUM_KEYWORD) << "\",\n"
              << "  \"dq_numbering\": \""
              << jsonEscape(InitConfig::CCDNUM_KEYWORD) << "\",\n"
+             << "  \"decom_type\": " << config.decom_type << ",\n"
+             << "  \"init_dq\": " << config.init_dq << ",\n"
+             << "  \"science_ext\": " << selectorJson(config.science_ext) << ",\n"
+             << "  \"dq_ext\": " << selectorJson(config.dq_ext) << ",\n"
              << "  \"science_root\": \"" << jsonEscape(config.science_root.string()) << "\",\n"
              << "  \"dq_root\": \"" << jsonEscape(config.dq_root.string()) << "\",\n"
              << "  \"output_root\": \"" << jsonEscape(config.output_root.string()) << "\",\n"
@@ -503,10 +568,19 @@ std::string makeManifest(const Config& config,
 //         contract for integrated workflow execution.
 // ==========================================
 void normalizeAndValidateConfig(Config& config) {
-    if (config.science_root.empty() || config.dq_root.empty() || config.output_root.empty()
+    if (config.science_root.empty() || config.output_root.empty()
         || config.target.empty() || config.filename_prefix.empty()) {
-        throw std::runtime_error("science root, DQ root, output root, target, and prefix are required");
+        throw std::runtime_error("science root, output root, target, and prefix are required");
     }
+    if (config.decom_type != 1 && config.decom_type != 2)
+        throw std::runtime_error("DecomType must be 1 or 2");
+    if (config.init_dq != 0 && config.init_dq != 1)
+        throw std::runtime_error("Init_Dq must be 0 or 1");
+    if (config.init_dq == 1 && config.decom_type == 2 && config.dq_root.empty())
+        throw std::runtime_error("DQ root is required when DecomType=2 and Init_Dq=1");
+    for (const auto& selector : {config.science_ext, config.dq_ext})
+        if (const auto* number = std::get_if<int>(&selector))
+            if (*number < 0) throw std::runtime_error("extension numbers must be non-negative");
     if (config.target == "." || config.target == ".."
         || config.target.find('/') != std::string::npos
         || config.target.find('\\') != std::string::npos) {
@@ -522,7 +596,9 @@ void normalizeAndValidateConfig(Config& config) {
     }
 
     config.science_root = PathUtils::normalizedAbsolute(config.science_root);
-    config.dq_root = PathUtils::normalizedAbsolute(config.dq_root);
+    if (config.init_dq == 0) config.dq_root.clear();
+    else if (config.decom_type == 1) config.dq_root = config.science_root;
+    else config.dq_root = PathUtils::normalizedAbsolute(config.dq_root);
     config.output_root = PathUtils::normalizedAbsolute(config.output_root);
     validatePipelinePath(config.output_root / config.target, 0);
 }
@@ -541,6 +617,7 @@ int runInitializer(const Config& input_config) {
     const fs::path target_root = config.output_root / config.target;
     std::vector<fs::path> science_sources;
     std::vector<fs::path> dq_sources;
+    ArchiveSchedule schedule;
     std::string setup_error;
     std::string run_token;
     int setup_ok = 1;
@@ -548,26 +625,31 @@ int runInitializer(const Config& input_config) {
     if (rank == 0) {
         try {
             if (PathUtils::isPathWithin(target_root, config.science_root)
-                || PathUtils::isPathWithin(target_root, config.dq_root)) {
+                || (!config.dq_root.empty() && PathUtils::isPathWithin(target_root, config.dq_root))) {
                 throw std::runtime_error(
                     "target output must not be inside either read-only source repository");
             }
             science_sources = discoverArchives(
                 config.science_root, config.filename_prefix, config.filename_tokens);
-            dq_sources = discoverArchives(
-                config.dq_root, config.filename_prefix, config.filename_tokens);
+            if (config.init_dq == 1) {
+                if (config.decom_type == 1) dq_sources = science_sources;
+                else dq_sources = discoverArchives(
+                    config.dq_root, config.filename_prefix, config.filename_tokens);
+            }
             if (science_sources.empty()) {
                 throw std::runtime_error(
-                    "no matching science " + std::string(InitConfig::ARCHIVE_SUFFIX)
-                    + " archives were found");
+                    "no matching Science FITS archives were found");
             }
-            if (dq_sources.empty()) {
+            if (config.init_dq == 1 && dq_sources.empty()) {
                 throw std::runtime_error(
-                    "no matching DQ " + std::string(InitConfig::ARCHIVE_SUFFIX)
-                    + " archives were found");
+                    "no matching DQ FITS archives were found");
             }
             validateUniqueStems(science_sources, ProductKind::Science);
-            validateUniqueStems(dq_sources, ProductKind::DqMask);
+            if (config.decom_type == 2) validateUniqueStems(dq_sources, ProductKind::DqMask);
+            std::vector<fs::path> job_sources = science_sources;
+            if (config.decom_type == 2)
+                job_sources.insert(job_sources.end(), dq_sources.begin(), dq_sources.end());
+            schedule = buildArchiveSchedule(job_sources, process_count);
             fs::create_directories(config.output_root);
             createPipelineDirectories(target_root);
             run_token = makeRunToken();
@@ -588,6 +670,13 @@ int runInitializer(const Config& input_config) {
     }
     broadcastPaths(science_sources, 0);
     broadcastPaths(dq_sources, 0);
+    const bool paired = config.decom_type == 1 && config.init_dq == 1;
+    const std::size_t job_count = paired ? science_sources.size()
+                                       : science_sources.size() + dq_sources.size();
+    schedule.job_indices.resize(job_count);
+    schedule.ranks.resize(job_count);
+    MPI_Bcast(schedule.job_indices.data(), static_cast<int>(job_count), MPI_INT, 0, communicator);
+    MPI_Bcast(schedule.ranks.data(), static_cast<int>(job_count), MPI_INT, 0, communicator);
     broadcastString(run_token, 0);
 
     std::vector<Task> tasks;
@@ -605,48 +694,64 @@ int runInitializer(const Config& input_config) {
     std::vector<int> local_skipped(tasks.size(), 0);
     const fs::path staging_root = target_root / ".fq_init_tmp" / run_token;
 
-    for (std::size_t task_index = static_cast<std::size_t>(rank);
-         task_index < tasks.size();
-         task_index += static_cast<std::size_t>(process_count)) {
-        const Task& task = tasks[task_index];
-        const std::string exposure_stem = (task.kind == ProductKind::Science)
-                                              ? archiveStem(task.source)
-                                              : dqOutputStem(task.source);
-        const fs::path final_directory = target_root
-                                          / (task.kind == ProductKind::Science ? "science" : "dqmask")
-                                          / exposure_stem;
-        const fs::path task_staging = staging_root / ("rank_" + std::to_string(rank))
-                                      / ("task_" + std::to_string(task_index));
-        const ExtractionResult result = extractArchive(
-            task.source, task.kind, final_directory, task_staging, config.existing_policy);
-        local_status[task_index] = result.success ? 1 : -1;
-        local_counts[task_index] = result.success
-                                       ? static_cast<int>(result.output_paths.size())
-                                       : 0;
-        local_resumed[task_index] = result.resumed ? 1 : 0;
-        local_skipped[task_index] = result.skipped_hdus;
-        if (!result.success) {
-            std::cerr << "[rank " << rank << "] failed " << task.source << ": "
-                      << result.error << std::endl;
+    for (std::size_t job_slot = 0; job_slot < job_count; ++job_slot) {
+        if (schedule.ranks[job_slot] != rank) continue;
+        const std::size_t job_index = static_cast<std::size_t>(schedule.job_indices[job_slot]);
+        std::vector<std::size_t> task_indices = {job_index};
+        if (paired) task_indices.push_back(science_sources.size() + job_index);
+        std::vector<ExtractionRequest> requests;
+        for (const auto task_index : task_indices) {
+            const Task& task = tasks[task_index];
+            const bool science = task.kind == ProductKind::Science;
+            const std::string stem = science || config.decom_type == 1
+                                         ? archiveStem(task.source) : dqOutputStem(task.source);
+            requests.push_back({task.kind, science ? config.science_ext : config.dq_ext,
+                target_root / (science ? "science" : "dqmask") / stem, stem});
         }
-        if (task.kind == ProductKind::Science && result.success
-            && !result.output_paths.empty()) {
-            try {
-                const std::string exposure = archiveStem(task.source);
-                const fs::path list_path = target_root / "expolists" / (exposure + ".list");
-                validatePipelinePath(list_path, config.f77_max_path);
-                for (const fs::path& image_path : result.output_paths) {
-                    validatePipelinePath(image_path, config.f77_max_path);
+        const fs::path task_staging = staging_root / ("rank_" + std::to_string(rank))
+                                      / ("job_" + std::to_string(job_index));
+        auto results = extractArchive(tasks[job_index].source, requests,
+                                      task_staging, config.existing_policy);
+        if (paired) retainPairedImages(results);
+        for (std::size_t index = 0; index < task_indices.size(); ++index) {
+            const auto task_index = task_indices[index];
+            const Task& task = tasks[task_index];
+            const auto& result = results[index];
+            local_status[task_index] = result.success ? 1 : -1;
+            local_counts[task_index] = result.success
+                                          ? static_cast<int>(result.output_paths.size())
+                                          : 0;
+            local_resumed[task_index] = result.resumed ? 1 : 0;
+            local_skipped[task_index] = result.skipped_hdus;
+            if (!result.success) {
+                std::cerr << "[rank " << rank << "] failed " << task.source << ": "
+                          << result.error << std::endl;
+            }
+            if (task.kind == ProductKind::Science && result.success
+                && !result.output_paths.empty()) {
+                try {
+                    const std::string exposure = archiveStem(task.source);
+                    const fs::path list_path = target_root / "expolists" / (exposure + ".list");
+                    validatePipelinePath(list_path, config.f77_max_path);
+                    for (const fs::path& image_path : result.output_paths) {
+                        validatePipelinePath(image_path, config.f77_max_path);
+                    }
+                    std::ostringstream exposure_list;
+                    for (const fs::path& image_path : result.output_paths) {
+                        exposure_list << image_path.string() << '\n';
+                    }
+                    writeAtomic(list_path, exposure_list.str());
+                } catch (const std::exception& exception) {
+                    local_status[task_index] = -1;
+                    std::cerr << "[rank " << rank << "] failed to publish per-exposure list for "
+                              << task.source << ": " << exception.what() << std::endl;
                 }
-                std::ostringstream exposure_list;
-                for (const fs::path& image_path : result.output_paths) {
-                    exposure_list << image_path.string() << '\n';
-                }
-                writeAtomic(list_path, exposure_list.str());
-            } catch (const std::exception& exception) {
-                local_status[task_index] = -1;
-                std::cerr << "[rank " << rank << "] failed to publish per-exposure list for "
-                          << task.source << ": " << exception.what() << std::endl;
+            }
+            if (task.kind == ProductKind::Science && !result.success
+                && config.existing_policy != ExistingPolicy::Fail) {
+                std::error_code error;
+                fs::remove(target_root / "expolists" / (archiveStem(task.source) + ".list"), error);
+                if (error) local_status[task_index] = -1;
             }
         }
     }

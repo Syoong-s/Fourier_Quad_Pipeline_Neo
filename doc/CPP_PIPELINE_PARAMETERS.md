@@ -60,16 +60,24 @@ Configured in `config/InitConfig.hpp` and `config/pathconfig.hpp`. Compiled abso
 | `DatasetSpec::target` (`std::string`) | `"gband"` | `[init].datasets` | One nonempty output-directory component, not `.`, `..` or a path; unique within the dataset list. |
 | `DatasetSpec::prefix` (`std::string`) | `"c4d_"` | `[init].datasets` | Nonempty archive basename prefix paired with target. |
 | `SCIENCE_ROOT` (`const char*`) | `"/path/to/archive/science"` | `[init].science_root` | Readable Science archive root. |
-| `DQ_ROOT` (`const char*`) | `"/path/to/archive/dqmask"` | `[init].dq_root` | Readable DQ archive root. Check both initialization and selected mask consumers before omitting DQ. |
+| `DQ_ROOT` (`const char*`) | `"/path/to/archive/dqmask"` | `[init].dq_root` | DQ archive root for `DecomType=2` with `Init_Dq=1`. |
 | `OUTPUT_ROOT` (`const char*`) | `"/path/to/processed/dir"` | `[init].output_root` | Writable parent for dataset trees and published exposure lists. |
 | `DATASETS` (`std::vector<DatasetSpec>`) | `{{"gband", "c4d_"}}` | `[init].datasets` | Comma-separated `TARGET:PREFIX` pairs; enabled dataset phases run sequentially for each pair. |
 | `CONTAINS` (`std::vector<std::string>`) | `{"v1"}` | `[init].contains` | Case-sensitive archive basename tokens, OR matched. An active empty list removes this filter. |
-| `ARCHIVE_SUFFIX` (`const char*`) | `".fits.fz"` | No | Case-sensitive archive suffix, removed when forming exposure stems. |
+| `DecomType` (`int`) | `2` | `[init].DecomType` | `1` extracts Science/DQ from the same archive under `science_root`. `2` uses separate Science/DQ roots. |
+| `Init_Dq` (`int`) | `1` | `[init].Init_Dq` | `0` extracts Science only. `1` enables DQ extraction. Independent of `[lensing].include_mask`. |
+| `Science_Ext` (`std::variant<std::string,int>`) | `""` | `[init].Science_Ext` | Science selector used in both modes. Name, layer suffix, or non-negative FITS extension number. Empty disables extension filtering. |
+| `Dq_Ext` (`std::variant<std::string,int>`) | `""` | `[init].Dq_Ext` | DQ selector used when DQ is enabled in either mode. Same syntax as `Science_Ext`. |
+| `ARCHIVE_SUFFIX` (`const char*`) | `".fits.fz"` | No | Case-sensitive configured suffix. Ordinary `.fits` files are also accepted. Matched suffixes are removed from exposure stems. |
 | `CCDNUM_KEYWORD` (`const char*`) | `"CCDNUM"` | No | FITS keyword holding physical detector identity; do not substitute HDU sequence numbers. |
 | `DQ_STEM_REPLACE_FROM` (`const char*`) | `"ood"` | No | Substring replaced throughout a DQ stem to match the Science exposure. Empty disables replacement. |
 | `DQ_STEM_REPLACE_TO` (`const char*`) | `"ooi"` | No | Replacement substring; change together with the source token. |
 | `EXISTING` (`const char*`) | `"fail"` | `[init].existing` | `fail`, `resume` or `overwrite`. Choose deliberately when outputs already exist. |
 | `F77_MAX_PATH` (`int`) | `0` | `[init].f77_max_path` | Nonnegative generated-path length limit; `0` disables this compatibility guard. |
+
+INI keys are case-insensitive. An unquoted integer uses FITS extension numbering with `0` for PRIMARY and `1` for the first extension. A quoted integer remains an extension name. String comparison is case-sensitive. `SCI` matches both `SCI` and `DET11.SCI`, while `DET11.SCI` selects that complete name. Selection bypass is evaluated separately for each detector. A detector with one two-dimensional image bypasses the selector, including when the archive contains many detectors. Detectors with multiple image layers apply the selector. The internal shared extraction API accepts several product requests through one reader.
+
+Output `CCDNUM` is resolved from an existing native integer `CCDNUM`, then `DET_ID`, a `DETnn` extension name, or a positive `EXTVER`. Images with missing or invalid detector identities are skipped. In shared-archive mode both products use the Science exposure stem, and published lists contain only detector pairs with successful Science and DQ outputs. Successfully extracted unpaired files remain available for a later `resume` run.
 
 ## Tile naming
 

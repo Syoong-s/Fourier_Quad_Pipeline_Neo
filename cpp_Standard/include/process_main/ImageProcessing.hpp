@@ -44,15 +44,39 @@ namespace ImageProcessing {
     void smoothGrid55_3rd_order(std::vector<float>& f);
     void smoothImage55(int nx, int ny, std::vector<float>& map, int ord);
 
+    // ==========================================
+    // Structure: Own fixed-neighborhood smoothing weights for one exposure
+    // Method: Retain valid sample indices and double-precision center weights
+    //         for each possible hole position in the 5x5 neighborhood.
+    // ==========================================
+    struct HoleSmoothingWeights {
+        struct Kernel {
+            std::array<int, 21> indices{};
+            std::array<double, 21> weights{};
+            int count = 0;
+        };
+
+        std::array<Kernel, 25> kernels{};
+
+        // ==========================================
+        // Function: Precompute the center prediction for each hole position
+        // Method: Solve unit RHS columns through the existing pivoted QR model.
+        // ==========================================
+        HoleSmoothingWeights();
+    };
+
     // Image smoothing with holes (excludes central pixel)
     void smoothGrid55WithHole(const std::vector<float>& f, int xh, int yh, float& fc);
-    void smoothImage55Hole(int nx, int ny, std::vector<float>& map);
-    void smoothImage55HoleLn(int nx, int ny, std::vector<float>& map);
+    void smoothImage55Hole(int nx, int ny, std::vector<float>& map,
+                           const HoleSmoothingWeights* weights = nullptr);
+    void smoothImage55HoleLn(int nx, int ny, std::vector<float>& map,
+                             const HoleSmoothingWeights* weights = nullptr);
 
     // Power spectrum utilities
     void subtractNoisePower(int n, std::vector<float>& sourcePower,
                             const std::vector<float>& noisePower);
-    void smoothPower(int nx, int ny, std::vector<float>& power, int smoothMode);
+    void smoothPower(int nx, int ny, std::vector<float>& power, int smoothMode,
+                     const HoleSmoothingWeights* weights = nullptr);
     void subtractPowerEdgeMean(int n, std::vector<float>& power);
     bool prepareNoisePower(int n,
                            const std::vector<float>& noiseProduct,
@@ -63,7 +87,16 @@ namespace ImageProcessing {
                              const std::vector<float>& noisePower,
                              int smoothMode,
                              std::vector<float>& correctedPower,
-                             double& pc);
+                             double& pc,
+                             const HoleSmoothingWeights* weights = nullptr);
+    // ==========================================
+    // Function: Correct a source spectrum already available to the caller
+    // Method: Apply noise subtraction, smoothing, and edge subtraction in order.
+    // ==========================================
+    bool correctPower(int n, const std::vector<float>& rawPower,
+                      const std::vector<float>& noisePower, int smoothMode,
+                      std::vector<float>& correctedPower,
+                      const HoleSmoothingWeights* weights = nullptr);
     void regularizePower(int nx, int ny, std::vector<float>& power, int star_smooth);
     void getPowerShape(int nx, int ny, const std::vector<float>& power, double& e, double thresh_ratio);
 

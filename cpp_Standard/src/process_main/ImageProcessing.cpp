@@ -6,6 +6,8 @@
 #include <cmath>
 #include <complex>
 #include <memory>
+#include <optional>
+#include <stdexcept>
 #include <vector>
 #include <array>
 #include <Eigen/Dense>
@@ -106,6 +108,100 @@ namespace ImageProcessing {
             thread_local std::unique_ptr<SynthesisInverseWorkspace> workspace;
             if (!workspace || workspace->size() != size) {
                 workspace = std::make_unique<SynthesisInverseWorkspace>(size);
+            }
+            return *workspace;
+        }
+
+        // ==========================================
+        // Class: Own one aligned ordinary complex FFT workspace
+        // Method: Bind the plan to persistent FFTW-allocated storage and retain
+        //         the existing forward normalization for every execution.
+        // ==========================================
+        class ComplexFFTWorkspace {
+        public:
+            // ==========================================
+            // Function: Prepare a fixed-shape transform
+            // Method: Allocate aligned storage once and create its in-place plan.
+            // ==========================================
+            ComplexFFTWorkspace(int nx, int ny, int direction)
+                : nx_(nx), ny_(ny), direction_(direction),
+                  count_(static_cast<std::size_t>(nx) * ny) {
+                data_ = reinterpret_cast<std::complex<float>*>(fftwf_alloc_complex(count_));
+                if (data_ == nullptr) throw std::bad_alloc();
+                std::uninitialized_default_construct_n(data_, count_);
+                auto* fftw_data = reinterpret_cast<fftwf_complex*>(data_);
+                plan_ = fftwf_plan_dft_2d(
+                    ny_, nx_, fftw_data, fftw_data, direction_, FFTW_ESTIMATE);
+                if (plan_ == nullptr) {
+                    std::destroy_n(data_, count_);
+                    fftwf_free(data_);
+                    throw std::runtime_error("cannot create ordinary complex FFT plan");
+                }
+            }
+
+            // ==========================================
+            // Function: Release the transform and its bound storage
+            // Method: Destroy the plan before freeing its input/output buffer.
+            // ==========================================
+            ~ComplexFFTWorkspace() {
+                fftwf_destroy_plan(plan_);
+                std::destroy_n(data_, count_);
+                fftwf_free(data_);
+            }
+
+            ComplexFFTWorkspace(const ComplexFFTWorkspace&) = delete;
+            ComplexFFTWorkspace& operator=(const ComplexFFTWorkspace&) = delete;
+
+            // ==========================================
+            // Function: Check the dimensions used to create this workspace
+            // Method: Compare the fixed shape for bounded per-direction reuse.
+            // ==========================================
+            bool matches(int nx, int ny) const {
+                return nx_ == nx && ny_ == ny;
+            }
+
+            // ==========================================
+            // Function: Access one aligned complex sample
+            // Method: Preserve the caller's complex representation in aligned storage.
+            // ==========================================
+            std::complex<float>& value(std::size_t index) {
+                return data_[index];
+            }
+
+            // ==========================================
+            // Function: Execute the retained ordinary transform
+            // Method: Normalize forward samples by the original grid area.
+            // ==========================================
+            void execute() {
+                fftwf_execute(plan_);
+                if (direction_ == FFTW_FORWARD) {
+                    const float norm = 1.0f / static_cast<float>(count_);
+                    for (std::size_t index = 0; index < count_; ++index) {
+                        data_[index] *= norm;
+                    }
+                }
+            }
+
+        private:
+            int nx_;
+            int ny_;
+            int direction_;
+            std::size_t count_;
+            std::complex<float>* data_ = nullptr;
+            fftwf_plan plan_ = nullptr;
+        };
+
+        // ==========================================
+        // Function: Reuse ordinary forward and backward FFT workspaces
+        // Method: Retain one shape per direction on each thread and rebuild
+        //         only the workspace whose requested dimensions change.
+        // ==========================================
+        ComplexFFTWorkspace& complexFFTWorkspace(int nx, int ny, int direction) {
+            thread_local std::unique_ptr<ComplexFFTWorkspace> forward;
+            thread_local std::unique_ptr<ComplexFFTWorkspace> backward;
+            auto& workspace = direction == FFTW_FORWARD ? forward : backward;
+            if (!workspace || !workspace->matches(nx, ny)) {
+                workspace = std::make_unique<ComplexFFTWorkspace>(nx, ny, direction);
             }
             return *workspace;
         }
@@ -878,14 +974,51 @@ namespace ImageProcessing {
     }
 
     // ==========================================
-    // Function: Smooth a periodic image while excluding a local hole.
-    // Method: Preserve F77 (x,y) semantics in row-major y*nx+x storage.
+    // Function: Precompute the center prediction for each hole position
+    // Method: Keep the original sample ordering and pivoted QR, then retain
+    //         its linear response to each valid neighborhood sample.
     // ==========================================
-    void smoothImage55Hole(int nx, int ny, std::vector<float>& map) {
+    HoleSmoothingWeights::HoleSmoothingWeights() {
+        for (int xh = -2; xh <= 2; ++xh) {
+            for (int yh = -2; yh <= 2; ++yh) {
+                auto& kernel = kernels[(xh + 2) * 5 + yh + 2];
+                for (int x = -2; x <= 2; ++x) {
+                    for (int y = -2; y <= 2; ++y) {
+                        if (std::abs(x) == 2 && std::abs(y) == 2) continue;
+                        if (x == xh && y == yh) continue;
+                        kernel.indices[kernel.count++] = (x + 2) * 5 + y + 2;
+                    }
+                }
+                Eigen::MatrixXd design(kernel.count, 6);
+                for (int sample = 0; sample < kernel.count; ++sample) {
+                    const double x = kernel.indices[sample] / 5 - 2;
+                    const double y = kernel.indices[sample] % 5 - 2;
+                    design.row(sample) << 1.0, x, y, x*x, x*y, y*y;
+                }
+                const Eigen::MatrixXd response = design.colPivHouseholderQr().solve(
+                    Eigen::MatrixXd::Identity(kernel.count, kernel.count));
+                for (int sample = 0; sample < kernel.count; ++sample)
+                    kernel.weights[sample] = response(0, sample);
+            }
+        }
+    }
+
+    // ==========================================
+    // Function: Smooth a periodic image while excluding a local hole
+    // Method: Reuse exposure-owned weights and preserve F77 (x,y) sample
+    //         ordering. Standalone callers prepare weights for this call.
+    // ==========================================
+    void smoothImage55Hole(int nx, int ny, std::vector<float>& map,
+                           const HoleSmoothingWeights* weights) {
+        std::optional<HoleSmoothingWeights> local_weights;
+        if (weights == nullptr) {
+            local_weights.emplace();
+            weights = &*local_weights;
+        }
         std::vector<float> temp(nx * ny, 0.0f);
         int cx = nx / 2;
         int cy = ny / 2;
-        std::vector<float> f(25);
+        std::array<float, 25> f;
 
         for (int i = 0; i < nx; ++i) {
             for (int j = 0; j < ny; ++j) {
@@ -904,9 +1037,11 @@ namespace ImageProcessing {
                     yh = 2;
                 }
 
-                float fc = 0.0f;
-                smoothGrid55WithHole(f, xh, yh, fc);
-                temp[j * nx + i] = fc;
+                const auto& kernel = weights->kernels[(xh + 2) * 5 + yh + 2];
+                double value = 0.0;
+                for (int sample = 0; sample < kernel.count; ++sample)
+                    value += kernel.weights[sample] * f[kernel.indices[sample]];
+                temp[j * nx + i] = static_cast<float>(value);
             }
         }
 
@@ -918,7 +1053,8 @@ namespace ImageProcessing {
     // Method: Add the smallest scale-aware offset that makes every log argument positive, smooth
     //         a temporary log map, and commit only a fully finite inverse transform.
     // ==========================================
-    void smoothImage55HoleLn(int nx, int ny, std::vector<float>& map) {
+    void smoothImage55HoleLn(int nx, int ny, std::vector<float>& map,
+                             const HoleSmoothingWeights* weights) {
         if (nx <= 0 || ny <= 0
             || map.size() != static_cast<std::size_t>(nx) * static_cast<std::size_t>(ny)
             || map.empty()) {
@@ -949,7 +1085,7 @@ namespace ImageProcessing {
             transformed[i] = static_cast<float>(logged);
         }
 
-        smoothImage55Hole(nx, ny, transformed);
+        smoothImage55Hole(nx, ny, transformed, weights);
 
         for (float& value : transformed) {
             const double restored = std::exp(static_cast<double>(value)) - offset;
@@ -979,11 +1115,12 @@ namespace ImageProcessing {
     // Method: Dispatch mode 1 to linear hole smoothing, mode 2 to signed-safe log smoothing, and
     //         leave mode 0 or unsupported values unchanged.
     // ==========================================
-    void smoothPower(int nx, int ny, std::vector<float>& power, int smoothMode) {
+    void smoothPower(int nx, int ny, std::vector<float>& power, int smoothMode,
+                     const HoleSmoothingWeights* weights) {
         if (smoothMode == 1) {
-            smoothImage55Hole(nx, ny, power);
+            smoothImage55Hole(nx, ny, power, weights);
         } else if (smoothMode == 2) {
-            smoothImage55HoleLn(nx, ny, power);
+            smoothImage55HoleLn(nx, ny, power, weights);
         }
     }
 
@@ -1036,15 +1173,16 @@ namespace ImageProcessing {
 
     // ==========================================
     // Function: Build one noise-corrected source power spectrum
-    // Method: Compute raw source power with literal smooth mode 0, subtract prepared noise, apply
-    //         configured corrected-power smoothing, then remove the smoothed outer-edge mean.
+    // Method: Compute raw source power once and delegate its noise correction
+    //         to the shared already-transformed-power entry point.
     // ==========================================
     bool buildCorrectedPower(int nx, int ny,
                              const std::vector<float>& sourceStamp,
                              const std::vector<float>& noisePower,
                              int smoothMode,
                              std::vector<float>& correctedPower,
-                             double& pc) {
+                             double& pc,
+                             const HoleSmoothingWeights* weights) {
         if (nx <= 0 || ny <= 0 || nx != ny || smoothMode < 0) {
             return false;
         }
@@ -1054,9 +1192,25 @@ namespace ImageProcessing {
             return false;
         }
         getPower(nx, ny, sourceStamp, correctedPower, 0, pc);
-        subtractNoisePower(nx, correctedPower, noisePower);
-        smoothPower(nx, ny, correctedPower, smoothMode);
-        subtractPowerEdgeMean(nx, correctedPower);
+        return correctPower(nx, correctedPower, noisePower, smoothMode, correctedPower, weights);
+    }
+
+    // ==========================================
+    // Function: Correct an already-computed source power spectrum
+    // Method: Copy the raw grid, subtract noise, smooth, and remove the edge
+    //         mean in the established order. The output may alias rawPower.
+    // ==========================================
+    bool correctPower(int n, const std::vector<float>& rawPower,
+                      const std::vector<float>& noisePower, int smoothMode,
+                      std::vector<float>& correctedPower,
+                      const HoleSmoothingWeights* weights) {
+        if (n <= 0 || smoothMode < 0) return false;
+        const std::size_t elements = static_cast<std::size_t>(n) * n;
+        if (rawPower.size() != elements || noisePower.size() != elements) return false;
+        correctedPower = rawPower;
+        subtractNoisePower(n, correctedPower, noisePower);
+        smoothPower(n, n, correctedPower, smoothMode, weights);
+        subtractPowerEdgeMean(n, correctedPower);
         return std::all_of(correctedPower.begin(), correctedPower.end(),
                            [](float value) { return std::isfinite(value); });
     }
@@ -1232,44 +1386,52 @@ namespace ImageProcessing {
 
     // ==========================================
     // Function: Perform F77-equivalent 2D complex FFT
-    // Method: FFTPACK CFFT2F normalizes forward transforms by n1*n2; FFTW does not, so apply the scale here.
+    // Method: Reuse the fixed-buffer plan and copy the normalized result back
+    //         into the caller's existing complex-vector representation.
     // ==========================================
     void FFT2D(int n1, int n2, std::vector<std::complex<float>>& arr, int direction) {
-        int fftw_dir = (direction == 1) ? FFTW_FORWARD : FFTW_BACKWARD;
-        fftwf_complex* data = reinterpret_cast<fftwf_complex*>(arr.data());
-        fftwf_plan plan = fftwf_plan_dft_2d(n2, n1, data, data, fftw_dir, FFTW_ESTIMATE);
-        fftwf_execute(plan);
-        fftwf_destroy_plan(plan);
-
+        const std::size_t count = static_cast<std::size_t>(n1) * n2;
+        if (n1 <= 0 || n2 <= 0 || arr.size() < count)
+            throw std::invalid_argument("complex FFT dimensions do not match its input");
+        const int fftw_direction = direction == 1 ? FFTW_FORWARD : FFTW_BACKWARD;
+        auto& workspace = complexFFTWorkspace(n1, n2, fftw_direction);
+        for (std::size_t index = 0; index < count; ++index) {
+            workspace.value(index) = arr[index];
+        }
+        workspace.execute();
+        for (std::size_t index = 0; index < count; ++index) {
+            arr[index] = workspace.value(index);
+        }
         if (direction == 1) {
-            float norm = 1.0f / static_cast<float>(n1 * n2);
-            for (auto& val : arr) {
-                val *= norm;
-            }
+            const float norm = 1.0f / static_cast<float>(count);
+            for (std::size_t index = count; index < arr.size(); ++index) arr[index] *= norm;
         }
     }
 
     // ==========================================
     // Function: Compute F77-equivalent shifted FFT power spectrum
-    // Method: Use FFT2D's F77-equivalent forward normalization, then compute |FFT|^2 and fftshift.
+    // Method: Fill the cached forward workspace directly, then apply the
+    //         established normalization, power, fftshift, and smoothing.
     // ==========================================
     void getPower(int n1, int n2, const std::vector<float>& map, std::vector<float>& power, int smooth, double& pc) {
+        const std::size_t count = static_cast<std::size_t>(n1) * n2;
+        if (n1 <= 0 || n2 <= 0 || map.size() < count)
+            throw std::invalid_argument("power FFT dimensions do not match its input");
         int n1_2 = n1 / 2;
         int n2_2 = n2 / 2;
 
-        std::vector<std::complex<float>> arr(n1 * n2);
-        for (int i = 0; i < n1 * n2; ++i) {
-            arr[i] = std::complex<float>(map[i], 0.0f);
+        auto& workspace = complexFFTWorkspace(n1, n2, FFTW_FORWARD);
+        for (std::size_t index = 0; index < count; ++index) {
+            workspace.value(index) = {map[index], 0.0f};
         }
-
-        FFT2D(n1, n2, arr, 1);
+        workspace.execute();
 
         power.resize(n1 * n2);
         for (int i = 0; i < n1; ++i) {
             int ii = (i + n1_2) % n1;
             for (int j = 0; j < n2; ++j) {
                 int jj = (j + n2_2) % n2;
-                float val = std::abs(arr[j * n1 + i]);
+                float val = std::abs(workspace.value(static_cast<std::size_t>(j) * n1 + i));
                 power[jj * n1 + ii] = static_cast<float>(val * val);
             }
         }

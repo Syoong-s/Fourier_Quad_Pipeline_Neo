@@ -36,19 +36,6 @@ bool coefficientsAreFinite(
 }
 
 // ==========================================
-// Function: Evaluate one tensor-product polynomial on a legacy coordinate
-// Method: Reuse the current checked basis definition and coefficient ordering.
-// ==========================================
-double evaluateLegacy(
-    double x,
-    double y,
-    int nct,
-    int ncx,
-    const std::vector<double>& coefficients) {
-    return UniversalUtils::funcVal(x, y, nct, ncx, coefficients);
-}
-
-// ==========================================
 // Function: Compute a small exact binomial coefficient
 // Method: Multiply the shorter factorial ratio in double precision.
 // ==========================================
@@ -141,6 +128,11 @@ bool legacySigmaPlaneIsPositive(
 
 }  // namespace
 
+// ==========================================
+// Function: Estimate and subtract one legacy amplifier background
+// Method: Preserve seeded sampling and both fits while reusing local axis
+//         powers for the rough and final full-region subtractions.
+// ==========================================
 bool setBackground(
     int x_start,
     int x_end,
@@ -206,11 +198,18 @@ bool setBackground(
     UniversalUtils::fit2D(rough_points, 4, 2, rough_coefficients);
     if (!coefficientsAreFinite(rough_coefficients, 4)) return false;
 
+    std::vector<double> x_coordinates(x_end - x_start);
+    std::vector<double> y_coordinates(y_end - y_start);
+    for (int x = x_start; x < x_end; ++x)
+        x_coordinates[x - x_start] = (x + 1) * ratio;
+    for (int y = y_start; y < y_end; ++y)
+        y_coordinates[y - y_start] = (y + 1) * ratio;
+    const UniversalUtils::PolynomialGridBasis rough_basis(
+        x_coordinates, y_coordinates, 4, 2);
     for (int x = x_start; x < x_end; ++x) {
         for (int y = y_start; y < y_end; ++y) {
-            const double background = evaluateLegacy(
-                (x + 1) * ratio, (y + 1) * ratio,
-                4, 2, rough_coefficients);
+            const double background = rough_basis.evaluate(
+                x - x_start, y - y_start, rough_coefficients);
             image[static_cast<std::size_t>(y) * nx + x] -=
                 static_cast<float>(background);
         }
@@ -290,11 +289,12 @@ bool setBackground(
     std::vector<double> fine_coefficients;
     UniversalUtils::fit2D(block_points, nct, ncx, fine_coefficients);
     if (!coefficientsAreFinite(fine_coefficients, nct)) return false;
+    const UniversalUtils::PolynomialGridBasis final_basis(
+        x_coordinates, y_coordinates, nct, ncx);
     for (int x = x_start; x < x_end; ++x) {
         for (int y = y_start; y < y_end; ++y) {
-            const double background = evaluateLegacy(
-                (x + 1) * ratio, (y + 1) * ratio,
-                nct, ncx, fine_coefficients);
+            const double background = final_basis.evaluate(
+                x - x_start, y - y_start, fine_coefficients);
             image[static_cast<std::size_t>(y) * nx + x] -=
                 static_cast<float>(background);
         }
