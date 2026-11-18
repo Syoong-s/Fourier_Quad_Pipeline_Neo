@@ -1,7 +1,5 @@
 #include "process_extcat/process_extcat.hpp"
 
-#include "general/CatalogTileNaming.hpp"
-#include "general/MPIUtils.hpp"
 #include "general/MPIScheduler.hpp"
 #include "general/PathUtils.hpp"
 #include "pathconfig.hpp"
@@ -11,13 +9,11 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
-#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <map>
@@ -26,7 +22,6 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
-#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -36,59 +31,17 @@ namespace fs = std::filesystem;
 
 // ==========================================
 // Structure: Describe one inspected input catalog
-// Method: Retain its path, byte range, delimiter, output projection, raw coordinate columns,
+// Method: Retain its path, first data position, delimiter, output projection, raw coordinate columns,
 //         and root-only output header for deterministic merging.
 // ==========================================
 struct FileMetadata {
-    fs::path path;
-    std::uint64_t data_offset = 0;
-    std::uint64_t file_size = 0;
+    CatalogTilePipeline::InputFile input;
     ProcessExtcat::Delimiter delimiter = ProcessExtcat::Delimiter::Whitespace;
     std::size_t input_column_count = 0;
     std::size_t ra_column = 4;
     std::size_t dec_column = 5;
     std::vector<std::size_t> columns;
     std::vector<std::string> output_header;
-};
-
-// ==========================================
-// Structure: Describe one deterministic input byte-range task
-// Method: Identify the source file and half-open byte interval independently of MPI rank.
-// ==========================================
-struct Task {
-    std::uint64_t id = 0;
-    std::size_t file_index = 0;
-    std::uint64_t begin = 0;
-    std::uint64_t end = 0;
-};
-
-// ==========================================
-// Structure: Accumulate task-level row counters
-// Method: Separate accepted and policy-skipped malformed records for MPI reduction.
-// ==========================================
-struct TaskStats {
-    std::uint64_t accepted_rows = 0;
-    std::uint64_t malformed_rows = 0;
-};
-
-// ==========================================
-// Structure: Identify one integral-degree sky tile
-// Method: Store lower RA and Dec boundaries and order them deterministically.
-// ==========================================
-struct TileKey {
-    int ra_lower = 0;
-    int dec_lower = 0;
-
-    // ==========================================
-    // Function: Order sky tile keys
-    // Method: Compare RA first and declination second for stable map traversal.
-    // ==========================================
-    bool operator<(const TileKey& other) const {
-        if (ra_lower != other.ra_lower) {
-            return ra_lower < other.ra_lower;
-        }
-        return dec_lower < other.dec_lower;
-    }
 };
 
 // ==========================================
@@ -143,42 +96,6 @@ bool matchesFilenameTokens(const std::string& basename,
     return std::any_of(tokens.begin(), tokens.end(), [&](const std::string& token) {
         return basename.find(token) != std::string::npos;
     });
-}
-
-// ==========================================
-// Function: Recognize one pipeline-generated tile basename
-// Method: Apply the configured source-catalog prefix and shared fixed-suffix grammar.
-// ==========================================
-bool isGeneratedTileName(const std::string& basename) {
-    return CatalogTileNaming::isTileFilename(
-        basename, ExtCatConfig::SOURCE_CAT_TILE_PREFIX);
-}
-
-// ==========================================
-// Function: Broadcast one dynamically sized string
-// Method: Send an integer byte count followed by the contiguous character payload.
-// ==========================================
-void broadcastString(std::string& value, int root_rank) {
-    std::string error;
-    if (!MPIUtils::broadcastString(value, root_rank, error)) {
-        throw std::runtime_error(error);
-    }
-}
-
-// ==========================================
-// Function: Report the first processing error from every failed MPI rank
-// Method: Broadcast each rank's optional message in rank order and print only on rank zero.
-// ==========================================
-void reportRankErrors(const std::string& local_error) {
-    const int rank = MPIScheduler::state.rank;
-    const int world_size = MPIScheduler::state.size;
-    for (int source_rank = 0; source_rank < world_size; ++source_rank) {
-        std::string message = rank == source_rank ? local_error : std::string();
-        broadcastString(message, source_rank);
-        if (rank == 0 && !message.empty()) {
-            std::cerr << "process_extcat rank " << source_rank << ": " << message << '\n';
-        }
-    }
 }
 
 // ==========================================
@@ -424,40 +341,6 @@ std::string joinProjectedRow(const std::vector<std::string>& projected) {
 }
 
 // ==========================================
-// Function: Map celestial coordinates to one integral-degree tile
-// Method: Accept RA in [0,360], wrap the exact 360 boundary to zero, and include
-//         the exact north pole in the final [89,90] declination tile.
-// ==========================================
-bool coordinateTile(double ra, double dec, TileKey& tile, std::string& error) {
-    if (ra < 0.0 || ra > 360.0) {
-        error = "right ascension is outside [0, 360] degrees: " + std::to_string(ra);
-        return false;
-    }
-    if (dec < -90.0 || dec > 90.0) {
-        error = "declination is outside [-90, 90] degrees: " + std::to_string(dec);
-        return false;
-    }
-    const double normalized_ra = ra == 360.0 ? 0.0 : ra;
-    const double bounded_dec = dec == 90.0
-                                   ? std::nextafter(90.0, -std::numeric_limits<double>::infinity())
-                                   : dec;
-    tile.ra_lower = static_cast<int>(std::floor(normalized_ra));
-    tile.dec_lower = static_cast<int>(std::floor(bounded_dec));
-    return true;
-}
-
-// ==========================================
-// Function: Build the pipeline filename for one one-degree tile
-// Method: Apply the configured source prefix through the shared boundary grammar.
-// ==========================================
-std::string tileFilename(const TileKey& tile) {
-    return CatalogTileNaming::tileFilename(
-        ExtCatConfig::SOURCE_CAT_TILE_PREFIX,
-        tile.ra_lower,
-        tile.dec_lower);
-}
-
-// ==========================================
 // Function: Construct one projected commented output header
 // Method: Join the validated effective field names with one leading hash marker.
 // ==========================================
@@ -549,17 +432,18 @@ FileMetadata inspectFile(const fs::path& path, const ProcessExtcat::Config& conf
     }
 
     FileMetadata metadata;
-    metadata.path = path;
-    metadata.file_size = static_cast<std::uint64_t>(fs::file_size(path));
+    metadata.input.path = path;
     bool header_seen = false;
     bool schema_configured = false;
     ProcessExtcat::Delimiter resolved_delimiter = config.delimiter;
+    std::uint64_t line_number = 0;
     std::string line;
     while (true) {
         const std::streampos line_position = input.tellg();
         if (!std::getline(input, line)) {
             break;
         }
+        ++line_number;
         if (!line.empty() && line.back() == '\r') {
             line.pop_back();
         }
@@ -635,7 +519,8 @@ FileMetadata inspectFile(const fs::path& path, const ProcessExtcat::Config& conf
         if (line_position < 0) {
             throw std::runtime_error("cannot determine data offset in " + path.string());
         }
-        metadata.data_offset = static_cast<std::uint64_t>(line_position);
+        metadata.input.data_offset = static_cast<std::uint64_t>(line_position);
+        metadata.input.data_line = line_number;
         metadata.delimiter = resolveDelimiter(resolved_delimiter, candidate);
         return metadata;
     }
@@ -658,16 +543,16 @@ void validateCompatibleOutputSchemas(const std::vector<FileMetadata>& metadata) 
         if (metadata[index].output_header != expected) {
             throw std::runtime_error(
                 "projected output schema differs between "
-                + metadata.front().path.string() + " and "
-                + metadata[index].path.string());
+                + metadata.front().input.path.string() + " and "
+                + metadata[index].input.path.string());
         }
     }
 }
 
 // ==========================================
-// Function: Broadcast inspected file metadata to every MPI rank
-// Method: Length-prefix paths and variable projections, then send offsets, widths,
-//         delimiter enums, and raw coordinate indices.
+// Function: Broadcast each file's external catalog schema
+// Method: Share the variable projection, delimiter, and raw coordinate indices
+//         needed by the row adapter.
 // ==========================================
 void broadcastMetadata(std::vector<FileMetadata>& metadata,
                        int root_rank) {
@@ -689,33 +574,21 @@ void broadcastMetadata(std::vector<FileMetadata>& metadata,
 
     for (int item = 0; item < count; ++item) {
         FileMetadata& file = metadata[static_cast<std::size_t>(item)];
-        std::string path_text = rank == root_rank ? file.path.string() : std::string();
-        broadcastString(path_text, root_rank);
-        if (rank != root_rank) {
-            file.path = path_text;
-        }
-
-        std::uint64_t sizes[5] = {
-            file.data_offset,
-            file.file_size,
+        std::uint64_t schema[] = {
             static_cast<std::uint64_t>(file.input_column_count),
             static_cast<std::uint64_t>(file.ra_column),
             static_cast<std::uint64_t>(file.dec_column),
         };
-        MPI_Bcast(sizes, 5, MPI_UINT64_T, root_rank, communicator);
+        MPI_Bcast(schema, 3, MPI_UINT64_T, root_rank, communicator);
         if (rank != root_rank) {
-            file.data_offset = sizes[0];
-            file.file_size = sizes[1];
-            for (int index = 2; index < 5; ++index) {
-                if (sizes[index]
-                    > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
-                    throw std::runtime_error(
-                        "received catalog metadata outside size_t range");
+            for (std::uint64_t value : schema) {
+                if (value > std::numeric_limits<std::size_t>::max()) {
+                    throw std::runtime_error("received catalog metadata outside size_t range");
                 }
             }
-            file.input_column_count = static_cast<std::size_t>(sizes[2]);
-            file.ra_column = static_cast<std::size_t>(sizes[3]);
-            file.dec_column = static_cast<std::size_t>(sizes[4]);
+            file.input_column_count = static_cast<std::size_t>(schema[0]);
+            file.ra_column = static_cast<std::size_t>(schema[1]);
+            file.dec_column = static_cast<std::size_t>(schema[2]);
         }
 
         int delimiter = rank == root_rank ? static_cast<int>(file.delimiter) : 0;
@@ -754,356 +627,6 @@ void broadcastMetadata(std::vector<FileMetadata>& metadata,
             }
         }
     }
-}
-
-// ==========================================
-// Function: Build deterministic byte-range tasks for all input catalogs
-// Method: Cap chunks by configuration and shrink the effective size enough to expose
-//         at least one approximately balanced task per rank when data volume permits.
-// ==========================================
-std::vector<Task> buildTasks(const std::vector<FileMetadata>& metadata,
-                             std::uint64_t configured_chunk_bytes,
-                             int world_size) {
-    std::uint64_t total_bytes = 0;
-    for (const FileMetadata& file : metadata) {
-        if (file.file_size <= file.data_offset) {
-            throw std::runtime_error("catalog has no bytes after its first data row: "
-                                     + file.path.string());
-        }
-        const std::uint64_t data_bytes = file.file_size - file.data_offset;
-        if (data_bytes > std::numeric_limits<std::uint64_t>::max() - total_bytes) {
-            throw std::runtime_error("total catalog byte count exceeds uint64 range");
-        }
-        total_bytes += data_bytes;
-    }
-    if (total_bytes == 0 || world_size <= 0) {
-        throw std::runtime_error("cannot create MPI tasks for empty data or zero ranks");
-    }
-
-    const std::uint64_t balanced_bytes =
-        (total_bytes + static_cast<std::uint64_t>(world_size) - 1)
-        / static_cast<std::uint64_t>(world_size);
-    const std::uint64_t chunk_bytes = std::max<std::uint64_t>(
-        1, std::min(configured_chunk_bytes, balanced_bytes));
-
-    std::vector<Task> tasks;
-    for (std::size_t file_index = 0; file_index < metadata.size(); ++file_index) {
-        const FileMetadata& file = metadata[file_index];
-        std::uint64_t begin = file.data_offset;
-        while (begin < file.file_size) {
-            const std::uint64_t remaining = file.file_size - begin;
-            const std::uint64_t length = std::min(chunk_bytes, remaining);
-            Task task;
-            task.id = static_cast<std::uint64_t>(tasks.size());
-            task.file_index = file_index;
-            task.begin = begin;
-            task.end = begin + length;
-            tasks.push_back(task);
-            begin += length;
-        }
-    }
-    return tasks;
-}
-
-// ==========================================
-// Function: Build one zero-padded per-task staging directory
-// Method: Encode the deterministic task identifier so lexical and processing order agree.
-// ==========================================
-fs::path taskDirectory(const fs::path& staging_directory, std::uint64_t task_id) {
-    std::ostringstream name;
-    name << "task_" << std::setw(12) << std::setfill('0') << task_id;
-    return staging_directory / "shards" / name.str();
-}
-
-// ==========================================
-// Function: Process one newline-aligned catalog byte range
-// Method: Seek to the nominal range, discard only an initial partial record, project rows in
-//         configured order, group by raw RA/Dec, and write collision-free shard files.
-// ==========================================
-TaskStats processTask(const Task& task,
-                      const FileMetadata& metadata,
-                      const ProcessExtcat::Config& config,
-                      const fs::path& staging_directory) {
-    std::ifstream input(metadata.path, std::ios::binary);
-    if (!input.is_open()) {
-        throw std::runtime_error("cannot open input catalog: " + metadata.path.string());
-    }
-
-    if (task.begin > metadata.data_offset) {
-        input.seekg(static_cast<std::streamoff>(task.begin - 1));
-        char previous = '\0';
-        input.get(previous);
-        if (!input.good()) {
-            throw std::runtime_error("cannot align byte range in " + metadata.path.string());
-        }
-        if (previous != '\n') {
-            std::string partial;
-            std::getline(input, partial);
-        }
-    } else {
-        input.seekg(static_cast<std::streamoff>(task.begin));
-    }
-    if (!input.good()) {
-        throw std::runtime_error("cannot seek input catalog: " + metadata.path.string());
-    }
-
-    TaskStats stats;
-    std::map<TileKey, std::vector<std::string>> grouped_rows;
-    std::string line;
-    while (true) {
-        const std::streampos line_position = input.tellg();
-        if (line_position < 0
-            || static_cast<std::uint64_t>(line_position) >= task.end
-            || !std::getline(input, line)) {
-            break;
-        }
-        if (!line.empty() && line.back() == '\r') {
-            line.pop_back();
-        }
-        const std::string stripped = trim(line);
-        if (stripped.empty() || stripped.front() == '#') {
-            continue;
-        }
-
-        std::string row_error;
-        try {
-            const std::vector<std::string> tokens = splitLine(stripped, metadata.delimiter);
-            std::vector<std::string> projected;
-            double ra = 0.0;
-            double dec = 0.0;
-            if (!projectRow(tokens, metadata, !config.use_explicit_columns,
-                            projected, ra, dec, row_error)) {
-                throw std::runtime_error(row_error);
-            }
-            TileKey tile;
-            if (!coordinateTile(ra, dec, tile, row_error)) {
-                throw std::runtime_error(row_error);
-            }
-            grouped_rows[tile].push_back(joinProjectedRow(projected));
-            ++stats.accepted_rows;
-        } catch (const std::exception& exception) {
-            ++stats.malformed_rows;
-            if (config.malformed_policy == ProcessExtcat::MalformedPolicy::Fail) {
-                throw std::runtime_error(
-                    metadata.path.string() + " at byte "
-                    + std::to_string(static_cast<std::uint64_t>(line_position))
-                    + ": " + exception.what());
-            }
-        }
-    }
-
-    if (!grouped_rows.empty()) {
-        const fs::path directory = taskDirectory(staging_directory, task.id);
-        fs::create_directories(directory);
-        for (const auto& [tile, rows] : grouped_rows) {
-            const fs::path shard_path = directory / (tileFilename(tile) + ".part");
-            std::ofstream output(shard_path, std::ios::binary | std::ios::trunc);
-            if (!output.is_open()) {
-                throw std::runtime_error("cannot create shard file: " + shard_path.string());
-            }
-            for (const std::string& row : rows) {
-                output << row << '\n';
-            }
-            if (!output.good()) {
-                throw std::runtime_error("cannot write shard file: " + shard_path.string());
-            }
-            output.close();
-            if (output.fail()) {
-                throw std::runtime_error("cannot finalize shard file: " + shard_path.string());
-            }
-        }
-    }
-    return stats;
-}
-
-// ==========================================
-// Function: List existing generated tiles in deterministic order
-// Method: Inspect only immediate regular files whose basenames match the fixed tile grammar.
-// ==========================================
-std::vector<fs::path> listExistingTiles(const fs::path& output_directory) {
-    std::vector<fs::path> paths;
-    if (!fs::exists(output_directory)) {
-        return paths;
-    }
-    for (const fs::directory_entry& entry : fs::directory_iterator(output_directory)) {
-        if (entry.is_regular_file()
-            && isGeneratedTileName(entry.path().filename().string())) {
-            paths.push_back(entry.path());
-        }
-    }
-    std::sort(paths.begin(), paths.end());
-    return paths;
-}
-
-// ==========================================
-// Function: Create one unique staging directory below the output root
-// Method: Combine epoch microseconds with the rank-zero process identifier.
-// ==========================================
-fs::path createStagingDirectory(const fs::path& output_directory) {
-    const auto now = std::chrono::system_clock::now().time_since_epoch();
-    const auto microseconds =
-        std::chrono::duration_cast<std::chrono::microseconds>(now).count();
-    const fs::path staging = output_directory
-                             / (".process_extcat_staging_"
-                                + std::to_string(microseconds) + "_"
-                                + std::to_string(getpid()));
-    if (!fs::create_directories(staging / "shards")) {
-        throw std::runtime_error("cannot create unique staging directory: " + staging.string());
-    }
-    return staging;
-}
-
-// ==========================================
-// Function: Publish a complete staged tile set with rollback
-// Method: Move old generated tiles into a private backup, atomically rename new files on the
-//         same filesystem, and restore the old set if any publication step fails.
-// ==========================================
-void publishTiles(const fs::path& final_directory,
-                  const fs::path& output_directory,
-                  const fs::path& staging_directory,
-                  ProcessExtcat::ExistingPolicy policy) {
-    const std::vector<fs::path> existing = listExistingTiles(output_directory);
-    if (policy == ProcessExtcat::ExistingPolicy::Fail && !existing.empty()) {
-        throw std::runtime_error("output directory already contains generated tiles; "
-                                 "use --existing overwrite: " + output_directory.string());
-    }
-
-    const fs::path backup_directory = staging_directory / "backup";
-    std::vector<fs::path> backed_up;
-    std::vector<fs::path> published;
-    try {
-        if (policy == ProcessExtcat::ExistingPolicy::Overwrite && !existing.empty()) {
-            fs::create_directories(backup_directory);
-            for (const fs::path& old_path : existing) {
-                const fs::path backup_path = backup_directory / old_path.filename();
-                fs::rename(old_path, backup_path);
-                backed_up.push_back(backup_path);
-            }
-        }
-
-        std::vector<fs::path> new_tiles;
-        for (const fs::directory_entry& entry : fs::directory_iterator(final_directory)) {
-            if (entry.is_regular_file()) {
-                new_tiles.push_back(entry.path());
-            }
-        }
-        std::sort(new_tiles.begin(), new_tiles.end());
-        for (const fs::path& new_path : new_tiles) {
-            const fs::path destination = output_directory / new_path.filename();
-            if (policy == ProcessExtcat::ExistingPolicy::Fail && fs::exists(destination)) {
-                throw std::runtime_error("output tile appeared during processing: "
-                                         + destination.string());
-            }
-            fs::rename(new_path, destination);
-            published.push_back(destination);
-        }
-    } catch (const std::exception& publication_exception) {
-        std::vector<std::string> rollback_errors;
-        for (const fs::path& path : published) {
-            std::error_code remove_error;
-            fs::remove(path, remove_error);
-            if (remove_error) {
-                rollback_errors.push_back(
-                    "cannot remove partially published tile " + path.string()
-                    + ": " + remove_error.message());
-            }
-        }
-        for (const fs::path& backup_path : backed_up) {
-            std::error_code restore_error;
-            fs::rename(backup_path, output_directory / backup_path.filename(), restore_error);
-            if (restore_error) {
-                rollback_errors.push_back(
-                    "cannot restore backup tile " + backup_path.string()
-                    + ": " + restore_error.message());
-            }
-        }
-        if (!rollback_errors.empty()) {
-            std::ostringstream message;
-            message << "publication failed: " << publication_exception.what()
-                    << "; rollback was incomplete";
-            for (const std::string& rollback_error : rollback_errors) {
-                message << "; " << rollback_error;
-            }
-            throw std::runtime_error(message.str());
-        }
-        throw;
-    }
-}
-
-// ==========================================
-// Function: Merge all deterministic task shards into final projected tiles
-// Method: Traverse task directories in task order, concatenate shards by original input byte
-//         order, prepend the validated shared header, and publish transactionally.
-// ==========================================
-std::size_t mergeShards(const std::vector<Task>& tasks,
-                        const fs::path& staging_directory,
-                        const std::vector<std::string>& projected_header,
-                        const ProcessExtcat::Config& config) {
-    std::map<std::string, std::vector<fs::path>> shards_by_tile;
-    for (const Task& task : tasks) {
-        const fs::path directory = taskDirectory(staging_directory, task.id);
-        if (!fs::exists(directory)) {
-            continue;
-        }
-        std::vector<fs::path> task_shards;
-        for (const fs::directory_entry& entry : fs::directory_iterator(directory)) {
-            if (entry.is_regular_file()) {
-                task_shards.push_back(entry.path());
-            }
-        }
-        std::sort(task_shards.begin(), task_shards.end());
-        for (const fs::path& shard : task_shards) {
-            const std::string basename = shard.filename().string();
-            constexpr const char* part_suffix = ".part";
-            const std::size_t suffix_length = std::char_traits<char>::length(part_suffix);
-            if (basename.size() <= suffix_length
-                || basename.compare(basename.size() - suffix_length, suffix_length,
-                                    part_suffix) != 0) {
-                throw std::runtime_error("unexpected shard basename: " + basename);
-            }
-            const std::string tile_name = basename.substr(0, basename.size() - suffix_length);
-            if (!isGeneratedTileName(tile_name)) {
-                throw std::runtime_error("invalid staged tile basename: " + tile_name);
-            }
-            shards_by_tile[tile_name].push_back(shard);
-        }
-    }
-    if (shards_by_tile.empty()) {
-        throw std::runtime_error("no valid catalog rows were available to publish");
-    }
-
-    const fs::path final_directory = staging_directory / "final";
-    fs::create_directories(final_directory);
-    for (const auto& [tile_name, shards] : shards_by_tile) {
-        const fs::path final_path = final_directory / tile_name;
-        std::ofstream output(final_path, std::ios::binary | std::ios::trunc);
-        if (!output.is_open()) {
-            throw std::runtime_error("cannot create staged tile: " + final_path.string());
-        }
-        output << outputHeader(projected_header) << '\n';
-        for (const fs::path& shard : shards) {
-            std::ifstream input(shard, std::ios::binary);
-            if (!input.is_open()) {
-                throw std::runtime_error("cannot read shard during merge: " + shard.string());
-            }
-            output << input.rdbuf();
-            if (input.bad()) {
-                throw std::runtime_error("cannot read complete shard during merge: "
-                                         + shard.string());
-            }
-            if (!output.good()) {
-                throw std::runtime_error("cannot append shard to tile: " + final_path.string());
-            }
-        }
-        output.close();
-        if (output.fail()) {
-            throw std::runtime_error("cannot finalize staged tile: " + final_path.string());
-        }
-    }
-
-    publishTiles(final_directory, config.output_directory, staging_directory,
-                 config.existing_policy);
-    return shards_by_tile.size();
 }
 
 }  // namespace
@@ -1168,6 +691,10 @@ void normalizeAndValidateConfig(Config& config) {
     }
     if (config.chunk_bytes == 0) {
         throw std::runtime_error("chunk byte size must be positive");
+    }
+    if (config.read_strategy != ReadStrategy::ByteRanges
+        && config.read_strategy != ReadStrategy::WholeFiles) {
+        throw std::runtime_error("extcat read strategy must be 1 or 2");
     }
     for (const std::string& token : config.filename_tokens) {
         if (token.empty()) {
@@ -1304,170 +831,68 @@ ProcessExtcat::Config buildIntegratedConfig(const RuntimeConfig& runtime_config)
 }  // namespace
 
 // ==========================================
-// Function: Split raw external catalogs into one-degree sky tiles
-// Method: Discover and inspect inputs on rank zero, preserve or project arbitrary columns,
-//         process byte ranges across MPI ranks, and publish deterministic tiles.
+// Function: Adapt external catalogs to the shared MPI tiler
+// Method: Resolve each file's schema, then parse and project rows while the
+//         common pipeline manages scheduling, deduplication and publication.
 // ==========================================
 int process_extcat(ProcessExtcat::Config config) {
-    const int rank = MPIScheduler::state.rank;
-    const int world_size = MPIScheduler::state.size;
-    const MPI_Comm communicator = MPIScheduler::state.communicator;
-
-    int local_config_ok = 1;
-    std::string local_error;
+    bool local_ok = true;
+    std::string error;
     try {
         ProcessExtcat::normalizeAndValidateConfig(config);
     } catch (const std::exception& exception) {
-        local_config_ok = 0;
-        local_error = exception.what();
+        local_ok = false;
+        error = exception.what();
     }
-    int global_config_ok = 0;
-    MPI_Allreduce(&local_config_ok, &global_config_ok, 1, MPI_INT, MPI_MIN, communicator);
-    if (global_config_ok == 0) {
-        reportRankErrors(local_error);
-        return 2;
-    }
+    if (!CatalogTilePipeline::collectiveSuccess(local_ok, "process_extcat configuration", error)) return 2;
 
+    const int rank = MPIScheduler::state.rank;
     std::vector<FileMetadata> metadata;
-    fs::path staging_directory;
-    int root_preparation_ok = 1;
-    std::string root_error;
     if (rank == 0) {
         try {
-            const std::vector<fs::path> inputs = discoverInputFiles(config);
-            const std::vector<fs::path> existing = listExistingTiles(config.output_directory);
-            if (config.existing_policy == ProcessExtcat::ExistingPolicy::Fail
-                && !existing.empty()) {
-                throw std::runtime_error("output directory already contains generated tiles; "
-                                         "use --existing overwrite: "
-                                         + config.output_directory.string());
-            }
-            fs::create_directories(config.output_directory);
-            staging_directory = createStagingDirectory(config.output_directory);
-            metadata.reserve(inputs.size());
-            for (const fs::path& path : inputs) {
+            for (const auto& path : discoverInputFiles(config)) {
                 metadata.push_back(inspectFile(path, config));
             }
             validateCompatibleOutputSchemas(metadata);
         } catch (const std::exception& exception) {
-            root_preparation_ok = 0;
-            root_error = exception.what();
-            if (!staging_directory.empty()) {
-                std::error_code cleanup_error;
-                fs::remove_all(staging_directory, cleanup_error);
-            }
+            local_ok = false;
+            error = exception.what();
         }
     }
-
-    MPI_Bcast(&root_preparation_ok, 1, MPI_INT, 0, communicator);
-    broadcastString(root_error, 0);
-    if (root_preparation_ok == 0) {
-        if (rank == 0) {
-            std::cerr << "process_extcat preparation error: " << root_error << '\n';
-        }
-        return 2;
-    }
-
-    std::string staging_text = rank == 0 ? staging_directory.string() : std::string();
-    broadcastString(staging_text, 0);
-    if (rank != 0) {
-        staging_directory = staging_text;
-    }
+    if (!CatalogTilePipeline::collectiveSuccess(local_ok, "process_extcat schema", error)) return 2;
     broadcastMetadata(metadata, 0);
 
-    std::vector<Task> tasks;
-    int local_task_build_ok = 1;
-    local_error.clear();
-    try {
-        tasks = buildTasks(metadata, config.chunk_bytes, world_size);
-    } catch (const std::exception& exception) {
-        local_task_build_ok = 0;
-        local_error = exception.what();
-    }
-    int global_task_build_ok = 0;
-    MPI_Allreduce(&local_task_build_ok, &global_task_build_ok, 1, MPI_INT, MPI_MIN,
-                  communicator);
-    if (global_task_build_ok == 0) {
-        reportRankErrors(local_error);
-        if (rank == 0) {
-            std::error_code cleanup_error;
-            fs::remove_all(staging_directory, cleanup_error);
-        }
-        return 2;
-    }
+    CatalogTilePipeline::Options options;
+    options.phase = "process_extcat";
+    options.output_directory = config.output_directory;
+    options.tile_prefix = ExtCatConfig::SOURCE_CAT_TILE_PREFIX;
+    if (rank == 0) options.header = outputHeader(metadata.front().output_header);
+    options.read_strategy = config.read_strategy;
+    options.chunk_bytes = config.chunk_bytes;
+    options.skip_malformed = config.malformed_policy == ProcessExtcat::MalformedPolicy::Skip;
+    options.overwrite = config.existing_policy == ProcessExtcat::ExistingPolicy::Overwrite;
 
-    TaskStats local_stats;
-    int local_processing_ok = 1;
-    local_error.clear();
-    for (const Task& task : tasks) {
-        if (task.id % static_cast<std::uint64_t>(world_size)
-            != static_cast<std::uint64_t>(rank)) {
-            continue;
-        }
-        try {
-            const TaskStats task_stats = processTask(
-                task, metadata[task.file_index], config, staging_directory);
-            local_stats.accepted_rows += task_stats.accepted_rows;
-            local_stats.malformed_rows += task_stats.malformed_rows;
-        } catch (const std::exception& exception) {
-            local_processing_ok = 0;
-            local_error = exception.what();
-            break;
-        }
-    }
-
-    int global_processing_ok = 0;
-    MPI_Allreduce(&local_processing_ok, &global_processing_ok, 1, MPI_INT, MPI_MIN,
-                  communicator);
-    if (global_processing_ok == 0) {
-        reportRankErrors(local_error);
-        if (rank == 0) {
-            std::error_code cleanup_error;
-            fs::remove_all(staging_directory, cleanup_error);
-        }
-        return 1;
-    }
-
-    std::uint64_t local_counts[2] = {
-        local_stats.accepted_rows,
-        local_stats.malformed_rows,
-    };
-    std::uint64_t global_counts[2] = {0, 0};
-    MPI_Reduce(local_counts, global_counts, 2, MPI_UINT64_T, MPI_SUM, 0, communicator);
-    MPI_Barrier(communicator);
-
-    int merge_ok = 1;
-    std::size_t tile_count = 0;
-    std::string merge_error;
+    std::vector<CatalogTilePipeline::InputFile> inputs;
     if (rank == 0) {
-        try {
-            tile_count = mergeShards(
-                tasks, staging_directory, metadata.front().output_header, config);
-            fs::remove_all(staging_directory);
-        } catch (const std::exception& exception) {
-            merge_ok = 0;
-            merge_error = std::string(exception.what())
-                          + "; staging retained at " + staging_directory.string();
-        }
+        inputs.reserve(metadata.size());
+        for (const auto& file : metadata) inputs.push_back(file.input);
     }
-    MPI_Bcast(&merge_ok, 1, MPI_INT, 0, communicator);
-    broadcastString(merge_error, 0);
-    if (merge_ok == 0) {
-        if (rank == 0) {
-            std::cerr << "process_extcat merge error: " << merge_error << '\n';
-        }
-        return 1;
-    }
+    return CatalogTilePipeline::run(options, std::move(inputs),
+        [&](std::size_t file_index, std::uint64_t, const std::string& line, CatalogTilePipeline::Row& row) {
+            const auto stripped = trim(line);
+            if (stripped.empty() || stripped.front() == '#') return false;
 
-    if (rank == 0) {
-        std::cout << "process_extcat completed: files=" << metadata.size()
-                  << " tasks=" << tasks.size()
-                  << " accepted_rows=" << global_counts[0]
-                  << " skipped_malformed_rows=" << global_counts[1]
-                  << " tiles=" << tile_count
-                  << " output=" << config.output_directory << '\n';
-    }
-    return 0;
+            const auto& file = metadata[file_index];
+            const auto tokens = splitLine(stripped, file.delimiter);
+            std::vector<std::string> projected;
+            std::string row_error;
+            if (!projectRow(tokens, file, !config.use_explicit_columns,
+                            projected, row.ra, row.dec, row_error)) {
+                throw std::runtime_error(row_error);
+            }
+            row.text = joinProjectedRow(projected);
+            return true;
+        });
 }
 
 // ==========================================
@@ -1476,7 +901,6 @@ int process_extcat(ProcessExtcat::Config config) {
 //         call the reusable implementation without owning MPI initialization or finalization.
 // ==========================================
 int process_extcat(const RuntimeConfig& runtime_config) {
-    const MPI_Comm communicator = MPIScheduler::state.communicator;
     ProcessExtcat::Config config;
     int local_adapter_ok = 1;
     std::string local_error;
@@ -1494,12 +918,7 @@ int process_extcat(const RuntimeConfig& runtime_config) {
         local_error = exception.what();
     }
 
-    int global_adapter_ok = 0;
-    MPI_Allreduce(&local_adapter_ok, &global_adapter_ok, 1, MPI_INT, MPI_MIN,
-                  communicator);
-    if (global_adapter_ok == 0) {
-        reportRankErrors(local_error);
-        return 2;
-    }
+    if (!CatalogTilePipeline::collectiveSuccess(local_adapter_ok != 0, "process_extcat configuration",
+                                               local_error)) return 2;
     return process_extcat(config);
 }

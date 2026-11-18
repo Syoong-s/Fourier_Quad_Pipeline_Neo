@@ -117,6 +117,8 @@ Every Gaia tile consumed by the pipeline must reside directly under `[lensing].a
 > [!TIP]
 > **Generating Type-2 Tiles (`process_astrocat`):** Point `[astrocat].input_directory` to a flat directory of raw RA/Dec files and set `[astrocat].output_directory`. The tool deduplicates exact/1-ULP coordinates (`0 <= RA <= 360` with `360` stored as `0`, `-90 <= Dec <= 90` with `90` in the final tile) and writes compliant Type-2 tiles with a header line. Set `add_header = true` if raw files have no header, or `false` to skip one input header line. Remember to set `[lensing].astrometry_cat_type = 2` and `[lensing].astrometry_cat` when consuming these tiles in `process_main`.
 
+Set `ASTROCAT_READ_STRATEGY` in `cpp_Standard/config/AstroCatConfig.hpp` and rebuild to change how raw files are read. Strategy `1` splits each file into byte ranges. Strategy `2` is the default and dispatches whole files dynamically from rank 0. See the [Gaia parameter reference](CPP_PIPELINE_PARAMETERS.md#gaia-preparation-astrocatconfig).
+
 ---
 
 ## External Source Catalog
@@ -141,6 +143,8 @@ The external source catalog provides sky positions, photometric redshift (`zp`),
 | **Default prefix** | `extern_` (defined in `config/pathconfig.hpp`) |
 | **Example** | `extern_RA_123_124_Dec_m05_m04.dat` (`123° <= RA < 124°`, `-5° <= Dec < -4°`) |
 | **Header rule** | Exactly one header line precedes data rows |
+
+Set `EXTCAT_READ_STRATEGY` in `cpp_Standard/config/ExtCatConfig.hpp` and rebuild to select byte ranges (`1`, the default) or dynamically dispatched whole files (`2`). `[extcat].chunk_mib` caps the nominal read range in strategy `1` and controls when buffered rows are flushed to temporary shards in both strategies. See the [external catalog parameter reference](CPP_PIPELINE_PARAMETERS.md#external-catalog-preparation-extcatconfig).
 
 ### 3. Column Mapping & Projection (`[extcat]`)
 

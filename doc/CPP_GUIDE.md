@@ -263,7 +263,7 @@ process_stage  = 223092870
         └── FD_test_comb.dat            # Field-distortion calibration table (process_fd)
 ```
 
-- **Catalog Width:** By default (`ext_cat = 1` with external columns), `<exposure>_all.cat` has: `EXTCAT_TOTAL_COLUMNS` external source fields + `EXPO_NUM` + `ccD_NUM` + `28` Stage-7 shear/morphology fields + exposure `Chi2`.
+- With the default 18 external columns and `ext_cat = 1`, `<exposure>_all.cat` has 45 columns. These comprise the external fields, `EXPO_NUM`, `ccD_NUM`, 24 Stage-7 fields, and exposure `Chi2`.
 
 ---
 

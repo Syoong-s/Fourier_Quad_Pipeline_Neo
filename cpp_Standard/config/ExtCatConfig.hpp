@@ -28,7 +28,10 @@ inline constexpr const char* EXTCAT_DELIMITER = "auto";  // Input delimiter dete
 inline constexpr const char* EXTCAT_HEADER_MODE = "auto";  // Input header handling mode.
 inline constexpr const char* EXTCAT_MALFORMED_POLICY = "fail";  // Malformed-row handling policy.
 inline constexpr const char* EXTCAT_EXISTING_POLICY = "fail";  // Existing-tile handling policy.
-inline constexpr std::uint64_t EXTCAT_CHUNK_MIB = 64;  // MPI byte-range task size in MiB.
+inline constexpr int EXTCAT_READ_STRATEGY = 1;  // 1: byte ranges, 2: dynamically dispatched whole files.
+static_assert(EXTCAT_READ_STRATEGY == 1 || EXTCAT_READ_STRATEGY == 2,
+              "EXTCAT_READ_STRATEGY must be 1 or 2");
+inline constexpr std::uint64_t EXTCAT_CHUNK_MIB = 64;  // Byte-range size or whole-file output flush threshold in MiB.
 // Pass-through external-catalog width only. CatalogLayout uses this value only
 // when explicit projection is disabled; downstream phases must consume the
 // resolved runtime layout instead of deriving offsets from this constant.

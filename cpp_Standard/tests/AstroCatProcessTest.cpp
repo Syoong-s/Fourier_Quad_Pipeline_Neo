@@ -12,6 +12,7 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -117,11 +118,28 @@ bool containsFilename(const std::vector<std::string>& filenames,
     return std::binary_search(filenames.begin(), filenames.end(), filename);
 }
 
+// ==========================================
+// Function: Compare the exact bytes of published Gaia tiles
+// Method: Keep the generated filenames as keys and read each file unchanged.
+// ==========================================
+std::map<std::string, std::string> generatedTileBytes(const fs::path& directory) {
+    std::map<std::string, std::string> tiles;
+    for (const auto& entry : fs::directory_iterator(directory)) {
+        const std::string name = entry.path().filename().string();
+        if (!CatalogTileNaming::isTileFilename(name, AstroCatConfig::ASTROMETRY_TILE_PREFIX)) continue;
+        std::ifstream input(entry.path(), std::ios::binary);
+        std::ostringstream contents;
+        contents << input.rdbuf();
+        tiles.emplace(name, contents.str());
+    }
+    return tiles;
+}
+
 }  // namespace
 
 // ==========================================
 // Function: Exercise process_astrocat MPI tiling and lifecycle contracts
-// Method: Build synthetic whole-file jobs covering headers, ULP de-duplication,
+// Method: Run both read strategies and cover headers, ULP de-duplication,
 //         tile edges, overwrite cleanup, and independent output paths.
 // ==========================================
 int main(int argc, char** argv) {
@@ -187,6 +205,7 @@ int main(int argc, char** argv) {
     config.output_directory = output;
     config.add_header = true;
     config.existing_policy = ProcessAstrocat::ExistingPolicy::Fail;
+    config.read_strategy = ProcessAstrocat::ReadStrategy::WholeFiles;
     const std::string special_prefix = "survey.v2+[x]_";
     const std::string special_name = CatalogTileNaming::tileFilename(
         special_prefix, 7, -3);
@@ -206,7 +225,14 @@ int main(int argc, char** argv) {
                        "primary no-header run failed")
                && local_ok;
 
+    auto byte_config = config;
+    byte_config.output_directory = root / "byte_tiles";
+    byte_config.read_strategy = ProcessAstrocat::ReadStrategy::ByteRanges;
+    local_ok = require(process_astrocat(byte_config) == 0, "byte-range run failed") && local_ok;
+
     if (rank == 0) {
+        local_ok = require(generatedTileBytes(output) == generatedTileBytes(byte_config.output_directory),
+                           "the two Gaia read strategies published different bytes") && local_ok;
         std::vector<std::pair<double, double>> rows;
         std::vector<std::string> filenames;
         local_ok = require(loadGeneratedRows(
@@ -289,7 +315,9 @@ int main(int argc, char** argv) {
     if (rank == 0) {
         fs::create_directories(header_input);
         local_ok = writeFixture(header_input / "with_header.dat",
-                                "RA DEC\n70.25 -5.25\n")
+                                "1.0 2.0\r\n70.25 -5.25")
+                   && writeFixture(header_input / "header_only.dat", "3.0 4.0")
+                   && writeFixture(header_input / "empty.dat", "")
                    && local_ok;
     }
     MPIScheduler::barrier();
@@ -297,10 +325,16 @@ int main(int argc, char** argv) {
     header_config.input_directory = header_input;
     header_config.output_directory = header_output;
     header_config.add_header = false;
+    header_config.read_strategy = ProcessAstrocat::ReadStrategy::WholeFiles;
     local_ok = require(process_astrocat(header_config) == 0,
                        "input-header skip run failed")
                && local_ok;
+    header_config.output_directory = root / "header_byte_tiles";
+    header_config.read_strategy = ProcessAstrocat::ReadStrategy::ByteRanges;
+    local_ok = require(process_astrocat(header_config) == 0, "byte-range header skip failed") && local_ok;
     if (rank == 0) {
+        local_ok = require(generatedTileBytes(header_output) == generatedTileBytes(header_config.output_directory),
+                           "the two read strategies differ after skipping the input header") && local_ok;
         std::vector<std::pair<double, double>> rows;
         std::vector<std::string> filenames;
         local_ok = require(loadGeneratedRows(

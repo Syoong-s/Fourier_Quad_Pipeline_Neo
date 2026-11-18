@@ -96,6 +96,7 @@ Edit `config/AstroCatConfig.hpp` and `config/pathconfig.hpp`. See [Data Preparat
 | `ASTROCAT_INPUT_DIRECTORY` (`const char*`) | `""` | `[astrocat].input_directory` | Readable flat directory of raw RA/Dec files; only direct regular children are read. |
 | `ASTROCAT_OUTPUT_DIRECTORY` (`std::string`) | `LensingConfig::ASTROMETRY_CAT` | `[astrocat].output_directory` | Output directory must be disjoint from input: neither may contain the other. Separate from the main-phase consumer at runtime. |
 | `ASTROCAT_ADD_HEADER` (`bool`) | `true` | `[astrocat].add_header` | `true`: input starts with data; `false`: skip exactly one line per input. Output always has a header. |
+| `ASTROCAT_READ_STRATEGY` (`int`) | `2` | No | `1` reads newline-aligned byte ranges across ranks. `2` dispatches whole input files dynamically from rank 0. |
 | `ASTROCAT_EXISTING_POLICY` (`const char*`) | `"fail"` | `[astrocat].existing_policy` | `fail` or `overwrite`. Overwrite replaces only files matching the current generated-prefix contract. |
 
 ## External catalog preparation (`ExtCatConfig`)
@@ -112,7 +113,8 @@ Edit `config/ExtCatConfig.hpp` and `config/pathconfig.hpp`. See [Data Preparatio
 | `EXTCAT_HEADER_MODE` (`const char*`) | `"auto"` | `[extcat].header_mode` | `auto`, `present` or `absent`. |
 | `EXTCAT_MALFORMED_POLICY` (`const char*`) | `"fail"` | `[extcat].malformed_policy` | `fail` or `skip`. Skip explicitly accepts loss of malformed rows. |
 | `EXTCAT_EXISTING_POLICY` (`const char*`) | `"fail"` | `[extcat].existing_policy` | `fail` or `overwrite` existing generated tiles. |
-| `EXTCAT_CHUNK_MIB` (`std::uint64_t`) | `64` | `[extcat].chunk_mib` | Positive MPI byte-range task size in MiB. |
+| `EXTCAT_READ_STRATEGY` (`int`) | `1` | No | `1` reads newline-aligned byte ranges across ranks. `2` dispatches whole input files dynamically from rank 0. |
+| `EXTCAT_CHUNK_MIB` (`std::uint64_t`) | `64` | `[extcat].chunk_mib` | Positive value in MiB. Caps the nominal read range for strategy `1` and sets the staged-row buffer flush threshold for both strategies. |
 | `EXTCAT_TOTAL_COLUMNS` (`std::size_t`) | `18` | `[extcat].total_columns` | Positive canonical catalog width in pass-through mode. |
 | `EXTCAT_USE_EXPLICIT_COLUMNS` (`bool`) | `false` | `[extcat].use_explicit_columns` | Enable ordered projection; must be set explicitly in the INI. |
 | `EXTCAT_INPUT_COLUMNS_ONE_BASED` (`std::vector<std::size_t>`) | `{1, 2, ..., 18}` | `[extcat].input_columns` | Nonempty list of positive raw column indices, in output order. Retain every field needed downstream. |
@@ -221,11 +223,6 @@ All entries without an INI mapping are in `config/LensingConfig.hpp` and require
 | `n_neighbor` (`int`) | `5` | No | Positive neighbor count for deblending. |
 | `area_max` (`int`) | `ns * ns = 4096` | No | Derived maximum connected source area. |
 | `area_thresh` (`int`) | `6` | No | Positive minimum connected source area in pixels. |
-| `size_fit_rmax` (`int`) | `4` | No | Maximum radius for curvature-size fitting; validate numerical/scientific changes. |
-| `point_stat_beta` (`double`) | `0.10` | No | Survey-wide fixed point-source Fourier-power template shape; not fitted per source. |
-| `point_stat_k_frac` (`double`) | `0.90` | No | Fourier-radius fraction used in point-source statistics. |
-| `point_stat_eps` (`double`) | `1.0e-20` | No | Positive denominator floor for point statistics. |
-| `point_stat_min_corr` (`double`) | `1.0e-6` | No | Minimum accepted point-template correlation. |
 | `SNR_PSF` (`double`) | `100.0` | No | Positive minimum PSF-star signal-to-noise ratio. |
 | `saturation_thresh` (`double`) | `25000.0` | No | Saturated-pixel threshold in detector counts; review gain and data calibration. |
 | `gal_smooth` (`int`) | `0` | `[lensing].gal_smooth` | Nonnegative galaxy-stamp smoothing selector. |
@@ -339,13 +336,9 @@ Compiled in `config/LensingConfig.hpp`. These derived schema positions must rema
 | `icos2` (`int`) | `22 - 1 = 21` | No | Spin-2 cosine; zero-based index, not a selection threshold. |
 | `isin2` (`int`) | `23 - 1 = 22` | No | Spin-2 sine; zero-based index, not a selection threshold. |
 | `iparity` (`int`) | `24 - 1 = 23` | No | WCS parity; zero-based index, not a selection threshold. |
-| `igalsizeT` (`int`) | `25 - 1 = 24` | No | Curvature galaxy size; zero-based index, not a selection threshold. |
-| `ipsfsizeT` (`int`) | `26 - 1 = 25` | No | Curvature PSF size; zero-based index, not a selection threshold. |
-| `idelta_chi2` (`int`) | `27 - 1 = 26` | No | Point-template delta chi-square; zero-based index, not a selection threshold. |
-| `iorth_ext` (`int`) | `28 - 1 = 27` | No | Orthogonal point-template extension; zero-based index, not a selection threshold. |
-| `shear_cat_ncols` (`int`) | `iorth_ext + 1 = 28` | No | Derived Stage-7 row width. |
-| `expo_cat_ncols` (`int`) | `shear_cat_ncols + 1 = 29` | No | Derived per-exposure suffix width including `Chi2`. |
-| `ichi2` (`int`) | `shear_cat_ncols = 28` | No | Zero-based exposure chi-square index within the pipeline suffix. |
+| `shear_cat_ncols` (`int`) | `iparity + 1 = 24` | No | Derived Stage-7 row width. |
+| `expo_cat_ncols` (`int`) | `shear_cat_ncols + 1 = 25` | No | Derived per-exposure suffix width including `Chi2`. |
+| `ichi2` (`int`) | `shear_cat_ncols = 24` | No | Zero-based exposure chi-square index within the pipeline suffix. |
 
 ## Calibration and PCA (`LensingConfig`)
 
@@ -387,7 +380,7 @@ Compiled in `config/ProcessRearrConfig.hpp`; fixed names are physically defined 
 | `SKIP_MISSING_CATALOGS` (`bool`) | `true` | No | Continue past missing catalogs; `false` enforces strict completeness. |
 | `SKIP_MALFORMED_ROWS` (`bool`) | `true` | No | Continue past malformed rows; `false` enforces strict row validity. |
 
-Catalog widths and offsets are resolved from the effective runtime schema, not configured in this header. Complete rows contain the external prefix, `EXPO_NUM`, `ccD_NUM`, 28 Stage-7 fields and exposure `Chi2`. The default is **18 + 2 + 29 = 49 columns** (`EXPO_NUM=18`, `ccD_NUM=19`, source base 20, `Chi2=48`, all zero-based). With `ext_cat = 0` the catalog has 31 columns. Regenerate older incompatible rows before rearrangement or FD processing.
+The effective runtime schema determines catalog widths and offsets. Complete rows contain the external prefix, `EXPO_NUM`, `ccD_NUM`, 24 Stage-7 fields and exposure `Chi2`. The default is **18 + 2 + 25 = 45 columns** (`EXPO_NUM=18`, `ccD_NUM=19`, source base 20, `Chi2=44`, all zero-based). With `ext_cat = 0` the catalog has 27 columns. Regenerate older incompatible rows before rearrangement or FD processing.
 
 ## Output layout (`OutputLayout`)
 

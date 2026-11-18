@@ -1,11 +1,15 @@
 #ifndef PROCESS_ASTROCAT_PROCESS_ASTROCAT_HPP
 #define PROCESS_ASTROCAT_PROCESS_ASTROCAT_HPP
 
+#include "AstroCatConfig.hpp"
 #include "RuntimeConfig.hpp"
+#include "general/CatalogTilePipeline.hpp"
 
 #include <filesystem>
 
 namespace ProcessAstrocat {
+
+using ReadStrategy = CatalogTilePipeline::ReadStrategy;
 
 enum class ExistingPolicy {
     Fail,
@@ -22,6 +26,7 @@ struct Config {
     std::filesystem::path output_directory;
     bool add_header = true;
     ExistingPolicy existing_policy = ExistingPolicy::Fail;
+    ReadStrategy read_strategy = static_cast<ReadStrategy>(AstroCatConfig::ASTROCAT_READ_STRATEGY);
 };
 
 // ==========================================
@@ -35,8 +40,8 @@ void normalizeAndValidateConfig(Config& config);
 
 // ==========================================
 // Function: Repartition raw two-column Gaia catalogs
-// Method: Read whole files through dynamic MPI scheduling, redistribute rows
-//         to deterministic tile owners, de-duplicate, and publish final tiles.
+// Method: Adapt Gaia input to the shared catalog reader, coordinate
+//         deduplication and dynamically scheduled tile merge.
 // ==========================================
 int process_astrocat(ProcessAstrocat::Config config);
 

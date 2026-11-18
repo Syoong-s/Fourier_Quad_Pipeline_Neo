@@ -2,6 +2,8 @@
 #define PROCESS_EXTCAT_PROCESS_EXTCAT_HPP
 
 #include "CatalogLayout.hpp"
+#include "ExtCatConfig.hpp"
+#include "general/CatalogTilePipeline.hpp"
 
 #include <array>
 #include <cstddef>
@@ -37,6 +39,8 @@ enum class ExistingPolicy {
     Overwrite,
 };
 
+using ReadStrategy = CatalogTilePipeline::ReadStrategy;
+
 // ==========================================
 // Structure: Configure standalone or integrated external-catalog tiling
 // Method: Keep filesystem, schema, parsing, task-size, and lifecycle controls in
@@ -60,6 +64,7 @@ struct Config {
     bool use_explicit_coordinate_columns = false;
     std::size_t ra_column = 4;
     std::size_t dec_column = 5;
+    ReadStrategy read_strategy = static_cast<ReadStrategy>(ExtCatConfig::EXTCAT_READ_STRATEGY);
 };
 
 // ==========================================
@@ -79,8 +84,8 @@ void normalizeAndValidateConfig(Config& config);
 
 // ==========================================
 // Function: Split raw external catalogs into one-degree sky tiles
-// Method: Discover and inspect inputs on rank zero, optionally project any ordered column
-//         subset, process newline-aligned byte ranges, and publish deterministic tiles.
+// Method: Inspect inputs on rank zero, project rows from byte ranges or whole
+//         files, then merge and publish deterministic sky tiles.
 // ==========================================
 int process_extcat(ProcessExtcat::Config config);
 

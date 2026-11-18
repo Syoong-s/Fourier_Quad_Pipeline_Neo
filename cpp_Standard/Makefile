@@ -19,6 +19,7 @@ endif
 SRCS = main.cpp \
        src/RuntimeConfig.cpp \
        src/CatalogLayout.cpp \
+       src/general/CatalogTilePipeline.cpp \
        src/general/ExposureList.cpp \
        src/general/MPIUtils.cpp \
        src/general/PathUtils.cpp \

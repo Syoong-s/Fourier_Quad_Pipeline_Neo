@@ -35,7 +35,7 @@ COMMON = OrderedDict([
         ('header_mode', ('auto|present|absent', 'Input header handling.')),
         ('malformed_policy', ('fail|skip', 'Malformed-row policy.')),
         ('existing_policy', ('fail|overwrite', 'Existing external tile policy.')),
-        ('chunk_mib', ('positive', 'Positive MPI byte-range task size in MiB.')),
+        ('chunk_mib', ('positive', 'Nominal byte-range size cap and staged-row buffer flush threshold in MiB.')),
         ('total_columns', ('positive', 'Positive external catalog width for pass-through mode.')),
         ('use_explicit_columns', ('bool', 'Set true to use the ordered input_columns projection.')),
         ('input_columns', ('columns', 'Comma-separated one-based input column indices in output order.')),
