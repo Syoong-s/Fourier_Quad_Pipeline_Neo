@@ -32,8 +32,7 @@ Prepare the source files following the [Data Preparation Guide](DATA_PREPARATION
 | `[init].science_root` | Directory containing raw Science FITS/FZ archives. |
 | `[init].dq_root` | (Optional) Directory containing corresponding DQ FITS/FZ archives, when the selected mask mode needs them. |
 | `[init].output_root` | Writable parent directory for extracted datasets and all generated science products. |
-| `[init].datasets` | Comma-separated `TARGET:PREFIX` pairs, e.g. `gband:c4d_`. The target names the dataset output folder; the prefix matches archive basenames. |
-| `[init].contains` | (Optional) Case-sensitive archive basename filter, OR-matched. **Review for every dataset**. |
+| `[init].datasets` | Comma-separated `TARGET:EXPRESSION` entries. Each target names an output folder and owns a case-sensitive basename substring expression using quoted strings, `&&`, `\|\|`, and parentheses. |
 | `[lensing].astrometry_cat` | Directory of prepared Gaia reference tiles consumed by the main pipeline. |
 | `[lensing].source_cat` | Directory of prepared canonical external source-catalog tiles. |
 
@@ -44,8 +43,7 @@ For example:
 science_root = /archive/science
 dq_root = /archive/dqmask
 output_root = /data/processed
-datasets = gband:c4d_
-contains = v1
+datasets = gband: "_g_" && ("v1" || "v2"), rband: "_r_" && "v1"
 
 [lensing]
 astrometry_cat = /data/catalogs/gaia_tiles
@@ -140,7 +138,7 @@ make -j4
 Before running the pipeline, check:
 
 - [ ] Science/DQ archive names and physical `CCDNUM` values agree.
-- [ ] `datasets` and `contains` select the intended exposures.
+- [ ] Each `datasets` expression selects the intended exposures.
 - [ ] The output directory is writable.
 - [ ] Gaia layout, filenames, and sky coverage agree.
 - [ ] External source columns and available magnitude bands match the catalog.

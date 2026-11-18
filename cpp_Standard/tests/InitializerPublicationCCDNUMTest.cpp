@@ -112,8 +112,7 @@ void testPublication(const TemporaryTree& tree) {
     config.dq_root = tree.dqRoot();
     config.output_root = tree.outputRoot();
     config.target = "target";
-    config.filename_prefix = "demo";
-    config.filename_tokens = {"v1"};
+    config.filename_match = R"("demo" && "v1")";
     config.existing_policy = fqinit::ExistingPolicy::Fail;
     fqinit::normalizeAndValidateConfig(config);
     require(fqinit::runInitializer(config) == 0,
@@ -144,8 +143,10 @@ void testPublication(const TemporaryTree& tree) {
     require(static_cast<bool>(manifest_input), "initializer manifest is missing");
     std::ostringstream manifest;
     manifest << manifest_input.rdbuf();
-    require(manifest.str().find("\"schema_version\": 3") != std::string::npos,
-            "initializer manifest did not publish schema version 3");
+    require(manifest.str().find("\"schema_version\": 4") != std::string::npos,
+            "initializer manifest did not publish schema version 4");
+    require(manifest.str().find(R"json("filename_match": "\"demo\" && \"v1\"")json") != std::string::npos,
+            "initializer manifest lost the filename expression");
     require(manifest.str().find("\"science_numbering\": \"CCDNUM\"")
                 != std::string::npos,
             "Science numbering metadata is not CCDNUM");

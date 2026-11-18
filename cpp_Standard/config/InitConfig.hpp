@@ -18,15 +18,13 @@ using ExtensionSelector = std::variant<std::string, int>;
 
 struct DatasetSpec {
     std::string target;  // Dataset output directory name.
-    std::string prefix;  // Archive basename prefix.
+    std::string filename_match;  // Quoted basename substrings joined by &&, ||, and parentheses.
 };
 
-// {"Target1", "Prefix1"}, {"Target2", "Prefix2"} ...
+// Each dataset owns its complete case-sensitive basename selection expression.
 inline const std::vector<DatasetSpec> DATASETS = {
-    {"gband", "c4d_"}
+    {"gband", R"("c4d_" && "v1")"}
 };  // Datasets processed sequentially.
-// "Contains1", "Contains2" ...
-inline const std::vector<std::string> CONTAINS = {"v1"};  // OR-matched archive basename tokens.
 
 inline constexpr int DecomType = 2;  // 1: Science/DQ share each archive; 2: separate roots.
 inline constexpr int Init_Dq = 1;  // 0: Science only; 1: also extract DQ.

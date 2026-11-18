@@ -58,12 +58,11 @@ Configured in `config/InitConfig.hpp` and `config/pathconfig.hpp`. Compiled abso
 | Parameter (type) | Compiled default | INI override | Meaning and constraints |
 | --- | --- | --- | --- |
 | `DatasetSpec::target` (`std::string`) | `"gband"` | `[init].datasets` | One nonempty output-directory component, not `.`, `..` or a path; unique within the dataset list. |
-| `DatasetSpec::prefix` (`std::string`) | `"c4d_"` | `[init].datasets` | Nonempty archive basename prefix paired with target. |
+| `DatasetSpec::filename_match` (`std::string`) | `"c4d_" && "v1"` | `[init].datasets` | Case-sensitive literal basename substring expression. Quoted strings combine with `&&`, `\|\|`, and parentheses. |
 | `SCIENCE_ROOT` (`const char*`) | `"/path/to/archive/science"` | `[init].science_root` | Readable Science archive root. |
 | `DQ_ROOT` (`const char*`) | `"/path/to/archive/dqmask"` | `[init].dq_root` | DQ archive root for `DecomType=2` with `Init_Dq=1`. |
 | `OUTPUT_ROOT` (`const char*`) | `"/path/to/processed/dir"` | `[init].output_root` | Writable parent for dataset trees and published exposure lists. |
-| `DATASETS` (`std::vector<DatasetSpec>`) | `{{"gband", "c4d_"}}` | `[init].datasets` | Comma-separated `TARGET:PREFIX` pairs; enabled dataset phases run sequentially for each pair. |
-| `CONTAINS` (`std::vector<std::string>`) | `{"v1"}` | `[init].contains` | Case-sensitive archive basename tokens, OR matched. An active empty list removes this filter. |
+| `DATASETS` (`std::vector<DatasetSpec>`) | target `gband`, expression `"c4d_" && "v1"` | `[init].datasets` | Comma-separated `TARGET:EXPRESSION` entries. Enabled dataset phases execute sequentially in list order. |
 | `DecomType` (`int`) | `2` | `[init].DecomType` | `1` extracts Science/DQ from the same archive under `science_root`. `2` uses separate Science/DQ roots. |
 | `Init_Dq` (`int`) | `1` | `[init].Init_Dq` | `0` extracts Science only. `1` enables DQ extraction. Independent of `[lensing].include_mask`. |
 | `Science_Ext` (`std::variant<std::string,int>`) | `""` | `[init].Science_Ext` | Science selector used in both modes. Name, layer suffix, or non-negative FITS extension number. Empty disables extension filtering. |

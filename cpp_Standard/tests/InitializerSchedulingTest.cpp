@@ -1,53 +1,36 @@
-#include "../src/process_init/Initializer.cpp"
+#include "general/MPIScheduler.hpp"
 
-#include <chrono>
-#include <filesystem>
-#include <fstream>
 #include <iostream>
-#include <set>
-#include <stdexcept>
+#include <vector>
 
 // ==========================================
-// Function: Verify deterministic byte-weighted archive scheduling
-// Method: Exercise the private production planner with unequal files, metadata
-//         failures, tied sizes, and more ranks than jobs.
+// Function: Verify the MPI queue used for Science exposure scheduling
+// Method: Check single-rank fallback, idle workers, repeated invocations, and
+//         exactly-once completion with rank zero dedicated to dispatch.
 // ==========================================
-int main() {
-    namespace fs = std::filesystem;
-    const auto root = fs::temp_directory_path() / ("fq_init_schedule_"
-        + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    fs::create_directories(root);
-    try {
-        std::vector<fs::path> sources;
-        for (int size : {100, 1, 100, 1}) {
-            const auto path = root / std::to_string(sources.size());
-            std::ofstream file(path, std::ios::binary);
-            file << std::string(size, 'x');
-            sources.push_back(path);
+int main(int argc, char** argv) {
+    MPIScheduler::init(argc, argv);
+    const auto& mpi = MPIScheduler::state;
+    for (int jobs : {1, 0, 12, 1}) {
+        std::vector<int> local_jobs(jobs, 0);
+        MPIScheduler::distribute(jobs, [&](int job) {
+            if (job < 1 || job > jobs || (mpi.size > 1 && mpi.rank == 0)) {
+                std::cerr << "Invalid assigned job " << job << " on rank " << mpi.rank << '\n';
+                MPI_Abort(mpi.communicator, 1);
+            }
+            ++local_jobs[job - 1];
+        }, "initializer scheduling regression");
+        std::vector<int> global_jobs(jobs, 0);
+        MPI_Allreduce(local_jobs.data(), global_jobs.data(), jobs, MPI_INT, MPI_SUM,
+                      mpi.communicator);
+        for (int count : global_jobs) {
+            if (count != 1) {
+                std::cerr << "Scheduler did not execute each job exactly once\n";
+                MPI_Abort(mpi.communicator, 1);
+            }
         }
-        const auto schedule = fqinit::buildArchiveSchedule(sources, 2);
-        if (schedule.job_indices != std::vector<int>{0, 2, 1, 3}
-            || schedule.ranks != std::vector<int>{0, 1, 0, 1})
-            throw std::runtime_error("large archives were not evenly assigned first");
-        const auto serial = fqinit::buildArchiveSchedule(sources, 1);
-        if (serial.job_indices != schedule.job_indices
-            || serial.ranks != std::vector<int>(sources.size(), 0))
-            throw std::runtime_error("single-rank schedule lost jobs");
-        sources.push_back(root / "missing");
-        const auto sparse = fqinit::buildArchiveSchedule(sources, 8);
-        const std::set<int> indices(sparse.job_indices.begin(), sparse.job_indices.end());
-        if (indices != std::set<int>{0, 1, 2, 3, 4}
-            || sparse.ranks != std::vector<int>{0, 1, 2, 3, 4})
-            throw std::runtime_error("metadata failure or idle ranks lost a job");
-        const auto empty = fqinit::buildArchiveSchedule({}, 2);
-        if (!empty.job_indices.empty() || !empty.ranks.empty())
-            throw std::runtime_error("empty input produced jobs");
-    } catch (const std::exception& error) {
-        fs::remove_all(root);
-        std::cerr << error.what() << '\n';
-        return 1;
     }
-    fs::remove_all(root);
-    std::cout << "Initializer scheduling tests passed\n";
+    if (mpi.rank == 0) std::cout << "Initializer scheduling tests passed\n";
+    MPIScheduler::finalize();
     return 0;
 }

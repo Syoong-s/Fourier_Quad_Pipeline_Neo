@@ -37,6 +37,7 @@ SRCS = main.cpp \
        src/process_main/ExternalCatalogReader.cpp \
        src/process_init/process_init.cpp \
        src/process_init/Initializer.cpp \
+       src/process_init/FilenameMatcher.cpp \
        src/process_init/FitsExtractor.cpp \
        src/process_main/PreProcess.cpp \
        src/process_main/PreProcessLegacy.cpp \

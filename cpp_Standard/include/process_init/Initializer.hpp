@@ -6,7 +6,6 @@
 
 #include <filesystem>
 #include <string>
-#include <vector>
 
 namespace fqinit {
 
@@ -15,8 +14,7 @@ struct Config {
     std::filesystem::path dq_root;
     std::filesystem::path output_root;
     std::string target;
-    std::string filename_prefix;
-    std::vector<std::string> filename_tokens = {"v1"};
+    std::string filename_match;
     ExistingPolicy existing_policy = ExistingPolicy::Fail;
     int f77_max_path = InitConfig::F77_MAX_PATH;
     int max_chip = 62;
@@ -35,8 +33,8 @@ void normalizeAndValidateConfig(Config& config);
 
 // ==========================================
 // Function: Build the pipeline input layout from the original FITS/FZ archives
-// Method: Discover on rank zero, broadcast in-memory paths, extract archives
-//         directly in parallel, and publish corrected deterministic lists.
+// Method: Dispatch Science exposures from rank zero, then publish lists from
+//         the reported results. Workers look up separate DQ archives locally.
 // ==========================================
 int runInitializer(const Config& config);
 

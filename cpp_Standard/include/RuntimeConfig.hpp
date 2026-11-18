@@ -61,7 +61,6 @@ struct InitRuntimeConfig {
     std::string dq_root;
     std::string output_root;
     std::vector<InitConfig::DatasetSpec> datasets;
-    std::vector<std::string> contains;
     std::string existing;
     int f77_max_path{};
     int decom_type{};

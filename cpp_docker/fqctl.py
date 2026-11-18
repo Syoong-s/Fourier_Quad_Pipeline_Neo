@@ -242,6 +242,10 @@ def path_block(p):
     return '\n'.join(lines + [END])
 
 
+# ==========================================
+# Function: Render commented runtime settings from the supported schema
+# Method: Include type hints and a per-dataset expression example.
+# ==========================================
 def science_block(p):
     lines = ['# Scientific settings: uncomment and fill only the values to override.',
              '# Commented entries retain config/*.hpp defaults. An active empty value does NOT inherit.',
@@ -253,7 +257,7 @@ def science_block(p):
             continue
         lines += ['', '[' + section + ']']
         for key, kind, desc in nonpaths:
-            hints = {'bool': 'true / false', 'datasets': 'e.g. gband:c4d_',
+            hints = {'bool': 'true / false', 'datasets': 'e.g. gband: "c4d_" && "v1"',
                      'columns': 'e.g. 1,2,3', 'tokens': 'comma-separated',
                      'positive': 'positive integer', 'nonnegative': 'non-negative integer', 'float': 'positive number'}
             hint = hints.get(kind, kind if '|' in kind else '')
@@ -404,6 +408,48 @@ def split_values(value):
     return parts
 
 
+# ==========================================
+# Function: Validate one archive basename expression
+# Method: Recognize quoted literals and binary operators while tracking operand
+#         positions and balanced parentheses with the C++ matcher's grammar.
+# ==========================================
+def validate_filename_match(expression):
+    literal = re.compile(r'''("(?:[^"\\]|\\["\\])*"|'(?:[^'\\]|\\['\\])*')''')
+    position = 0
+    parentheses = []
+    expect_operand = True
+    while position < len(expression):
+        if expression[position].isspace():
+            position += 1
+            continue
+        location = 'filename_match at column %d: ' % (position + 1)
+        if expect_operand:
+            if expression[position] == '(':
+                parentheses.append(position)
+                position += 1
+                continue
+            match = literal.match(expression, position)
+            require(match is not None, location + "expected a quoted substring or '('")
+            require(match.end() - position > 2, location + 'substring must not be empty')
+            position = match.end()
+            expect_operand = False
+        elif expression[position] == ')':
+            require(bool(parentheses), location + "unexpected ')'")
+            parentheses.pop()
+            position += 1
+        else:
+            require(expression.startswith(('&&', '||'), position), location + 'expected &&, ||, or end of expression')
+            position += 2
+            expect_operand = True
+    location = 'filename_match at column %d: ' % (position + 1)
+    require(not expect_operand, location + "expected a quoted substring or '('")
+    require(not parentheses, location + "expected ')'")
+
+
+# ==========================================
+# Function: Validate explicit INI settings against the supported configuration
+# Method: Check typed values, per-dataset expressions, paths, and phase constraints.
+# ==========================================
 def validate_ini(p, content):
     active = {}
     section = None
@@ -449,10 +495,15 @@ def validate_ini(p, content):
                 if kind == 'datasets':
                     targets = set()
                     for item in vs:
-                        require(item.count(':') == 1, 'datasets entries must use TARGET:PREFIX')
-                        target, prefix = item.split(':')
+                        target, separator, expression = item.partition(':')
+                        require(bool(separator), 'datasets entries must use TARGET:EXPRESSION')
+                        target, expression = target.strip(), expression.strip()
                         require(target not in ('', '.', '..') and '/' not in target and '\\' not in target
-                                and bool(prefix) and target not in targets, 'Invalid or duplicate dataset target/prefix')
+                                and target not in targets, 'Invalid or duplicate dataset target')
+                        try:
+                            validate_filename_match(expression)
+                        except ConfigError as exc:
+                            raise ConfigError('dataset %s: %s' % (target, exc)) from exc
                         targets.add(target)
                 if kind == 'columns':
                     require(bool(vs) and all(re.fullmatch(r'\+?[0-9]+', v) and int(v) > 0 for v in vs),

@@ -3,6 +3,7 @@
 #include "ExtCatConfig.hpp"
 #include "LensingConfig.hpp"
 #include "ProcessConfig.hpp"
+#include "process_init/FilenameMatcher.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -105,16 +106,49 @@ bool parseDouble(const std::string& input,double& result) {
     try { result=std::stod(v,&consumed); } catch (const std::exception&) { return false; }
     return consumed==v.size() && std::isfinite(result);
 }
+// ==========================================
+// Function: Parse per-dataset basename selection expressions
+// Method: Split entries outside quotes, preserve expression text, and validate
+//         each complete expression before replacing the configured dataset list.
+// ==========================================
 bool parseDatasets(const std::string& input,std::vector<InitConfig::DatasetSpec>& datasets,std::string& reason) {
+    const auto value = trim(stripInlineComment(input));
+    if (value.empty()) {
+        datasets.clear();
+        return true;
+    }
     std::vector<std::string> values;
-    if (!splitList(input,values,reason)) return false;
+    char quote = '\0';
+    bool escaped = false;
+    std::size_t start = 0;
+    for (std::size_t index = 0; index < value.size(); ++index) {
+        const char character = value[index];
+        if (escaped) { escaped = false; continue; }
+        if (character == '\\' && quote) { escaped = true; continue; }
+        if (character == '\'' || character == '"') {
+            if (!quote) quote = character;
+            else if (quote == character) quote = '\0';
+        }
+        if (character == ',' && !quote) {
+            values.push_back(trim(value.substr(start, index - start)));
+            start = index + 1;
+        }
+    }
+    values.push_back(trim(value.substr(start)));
     std::vector<InitConfig::DatasetSpec> parsed;
     for (const auto& v: values) {
         const auto i=v.find(':');
-        if (i==std::string::npos || i==0 || i+1==v.size() || v.find(':',i+1)!=std::string::npos) {
-            reason="dataset must use TARGET:PREFIX with both components non-empty"; return false;
+        if (i==std::string::npos || trim(v.substr(0,i)).empty()) {
+            reason="dataset must use TARGET:EXPRESSION with a non-empty target"; return false;
         }
-        parsed.push_back({v.substr(0,i),v.substr(i+1)});
+        InitConfig::DatasetSpec dataset{trim(v.substr(0,i)),trim(v.substr(i+1))};
+        try {
+            fqinit::FilenameMatcher matcher(dataset.filename_match);
+        } catch (const std::invalid_argument& exception) {
+            reason="dataset " + dataset.target + ": " + exception.what();
+            return false;
+        }
+        parsed.push_back(std::move(dataset));
     }
     datasets=std::move(parsed); return true;
 }
@@ -224,7 +258,6 @@ bool applyIniValue(const std::string& section,const std::string& key,const std::
         if (key=="dq_root") { std::string v; if (!decodeString(raw,v,reason)) return false; config.init.dq_root=v; return true; }
         if (key=="output_root") { std::string v; if (!decodeString(raw,v,reason)) return false; config.init.output_root=v; return true; }
         if (key=="datasets") return parseDatasets(raw,config.init.datasets,reason);
-        if (key=="contains") return splitList(raw,config.init.contains,reason);
         if (key=="existing") { std::string v; if (!decodeString(raw,v,reason)) return false; config.init.existing=lowercase(v); return true; }
         if (key=="f77_max_path") return parseSignedInteger(raw,config.init.f77_max_path,false, true) || (reason="expected nonnegative integer",false);
         reason="unknown key"; return false;
@@ -305,7 +338,6 @@ RuntimeConfig makeDefaultRuntimeConfig() {
     config.init.dq_root = InitConfig::DQ_ROOT;
     config.init.output_root = InitConfig::OUTPUT_ROOT;
     config.init.datasets = InitConfig::DATASETS;
-    config.init.contains = InitConfig::CONTAINS;
     config.init.existing = InitConfig::EXISTING;
     config.init.f77_max_path = InitConfig::F77_MAX_PATH;
     config.init.decom_type = InitConfig::DecomType;
@@ -451,10 +483,14 @@ bool validateRuntimeConfig(const RuntimeConfig& config,std::string& error) {
         if (ds.target.empty() || ds.target=="." || ds.target==".." || ds.target.find('/')!=std::string::npos || ds.target.find('\\')!=std::string::npos) {
             error="each dataset target must be one non-empty directory name"; return false;
         }
-        if (ds.prefix.empty()) { error="each dataset prefix must be non-empty"; return false; }
+        try {
+            fqinit::FilenameMatcher matcher(ds.filename_match);
+        } catch (const std::invalid_argument& exception) {
+            error="dataset " + ds.target + ": " + exception.what();
+            return false;
+        }
         if (!targets.insert(ds.target).second) { error="dataset target is duplicated: "+ds.target; return false; }
     }
-    for (const auto& v:init.contains) if (v.empty()) { error="init contains tokens must be non-empty"; return false; }
     for (const auto& v:extcat.filename_tokens) if (v.empty()) { error="extcat filename tokens must be non-empty"; return false; }
     if ((process.run_process_main || process.run_process_rearr) && !process.run_process_init
         && init.datasets.size()>1 && !process.expo_list.empty()) {

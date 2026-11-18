@@ -3,10 +3,12 @@
 #include "AstroCatConfig.hpp"
 #include "ExtCatConfig.hpp"
 #include "LensingConfig.hpp"
+#include "process_init/FilenameMatcher.hpp"
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -31,12 +33,60 @@ bool scan(std::vector<std::string> words,std::string& path) {
     std::string error;
     return findRuntimeConfigPath(static_cast<int>(argv.size()),argv.data(),path,error);
 }
+
+// ==========================================
+// Function: Exercise filename expression matching and positional syntax errors
+// Method: Cover literal substrings, precedence, grouping, escaping, and malformed
+//         expressions through the production matcher.
+// ==========================================
+void testFilenameMatcher() {
+    struct MatchCase {
+        std::string expression;
+        std::string basename;
+        bool expected;
+    };
+    const std::vector<MatchCase> cases = {
+        {R"("abc")", "abc_file.fits", true},
+        {R"("abc")", "file_abc_v1.fits", true},
+        {R"("abc")", "file.fits.abc", true},
+        {R"("abc")", "file_ABC.fits", false},
+        {R"("abc" || "def")", "file_def.fits", true},
+        {R"("abc" && "def")", "file_abc.fits", false},
+        {R"("abc" && "def")", "def_abc.fits", true},
+        {R"("abc" || "def" && "ghi")", "abc.fits", true},
+        {R"(("abc" || "def") && "ghi")", "abc.fits", false},
+        {R"("_g_" && ("v1" || "v2"))", "survey_g_v2.fits.fz", true},
+        {R"("_g_" && ("v1" || "v2"))", "survey_r_v2.fits.fz", false},
+        {R"("a.*[b]")", "file_a.*[b].fits", true},
+        {R"("a.*[b]")", "file_axxb.fits", false},
+        {R"('a,b:#;' && "v1")", "a,b:#;_v1.fits", true},
+        {R"("a\"b\\c")", "a\"b\\c.fits", true},
+        {R"('a\'b')", "a'b.fits", true}
+    };
+    for (const auto& test : cases) {
+        const fqinit::FilenameMatcher matcher(test.expression);
+        expect(matcher.matches(test.basename) == test.expected,
+               "filename expression " + test.expression + " on " + test.basename);
+    }
+    for (const std::string expression : {"", "bare", "\"\"", "()", "\"a\" &&", "|| \"a\"",
+             "\"a\" | \"b\"", "\"a\" & \"b\"", "\"a\" \"b\"", "(\"a\"", "\"a\")",
+             "\"unterminated", "\"a\\q\"", "\"a\\", "\"a\" || ()"}) {
+        try {
+            const fqinit::FilenameMatcher matcher(expression);
+            expect(false, "invalid expression accepted: " + expression);
+        } catch (const std::invalid_argument& exception) {
+            expect(std::string(exception.what()).find("column ") != std::string::npos,
+                   "syntax error includes expression column");
+        }
+    }
+}
 }
 // ==========================================
 // Function: Exercise runtime defaults, typed INI overrides, and validation
 // Method: Apply valid and invalid configurations through the production parser.
 // ==========================================
 int main(int argc,char* argv[]) {
+    testFilenameMatcher();
     std::string path,error;
     setenv("FQ_PIPELINE_CONFIG","/must/not/be/read.ini",1);
     expect(scan({"pipeline"},path) && path.empty(),"no arguments retain compiled configuration");
@@ -127,16 +177,32 @@ int main(int argc,char* argv[]) {
     expect(c.init.science_root==defaults.init.science_root,"INI application is transactional");
     for (const std::string entry:{"chipnx=", "chipnx=no", "pixel_size=", "pixel_size=nan", "pixel_size=1abc"})
         expect(!applyRuntimeConfigText("[lensing]\n"+entry+"\n","bad scalar",c,error),"malformed scalar rejected");
-    expect(applyRuntimeConfigText("[init]\ncontains=\n","empty list",c,error) && c.init.contains.empty(),"empty tokens clear list");
+    expect(applyRuntimeConfigText("[init]\ndatasets=\n","empty list",c,error) && c.init.datasets.empty(),"empty dataset list clears defaults");
     expect(!applyRuntimeConfigText("[extcat]\ninput_columns=\n","empty projection",c,error),"projection requires values");
     expect(applyRuntimeConfigText("[process]\nexpo_list=\"/data/a # b.list\" ; comment\n", "quoted",c,error),error);
     expect(c.process.expo_list=="/data/a # b.list","INI exposure list is applied");
     expect(applyRuntimeConfigText("[extcat]\nuse_explicit_columns=true\ninput_columns=17,5,6\nuse_explicit_coordinate_columns=true\nra_column=5\ndec_column=6\n", "columns",c,error),error);
     expect(c.extcat.use_explicit_columns && c.extcat.use_explicit_coordinate_columns
         && c.extcat.input_columns_one_based==std::vector<std::size_t>({17,5,6}),"projection flags preserved in INI");
-    expect(applyRuntimeConfigText("[init]\ndatasets=g:c4d_,r:other_\ncontains=v1,v2\n", "datasets",c,error),error);
-    expect(c.init.datasets.size()==2 && c.init.datasets[1].target=="r" && c.init.datasets[1].prefix=="other_",
-        "dataset list replaces target/prefix/repeatable dataset CLI");
+    expect(applyRuntimeConfigText("[init]\ndatasets=g: \"_g_\" && (\"v1\" || \"v2\"), r: \"other_\"\n", "datasets",c,error),error);
+    expect(c.init.datasets.size()==2 && c.init.datasets[1].target=="r"
+        && c.init.datasets[1].filename_match=="\"other_\"", "per-dataset expressions replace the configured list");
+    expect(applyRuntimeConfigText("[init]\ndatasets=g: 'a,b:#;' && \"v1\" ; comment\n", "quoted datasets",c,error),error);
+    expect(c.init.datasets.size()==1 && c.init.datasets[0].filename_match=="'a,b:#;' && \"v1\"",
+           "quoted punctuation and expression text are preserved");
+    const auto configured_match = c.init.datasets[0].filename_match;
+    const auto configured_science_root = c.init.science_root;
+    expect(!applyRuntimeConfigText("[init]\nscience_root=/changed\ndatasets=broken: \"v1\" &&\n", "bad expression",c,error),
+           "incomplete dataset expression rejected");
+    expect(c.init.datasets[0].filename_match==configured_match && c.init.science_root==configured_science_root,
+           "invalid dataset expression leaves the complete configuration unchanged");
+    expect(error.find("broken")!=std::string::npos && error.find("column ")!=std::string::npos
+        && error.find("line 3")!=std::string::npos, "dataset error identifies target, expression column, and INI line");
+    expect(!applyRuntimeConfigText("[init]\ndatasets=broken: \"unterminated\n", "bad quote",c,error)
+        && error.find("broken")!=std::string::npos && error.find("column ")!=std::string::npos,
+        "unterminated dataset literal identifies target and expression column");
+    expect(!applyRuntimeConfigText("[init]\ndatasets=g: \"a\",\n", "empty entry",c,error),
+           "trailing dataset separator rejected");
     expect(!applyRuntimeConfigText("[init]\ndatasets=bad\n","dataset error",c,error),"invalid dataset rejected");
     expect(!applyRuntimeConfigText("[unknown]\nx=1\n","section",c,error),"unknown section rejected");
     expect(!applyRuntimeConfigText("[init]\nunknown=1\n","key",c,error),"unknown key rejected");
@@ -146,6 +212,11 @@ int main(int argc,char* argv[]) {
     c=defaults;
     expect(applyRuntimeConfigText("[lensing]\nccd_split=99\n","domain",c,error),error);
     expect(!validateRuntimeConfig(c,error),"invalid branch domain fails validation");
+    c=defaults;
+    c.process.run_process_init=true;
+    c.init.datasets.front().filename_match="\"v1\" &&";
+    expect(!validateRuntimeConfig(c,error) && error.find("column ")!=std::string::npos,
+           "compiled dataset expressions receive startup syntax validation");
     if (argc==2) {
         std::ifstream f(argv[1]); std::ostringstream buffer; buffer<<f.rdbuf();
         expect(f.is_open(),"generated template readable");

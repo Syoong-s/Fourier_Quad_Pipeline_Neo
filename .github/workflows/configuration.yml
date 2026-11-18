@@ -27,6 +27,7 @@ jobs:
           g++ -std=c++17 -Wall -Wextra -Werror \
             -Icpp_Standard -Icpp_Standard/include -Icpp_Standard/config \
             cpp_Standard/src/RuntimeConfig.cpp \
+            cpp_Standard/src/process_init/FilenameMatcher.cpp \
             cpp_Standard/tests/RuntimeConfigTest.cpp \
             -o /tmp/fq-config-standard
           /tmp/fq-config-standard cpp_Standard/pipeline.example.ini

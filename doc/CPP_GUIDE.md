@@ -60,7 +60,7 @@ cp pipeline.example.ini pipeline.ini
 | `[process]` | Workflow Control | Top-level phase switches (`run_process_*`), explicit `expo_list`, and `rearr`/`fd` output paths. |
 | `[astrocat]` | Gaia Tiling | Raw Gaia directory, output tile directory, header handling, and overwrite policy. |
 | `[extcat]` | Source Tiling | Raw external catalog directory, 1-based column indices, magnitude mapping, and chunk size. |
-| `[init]` | Archive Extraction | Science/DQ archive roots, `output_root`, `datasets` (`TARGET:PREFIX`), `contains` filters, and rerun policy. |
+| `[init]` | Archive Extraction | Science/DQ archive roots, `output_root`, per-dataset filename expressions (`TARGET:EXPRESSION`), and rerun policy. |
 | `[lensing]` | Shear Pipeline | Prime stage selector (`process_stage`), camera geometry (`pixel_size`, `chipnx`, `chipny`), and catalog paths. |
 
 ### INI Syntax Rules: Omitted vs. Empty
@@ -76,7 +76,7 @@ pixel_size = 0.2628             # Active: explicitly overrides runtime value.
 | **Omitted or commented (`# key =`)** | Retains the compiled default from `config/*.hpp`. |
 | **Active empty string (`key =`)** | Clears a string setting (enabling downstream path derivation where supported). |
 | **Active empty number or boolean** | Rejected with a configuration error (does not fall back to defaults). |
-| **Active empty list** | Clears token/dataset filters; column projection lists must remain non-empty. |
+| **Active empty list** | Clears the configured list. Dataset phases require at least one dataset, and column projection lists require at least one column. |
 
 - **Quoting & Comments:** Wrap paths containing `#`, `;`, or commas in quotes (`"..."`); unquoted `#` or `;` starts an inline comment.
 - **Booleans:** Accept `true`/`false`, `1`/`0`, `yes`/`no`, and `on`/`off` (case-insensitive).
@@ -135,7 +135,7 @@ mpirun -np 400 ./Fourier_Quad_Pipe --config /absolute/path/to/pipeline.ini
 
 ### Top-Level Phase Execution Order
 
-Catalog preparation phases (`astrocat`, `extcat`) execute once per run. Enabled dataset phases (`init`, `main`, `rearr`, `fd`) then execute sequentially for each configured `TARGET:PREFIX` dataset:
+Catalog preparation phases (`astrocat`, `extcat`) execute once per run. Enabled dataset phases (`init`, `main`, `rearr`, `fd`) then execute sequentially for each configured `TARGET:EXPRESSION` dataset.
 
 | Order | Phase Name | `[process]` Switch | Input | Primary Output |
 | :---: | :--- | :--- | :--- | :--- |
@@ -213,8 +213,7 @@ run_process_fd       = false
 science_root = /data/archive/science
 dq_root      = /data/archive/dq
 output_root  = /data/work
-datasets     = g2019:c4d_19
-contains     = v1
+datasets     = g2019: "c4d_19" && "v1"
 existing     = fail             # fail | resume | overwrite
 ```
 </details>
@@ -233,7 +232,7 @@ run_process_fd       = false
 expo_list            = /data/work/expo_g2019.list
 
 [init]
-datasets = g2019:c4d_19
+datasets = g2019: "c4d_19"
 
 [lensing]
 astrometry_cat = /data/gaia/tiles

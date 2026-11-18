@@ -76,10 +76,11 @@ void appendLayer(fitsfile* file, int detector, const std::string& layer,
 
 // ==========================================
 // Function: Create a sixteen-detector, three-layer archive
-// Method: Reverse detector order and place RMS/DQ ahead of SCI to catch
-//         positional selection and deduplication before layer filtering.
+// Method: Reverse detector order and place RMS/DQ ahead of SCI. Optionally
+//         omit DQ or give one DQ layer an invalid native CCDNUM.
 // ==========================================
-void createLayers(const fs::path& path, bool missing_dq = false, bool compressed = false) {
+void createLayers(const fs::path& path, bool missing_dq = false, bool compressed = false,
+                  bool invalid_dq = false) {
     fs::create_directories(path.parent_path());
     fitsfile* file = nullptr;
     int status = 0;
@@ -93,7 +94,13 @@ void createLayers(const fs::path& path, bool missing_dq = false, bool compressed
         for (int column = 4; column >= 1; --column) {
             const int detector = row * 10 + column;
             appendLayer(file, detector, "RMS");
-            if (!missing_dq || detector != 11) appendLayer(file, detector, "DQ");
+            if (!missing_dq || detector != 11) {
+                appendLayer(file, detector, "DQ");
+                if (invalid_dq && detector == 11) {
+                    int ccdnum = 0;
+                    fits_update_key(file, TINT, "CCDNUM", &ccdnum, nullptr, &status);
+                }
+            }
             appendLayer(file, detector, "SCI");
         }
     }
@@ -349,15 +356,17 @@ void testMissingDetectorIdentity(const fs::path& root) {
 
 // ==========================================
 // Function: Run the public process_init entry point from INI-resolved options
-// Method: Apply production configuration parsing and verify the generated list.
+// Method: Apply a dataset-specific expression through production configuration
+//         parsing and verify the generated list.
 // ==========================================
-void runInit(const fs::path& root, const std::string& label, const std::string& options) {
+void runInit(const fs::path& root, const std::string& label, const std::string& options,
+             const std::string& filename_match = "\"expo\"") {
     RuntimeConfig config = makeDefaultRuntimeConfig();
     const auto output = root / label;
     const std::string ini = "[process]\nrun_process_init=true\n[init]\nscience_root="
         + (root / "science").string() + "\ndq_root=" + (root / "dq").string()
         + "\noutput_root=" + output.string()
-        + "\ndatasets=target:expo\ncontains=\nScience_Ext=SCI\nDq_Ext=DQ\n" + options;
+        + "\ndatasets=target:" + filename_match + "\nScience_Ext=SCI\nDq_Ext=DQ\n" + options;
     if (MPIScheduler::state.rank == 0) {
         std::ofstream saved(root / (label + ".ini"));
         saved << ini;
@@ -372,8 +381,9 @@ void runInit(const fs::path& root, const std::string& label, const std::string& 
 }
 
 // ==========================================
-// Function: Exercise both initializer branches and Science-only execution
-// Method: Share fixtures across MPI ranks and inspect paired lists and manifests.
+// Function: Exercise extraction modes and current-run exposure selection
+// Method: Share fixtures across MPI ranks and inspect paired products, manifests,
+//         and lists after narrowing an expression during resume and overwrite.
 // ==========================================
 void testInitializer(const fs::path& root) {
     const bool leader = MPIScheduler::state.rank == 0;
@@ -382,6 +392,11 @@ void testInitializer(const fs::path& root) {
         createLayers(root / "dq" / "expo_ood.fits");
         createLayers(root / "science" / "expo_two_ooi.fits");
         createLayers(root / "dq" / "expo_two_ood.fits");
+        fs::create_directories(root / "science" / "expo_two_parent");
+        fs::create_directories(root / "dq" / "expo_two_parent");
+        createLayers(root / "science" / "expo_two_parent" / "unrelated_ooi.fits");
+        createLayers(root / "dq" / "expo_two_parent" / "unrelated_ood.fits");
+        createLayers(root / "science" / "expo_unsupported.txt");
     }
     MPIScheduler::barrier();
     runInit(root, "paired", "DecomType=1\ndq_root=/missing/ignored/dq\nInit_Dq=1\n");
@@ -390,6 +405,25 @@ void testInitializer(const fs::path& root) {
     for (int mode : {1, 2})
         runInit(root, "science_only_" + std::to_string(mode),
                 "DecomType=" + std::to_string(mode) + "\nInit_Dq=0\ndq_root=\n");
+    for (const std::string policy : {"resume", "overwrite"}) {
+        const auto label = "selection_" + policy;
+        runInit(root, label, "DecomType=2\nInit_Dq=1\n",
+                R"("expo" && ("expo" || "two") && ("ooi" || "ood"))");
+        runInit(root, label, "DecomType=2\nInit_Dq=1\nexisting=" + policy + "\n",
+                R"("two" && ("ooi" || "ood"))");
+        if (leader) {
+            const auto output = root / label;
+            const auto exposures = readText(output / "expo_target.list");
+            require(exposures.find("expo_two_ooi.list") != std::string::npos
+                    && exposures.find("expo_ooi.list") == std::string::npos,
+                    "narrowed selection must publish only current-run exposures");
+            const auto chips = readText(output / "fits_target.list");
+            require(chips.find("expo_two_ooi") != std::string::npos
+                    && chips.find("expo_ooi") == std::string::npos,
+                    "flat FITS list must follow the narrowed selection");
+        }
+        MPIScheduler::barrier();
+    }
     if (leader) {
         for (const std::string label : {"paired", "separate"}) {
             const auto target = root / label / "target";
@@ -442,6 +476,87 @@ void testInitializer(const fs::path& root) {
         checkImage(output / "target/dqmask/expo_ooi/expo_ooi_11.fits", 11, "DQ");
     }
 }
+
+// ==========================================
+// Function: Verify Science-led scheduling for separate DQ archives
+// Method: Check usable Science with absent or damaged DQ, skip DQ when Science
+//         fails, and recover DQ on resume without rewriting Science FITS.
+// ==========================================
+void testSeparateDqAfterScience(const fs::path& root) {
+    const bool leader = MPIScheduler::state.rank == 0;
+    const auto science = root / "science";
+    const auto dq = root / "dq";
+    const auto dq_partial = dq / "nested/expo_partial_ood.fits.fz";
+    const auto dq_bad = dq / "expo_bad_mask_ood.fits";
+    if (leader) {
+        createLayers(science / "expo_partial_ooi.fits");
+        createLayers(science / "expo_missing_ooi.fits");
+        createLayers(science / "expo_bad_mask_ooi.fits");
+        std::ofstream(science / "expo_bad_science_ooi.fits") << "not FITS";
+        createLayers(dq_partial, false, true, true);
+        std::ofstream(dq_bad) << "not FITS";
+        createLayers(dq / "expo_bad_science_ood.fits");
+        createLayers(dq / "expo_unmatched_ood.fits");
+    }
+    MPIScheduler::barrier();
+
+    const std::string options = "DecomType=2\nInit_Dq=1\n";
+    const std::string expression = R"("ooi")";
+    runInit(root, "no_dq", options + "dq_root=" + (root / "absent").string() + '\n', expression);
+    runInit(root, "separate_dq", options, expression);
+
+    const auto output = root / "separate_dq";
+    const auto target = output / "target";
+    const auto science_chip = target / "science/expo_partial_ooi/expo_partial_ooi_11.fits";
+    fs::file_time_type science_mtime;
+    std::string original_list;
+    if (leader) {
+        original_list = readText(output / "expo_target.list");
+        for (const std::string exposure : {"expo_partial_ooi", "expo_missing_ooi", "expo_bad_mask_ooi"}) {
+            const auto name = exposure + ".list";
+            require(original_list.find(name) != std::string::npos,
+                    "DQ problems must not exclude Science exposures");
+            require(readText(target / "expolists" / name).find(exposure + "_11.fits") != std::string::npos,
+                    "DQ problems must not remove usable Science CCDs");
+            require(readText(root / "no_dq/expo_target.list").find(name) != std::string::npos,
+                    "missing DQ root must still permit Science exposure publication");
+        }
+        require(fs::is_empty(root / "no_dq/target/dqmask"), "missing DQ root produced mask files");
+        require(original_list.find("expo_bad_science_ooi.list") == std::string::npos,
+                "unusable Science exposure must stay out of the exposure list");
+        require(!fs::exists(target / "dqmask/expo_bad_science_ooi")
+                && !fs::exists(target / "dqmask/expo_unmatched_ooi"),
+                "DQ must be gated by a usable Science exposure");
+        require(!fs::exists(target / "dqmask/expo_partial_ooi/expo_partial_ooi_11.fits"),
+                "DQ CCD with invalid identity must stay absent");
+        checkImage(target / "dqmask/expo_partial_ooi/expo_partial_ooi_44.fits", 44, "DQ");
+        checkImage(science_chip, 11, "SCI");
+        science_mtime = fs::last_write_time(science_chip);
+        const auto manifest = readText(output / "init_target_manifest.json");
+        require(manifest.find("\"science_images\": 48") != std::string::npos
+                && manifest.find("\"dq_sources\": 2") != std::string::npos
+                && manifest.find("\"dq_images\": 15") != std::string::npos
+                && manifest.find("\"unavailable_dq_exposures\": [\"expo_missing_ooi\"]") != std::string::npos
+                && manifest.find(dq_bad.string()) != std::string::npos
+                && manifest.find("\"partial_sources\": [\"" + dq_partial.string() + "\"]") != std::string::npos,
+                "manifest lost distinct absent, failed, or partial DQ results");
+
+        createLayers(dq_partial, false, true);
+        createLayers(dq / "expo_missing_ood.fits");
+        createLayers(dq_bad);
+    }
+    MPIScheduler::barrier();
+    runInit(root, "separate_dq", options + "existing=resume\n", expression);
+    if (leader) {
+        require(fs::last_write_time(science_chip) == science_mtime,
+                "resume rewrote an existing valid Science FITS");
+        require(readText(output / "expo_target.list") == original_list,
+                "DQ recovery changed the Science exposure list");
+        checkImage(target / "dqmask/expo_partial_ooi/expo_partial_ooi_11.fits", 11, "DQ");
+        checkImage(target / "dqmask/expo_missing_ooi/expo_missing_ooi_11.fits", 11, "DQ");
+        checkImage(target / "dqmask/expo_bad_mask_ooi/expo_bad_mask_ooi_11.fits", 11, "DQ");
+    }
+}
 } // namespace
 
 // ==========================================
@@ -469,6 +584,7 @@ int main(int argc, char** argv) {
     }
     MPIScheduler::barrier();
     testInitializer(root);
+    testSeparateDqAfterScience(fs::path(root) / "science_led");
     MPIScheduler::barrier();
     if (MPIScheduler::state.rank == 0) {
         if (argc != 2) fs::remove_all(root);

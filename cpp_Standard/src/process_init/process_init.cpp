@@ -27,8 +27,7 @@ int process_init(const RuntimeConfig& runtime_config,
     config.dq_root = init.dq_root;
     config.output_root = init.output_root;
     config.target = dataset.target;
-    config.filename_prefix = dataset.prefix;
-    config.filename_tokens = init.contains;
+    config.filename_match = dataset.filename_match;
     config.f77_max_path = init.f77_max_path;
     config.max_chip = runtime_config.lensing.nmax_chip;
     config.decom_type = init.decom_type;

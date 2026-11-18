@@ -74,6 +74,11 @@ std::string deriveDatasetRootFromExpoList(const std::string& list) {
 }
 } // namespace
 
+// ==========================================
+// Function: Execute the configured MPI workflow for each dataset
+// Method: Resolve and freeze configuration, report per-dataset filename rules,
+//         and dispatch enabled phases with coordinated startup failures.
+// ==========================================
 int main(int argc,char* argv[]) {
     MPIScheduler::init(argc,argv);
     const int rank=MPIScheduler::state.rank;
@@ -133,7 +138,7 @@ int main(int argc,char* argv[]) {
              || runtime_config.process.run_process_rearr || runtime_config.process.run_process_fd); ++index) {
         const auto& dataset=runtime_config.init.datasets[index];
         if (rank==0) std::cout<<"Dataset "<<(index+1)<<"/"<<runtime_config.init.datasets.size()
-            <<": target="<<dataset.target<<" prefix="<<dataset.prefix<<std::endl;
+            <<": target="<<dataset.target<<" filename_match="<<dataset.filename_match<<std::endl;
         std::string generated_exposure_list;
         if (runtime_config.process.run_process_init)
             return_code=process_init(runtime_config,dataset,generated_exposure_list);

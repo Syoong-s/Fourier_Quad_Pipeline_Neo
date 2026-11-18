@@ -84,6 +84,30 @@ class LauncherTests(unittest.TestCase):
                     self.assertIn('# ' + key + ' =\n', ini)
         self.assertNotIn('run_process_init = true', ini)
 
+    # ==========================================
+    # Function: Check per-dataset expressions through the launcher INI validator
+    # Method: Exercise grouped logic, literal punctuation, escaping, and errors.
+    # ==========================================
+    def test_dataset_filename_expressions(self):
+        p = self.load()
+        template = fq.render_ini(p)
+        valid = [
+            'g: "_g_" && ("v1" || "v2"), r: "_r_"',
+            '''g: 'a,b:#;' && "v1" ; comment''',
+            r'''g: "a\"b\\c" || 'a\'b' ''',
+        ]
+        for datasets in valid:
+            with self.subTest(datasets=datasets):
+                fq.validate_ini(p, template.replace('# datasets =\n', 'datasets = ' + datasets + '\n'))
+        invalid = ['g: ', 'g: ""', 'g: ()', 'g: bare', 'g: "a" &&', 'g: || "a"',
+                   'g: "a" | "b"', 'g: "a" & "b"', 'g: "a" "b"', 'g: ("a"',
+                   'g: "a")', 'g: "a" || ()', r'g: "a\q"', 'g: "unterminated',
+                   'g: "a",', 'g: "a", g: "b"']
+        for datasets in invalid:
+            with self.subTest(datasets=datasets):
+                with self.assertRaises(fq.ConfigError):
+                    fq.validate_ini(p, template.replace('# datasets =\n', 'datasets = ' + datasets + '\n'))
+
     def test_reconfigure_preserves_science(self):
         p = self.configured()
         path = p['run_dir'] / 'pipeline.ini'
