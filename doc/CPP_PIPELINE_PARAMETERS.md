@@ -150,6 +150,7 @@ Edit `config/LensingConfig.hpp`.
 | `chipnx` (`int`) | `2046` | `[lensing].chipnx` | Positive physical CCD width used by geometry-dependent consumers. Stage 1 reads actual FITS axes. |
 | `chipny` (`int`) | `4094` | `[lensing].chipny` | Positive physical CCD height; keep consistent with camera geometry. |
 | `ASTROMETRY_trivial` (`int`) | `0` | `[lensing].astrometry_trivial` | `0`: Gaia astrometry; `1`: deliberately use identity mapping. |
+| `ASTROMETRY_use_sip` (`int`) | `0` | `[lensing].astrometry_use_sip` | Set to `1` in the native INI to use FITS SIP distortion for the CCD sky footprint and the predicted Gaia pixel positions in Stage 1. The default `0` uses the existing projection. |
 | `AstroCatType` (`int`) | `2` | `[lensing].astrometry_cat_type` | `1`: legacy large Gaia tiles; `2`: one-degree tiles. |
 | `PROCESS_stage` (`int`) | `223092870` | `[lensing].process_stage` | Product of enabled primes `2,3,5,7,11,13,17,19,23`. Stage 9 (`23`) requires Stage 8 (`19`). |
 | `include_FLAT` (`int`) | `0` | `[lensing].include_flat` | `0` off; `1` applies super-flat correction. |
@@ -162,6 +163,8 @@ Edit `config/LensingConfig.hpp`.
 | `deblending` (`int`) | `1` | `[lensing].deblending` | `0` off; `1` enables source deblending. |
 | `PSF_type` (`int`) | `1` | `[lensing].psf_type` | `1`: local polynomial; `2`: hybrid PSF. |
 | `PSF_Ms` (`int`) | `0` | `[lensing].psf_ms` | `0` off; `1` enables PCA/multi-scale PSF reconstruction. |
+
+With SIP enabled, a plain `TAN` header uses the usual projection without a warning. For a valid `TAN-SIP` header, Stage 1 numerically inverts the forward `A` and `B` polynomials to map sky coordinates to pixels. The optional `AP` and `BP` inverse polynomials must appear together and supply an initial estimate for the solver. If the axis types disagree or the SIP metadata are incomplete or invalid, Stage 1 reports the exposure, CCD, image path and reason on `stderr` and uses the existing projection for that image.
 
 ## PSF selection (`LensingConfig`)
 

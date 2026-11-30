@@ -1,0 +1,4 @@
+# Keep development tests in the checkout and out of source archives.
+test export-ignore
+tests export-ignore
+/cpp_Standard/GNUmakefile export-ignore

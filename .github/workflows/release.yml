@@ -40,6 +40,31 @@ jobs:
             --output="artifacts/cpp_docker-${RELEASE_TAG}.zip" \
             "${RELEASE_TAG}" cpp_docker/
           test "$(find artifacts -maxdepth 1 -type f -name '*.zip' | wc -l)" -eq 2
+      - name: Verify release archives
+        shell: python
+        run: |
+          import os
+          import re
+          from pathlib import Path, PurePosixPath
+          from zipfile import ZipFile
+
+          for bundle in ("cpp_Standard", "cpp_docker"):
+              path = Path("artifacts") / f"{bundle}-{os.environ['RELEASE_TAG']}.zip"
+              with ZipFile(path) as archive:
+                  for entry in archive.infolist():
+                      parts = PurePosixPath(entry.filename).parts
+                      if {"test", "tests"} & set(parts) or parts[-1] == "GNUmakefile":
+                          raise SystemExit(f"Unexpected development file in {path}: {entry.filename}")
+                  if bundle == "cpp_Standard":
+                      makefile = archive.read("cpp_Standard/Makefile").decode()
+                      for line in makefile.replace("\\\n", " ").splitlines():
+                          code = line.partition("#")[0]
+                          if re.search(r"(?<![\w.-])tests?/", code):
+                              raise SystemExit(f"Test path in packaged Makefile: {line}")
+                          if not code.startswith("\t") and re.match(r"^[^:=]+:(?!=)", code) and re.search(
+                              r"(?<![a-zA-Z0-9])tests?(?![a-zA-Z0-9])", code
+                          ):
+                              raise SystemExit(f"Test rule or dependency in packaged Makefile: {line}")
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
