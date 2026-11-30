@@ -274,6 +274,7 @@ bool applyIniValue(const std::string& section,const std::string& key,const std::
         if (key=="chipnx") return parseSignedInteger(raw,config.lensing.chipnx,true, false) || (reason="expected positive integer",false);
         if (key=="chipny") return parseSignedInteger(raw,config.lensing.chipny,true, false) || (reason="expected positive integer",false);
         if (key=="astrometry_trivial") return parseSignedInteger(raw,config.lensing.astrometry_trivial,false, false) || (reason="expected int integer",false);
+        if (key=="astrometry_use_sip") return parseSignedInteger(raw,config.lensing.astrometry_use_sip,false, false) || (reason="expected 0 or 1",false);
         if (key=="astrometry_cat_type") return parseSignedInteger(raw,config.lensing.astrometry_cat_type,false, false) || (reason="expected int integer",false);
         if (key=="include_flat") return parseSignedInteger(raw,config.lensing.include_flat,false, false) || (reason="expected int integer",false);
         if (key=="include_mask") return parseSignedInteger(raw,config.lensing.include_mask,false, false) || (reason="expected int integer",false);
@@ -354,6 +355,7 @@ RuntimeConfig makeDefaultRuntimeConfig() {
     config.lensing.chipnx = LensingConfig::chipnx;
     config.lensing.chipny = LensingConfig::chipny;
     config.lensing.astrometry_trivial = LensingConfig::ASTROMETRY_trivial;
+    config.lensing.astrometry_use_sip = LensingConfig::ASTROMETRY_use_sip;
     config.lensing.astrometry_cat_type = LensingConfig::AstroCatType;
     config.lensing.include_flat = LensingConfig::include_FLAT;
     config.lensing.include_mask = LensingConfig::include_Mask;
@@ -445,6 +447,7 @@ bool validateRuntimeConfig(const RuntimeConfig& config,std::string& error) {
     else if ((process.run_process_init || process.run_process_main || process.run_process_rearr || process.run_process_fd) && init.datasets.empty())
         error="at least one dataset must be configured";
     else if (!valueInSet(lensing.astrometry_trivial,{0,1})) error="invalid lensing.astrometry_trivial";
+    else if (!valueInSet(lensing.astrometry_use_sip,{0,1})) error="lensing.astrometry_use_sip must be 0 or 1";
     else if (!valueInSet(lensing.astrometry_cat_type,{1,2})) error="invalid lensing.astrometry_cat_type";
     else if (!valueInSet(lensing.include_flat,{0,1})) error="invalid lensing.include_flat";
     else if (!valueInSet(lensing.include_mask,{0,1,2,3})) error="invalid lensing.include_mask";

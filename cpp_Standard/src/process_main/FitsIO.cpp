@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <limits>
+#include <set>
 #include <sstream>
 #include <filesystem>
 #include <iomanip>
@@ -448,11 +449,117 @@ namespace FitsIO {
         return PixelReadStatus::Ok;
     }
 
+    struct SipHeaderFamily {
+        std::string prefix;
+        SipPolynomial& poly;
+        bool forward;
+        int max_degree = -1;
+    };
+
+    static std::string readSipValue(SipHeaderFamily& family, const std::string& key,
+                                    const std::string& suffix, char* raw_value) {
+        const bool is_order = suffix == "ORDER";
+        char type = 0;
+        int status = 0;
+        fits_get_keytype(raw_value, &type, &status);
+        if (status || (type != 'I' && (is_order || type != 'F')))
+            return "invalid numeric value in " + key;
+        // FITS allows a Fortran D exponent. Require consumption of the whole card value.
+        std::string number(raw_value);
+        std::replace(number.begin(), number.end(), 'D', 'E');
+        std::replace(number.begin(), number.end(), 'd', 'e');
+        char* end = nullptr;
+        const double value = std::strtod(number.c_str(), &end);
+        if (end == number.c_str() || *end != '\0' || !std::isfinite(value))
+            return "invalid numeric value in " + key;
+        if (is_order) {
+            if (value < (family.forward ? 2 : 0) || value > 9)
+                return "unsupported " + key + "=" + number;
+            family.poly.order = static_cast<int>(value);
+            return {};
+        }
+        // Orders extend through nine, so each of the two indices is one digit.
+        if (suffix.size() != 3 || suffix[1] != '_' ||
+            suffix[0] < '0' || suffix[0] > '9' ||
+            suffix[2] < '0' || suffix[2] > '9') return "invalid SIP key " + key;
+        const int p = suffix[0] - '0', q = suffix[2] - '0';
+        if (family.forward && p + q < 2 && value != 0)
+            return "nonzero forward SIP term below degree two in " + key;
+        family.max_degree = std::max(family.max_degree, p + q);
+        family.poly.coefficients[p][q] = value;
+        return {};
+    }
+
+    // Read only primary-WCS SIP cards. Sparse coefficients default to zero.
+    // Keep this status separate from the science image read so a bad optional
+    // distortion model cannot invalidate otherwise usable pixels.
+    static std::string readSipHeader(fitsfile* file, std::optional<SipDistortion>& result) {
+        SipDistortion model;
+        SipHeaderFamily families[] = {{"A_", model.a, true}, {"B_", model.b, true},
+                                      {"AP_", model.ap, false}, {"BP_", model.bp, false}};
+        std::string ctype[2];
+        std::set<std::string> seen;
+        bool has_sip_cards = false;
+        int count = 0, status = 0;
+        fits_get_hdrspace(file, &count, nullptr, &status);
+        for (int n = 1; status == 0 && n <= count; ++n) {
+            char name[FLEN_KEYWORD]{}, value[FLEN_VALUE]{}, comment[FLEN_COMMENT]{};
+            fits_read_keyn(file, n, name, value, comment, &status);
+            if (status != 0) break;
+            const std::string key(name);
+            if (key == "CTYPE1" || key == "CTYPE2") {
+                if (!seen.insert(key).second) return "duplicate " + key;
+                char type = 0, axis[FLEN_VALUE]{};
+                fits_get_keytype(value, &type, &status);
+                if (type != 'C' || status != 0) return "invalid " + key;
+                fits_read_key(file, TSTRING, name, axis, nullptr, &status);
+                ctype[key.back() - '1'] = axis;
+                continue;
+            }
+            for (auto& family : families) {
+                if (key.compare(0, family.prefix.size(), family.prefix) != 0) continue;
+                const std::string suffix = key.substr(family.prefix.size());
+                if (suffix == "DMAX" && family.forward) {
+                    has_sip_cards = true;
+                    break;
+                }
+                if (suffix != "ORDER" && suffix.find_first_of("0123456789_") != 0) break;
+                has_sip_cards = true;
+                if (!seen.insert(key).second) return "duplicate " + key;
+                const std::string error = readSipValue(family, key, suffix, value);
+                if (!error.empty()) return error;
+                break;
+            }
+        }
+        if (status != 0) return fitsErrorMessage(status);
+        if (ctype[0] != "RA---TAN-SIP" || ctype[1] != "DEC--TAN-SIP") {
+            if (ctype[0].empty() || ctype[1].empty()) return "missing CTYPE1 or CTYPE2";
+            if (has_sip_cards || ctype[0].find("-SIP") != std::string::npos ||
+                ctype[1].find("-SIP") != std::string::npos ||
+                ((ctype[0] == "RA---TAN") != (ctype[1] == "DEC--TAN")))
+                return "inconsistent SIP metadata for " + ctype[0] + " / " + ctype[1];
+            return {};
+        }
+        for (const auto& family : families) {
+            if (family.poly.order < 0 && (family.forward || family.max_degree >= 0))
+                return "missing " + family.prefix + "ORDER";
+            if (family.max_degree > family.poly.order)
+                return "coefficient exceeds " + family.prefix + "ORDER";
+        }
+        if ((model.ap.order < 0) != (model.bp.order < 0))
+            return "AP_ORDER and BP_ORDER must appear together";
+        result = model;
+        return {};
+    }
+
     // ==========================================
     // Function: Read image and WCS parameters
     // Method: Preserve F77 readimage_para sentinel semantics on read failure.
     // ==========================================
-    bool readImagePara(const std::string& filename, int& nx, int& ny, std::vector<float>& data, WCSParams& wcs) {
+    bool readImagePara(const std::string& filename, int& nx, int& ny, std::vector<float>& data,
+                       WCSParams& wcs, std::string* sip_error) {
+        wcs.sip.reset();
+        if (sip_error) sip_error->clear();
         fitsfile* fptr = nullptr;
         int status = 0;
         fits_open_file(&fptr, filename.c_str(), READONLY, &status);
@@ -507,6 +614,7 @@ namespace FitsIO {
             return false;
         }
 
+        if (sip_error) *sip_error = readSipHeader(fptr, wcs.sip);
         data.resize(nx * ny);
         long fpixel[2] = {1, 1};
         float nullval = 0.0f;
@@ -534,6 +642,24 @@ namespace FitsIO {
         if (status != 0) {
             printError(status);
             return false;
+        }
+
+        // The input SIP coefficients refer to the original CRPIX and CD as a
+        // unit. The fitted exposure WCS, including PU, is published in .head.
+        int used_input_sip = 0;
+        fits_write_errmark();
+        fits_read_key(fptr, TLOGICAL, "FQSIPUSE", &used_input_sip, nullptr, &status);
+        fits_clear_errmark();
+        if (status == KEY_NO_EXIST) status = 0;
+        if (status != 0) {
+            printError(status);
+            closeAfterFailure(fptr);
+            return false;
+        }
+        if (used_input_sip) {
+            fits_close_file(fptr, &status);
+            if (status != 0) printError(status);
+            return status == 0;
         }
 
         fits_update_key(fptr, TDOUBLE, "CRPIX1", const_cast<double*>(&wcs.crpix[0]), "replaced", &status);
@@ -612,7 +738,8 @@ namespace FitsIO {
     // ==========================================
     bool writeNormHDU(const std::string& templateFile, const std::string& filename, int nx, int ny,
                       const std::vector<float>& data, const std::vector<double>& bg_coeffs,
-                      const std::vector<double>& sig_coeffs, int ccd_split, int nbg) {
+                      const std::vector<double>& sig_coeffs, int ccd_split, int nbg,
+                      bool used_input_sip) {
         if (nx <= 0 || ny <= 0 || (ccd_split != 1 && ccd_split != 2) || nbg <= 0) {
             std::cerr << "Invalid norm FITS output configuration: " << filename << std::endl;
             return false;
@@ -661,6 +788,19 @@ namespace FitsIO {
         if (status != 0) {
             failFitsOutput("copy FITS template HDU", filename, status);
         }
+
+        if (used_input_sip) {
+            int used = 1;
+            fits_update_key(outfptr, TLOGICAL, "FQSIPUSE", &used,
+                            "Stage 1 used input SIP WCS for Gaia projection", &status);
+        } else {
+            // An input derived from an earlier norm may carry a stale flag.
+            fits_write_errmark();
+            fits_delete_key(outfptr, "FQSIPUSE", &status);
+            fits_clear_errmark();
+            if (status == KEY_NO_EXIST) status = 0;
+        }
+        if (status != 0) failFitsOutput("write SIP usage flag", filename, status);
 
         int bitpix = -32;
         fits_update_key(outfptr, TINT, "BITPIX", &bitpix, nullptr, &status);

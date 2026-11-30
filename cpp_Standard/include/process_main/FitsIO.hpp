@@ -1,13 +1,25 @@
 #ifndef FITSIO_HPP
 #define FITSIO_HPP
 
+#include <array>
+#include <optional>
 #include <string>
 #include <vector>
+
+struct SipPolynomial {
+    int order = -1;
+    std::array<std::array<double, 10>, 10> coefficients{};
+};
+
+struct SipDistortion {
+    SipPolynomial a, b, ap, bp;
+};
 
 struct WCSParams {
     double crpix[2] = {0.0, 0.0};
     double crval[2] = {0.0, 0.0};
     double cd[2][2] = {{0.0, 0.0}, {0.0, 0.0}};
+    std::optional<SipDistortion> sip;
 };
 
 namespace FitsIO {
@@ -69,8 +81,10 @@ namespace FitsIO {
     // ==========================================
     PixelReadStatus readFirstPixel(const std::string& filename, float& value);
 
-    // Read 2D image data and WCS WCSParams
-    bool readImagePara(const std::string& filename, int& nx, int& ny, std::vector<float>& data, WCSParams& wcs);
+    // Supplying sip_error enables optional TAN-SIP parsing. An invalid SIP
+    // header leaves the linear WCS available and returns its diagnostic there.
+    bool readImagePara(const std::string& filename, int& nx, int& ny, std::vector<float>& data,
+                       WCSParams& wcs, std::string* sip_error = nullptr);
 
     // Update WCS keywords in a FITS file
     bool updatePara(const std::string& filename, const WCSParams& wcs);
@@ -85,7 +99,8 @@ namespace FitsIO {
     // ==========================================
     bool writeNormHDU(const std::string& templateFile, const std::string& filename, int nx, int ny,
                       const std::vector<float>& data, const std::vector<double>& bg_coeffs,
-                      const std::vector<double>& sig_coeffs, int ccd_split, int nbg);
+                      const std::vector<double>& sig_coeffs, int ccd_split, int nbg,
+                      bool used_input_sip = false);
 
     // Write a standard 2D float image
     bool writeImage(const std::string& filename, int nx, int ny, const std::vector<float>& data);

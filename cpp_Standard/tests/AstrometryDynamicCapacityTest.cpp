@@ -9,7 +9,9 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -40,6 +42,163 @@ std::filesystem::path makeTemporaryDirectory(const std::string& case_name) {
         ("fq_astrometry_" + case_name + "_" + std::to_string(token));
     std::filesystem::create_directories(directory);
     return directory;
+}
+
+void testInputSipProjection() {
+    WCSParams wcs;
+    wcs.crpix[0] = 301.5;
+    wcs.crpix[1] = 151.5;
+    wcs.crval[0] = 359.98;
+    wcs.crval[1] = 62.0;
+    wcs.cd[0][0] = -0.00014;
+    wcs.cd[0][1] = 0.000046;
+    wcs.cd[1][0] = 0.000032;
+    wcs.cd[1][1] = 0.00015;
+    auto& sip = wcs.sip.emplace();
+    sip.a.order = sip.b.order = 3;
+    sip.a.coefficients[2][0] = 2.e-4;
+    sip.a.coefficients[1][1] = -1.e-4;
+    sip.a.coefficients[0][3] = 8.e-8;
+    sip.b.coefficients[0][2] = -2.e-4;
+    sip.b.coefficients[2][1] = 5.e-8;
+
+    // Independent Astropy all_pix2world values, FITS origin 1, including the RA wrap.
+    const double cases[][4] = {
+        {12.5, 21.25, 0.0491621505840385, 61.97101506830023},
+        {598, 17, 359.8716539040709, 61.98932315990078},
+        {275, 298, 0.001618745550445055, 62.02050718019468},
+        {301.5, 151.5, 359.98, 62}
+    };
+    for (bool useApproximateInverse : {false, true}) {
+        if (useApproximateInverse) {
+            // Even an inaccurate constant inverse seed must be refined against A/B.
+            sip.ap.order = sip.bp.order = 0;
+            sip.ap.coefficients[0][0] = 7.0;
+            sip.bp.coefficients[0][0] = -11.0;
+        }
+        for (const auto& point : cases) {
+            double ra, dec, x, y;
+            require(Astrometry::inputPixelToSky(wcs, point[0], point[1], ra, dec)
+                    && std::abs(Astrometry::diffra(ra, point[2])) < 1.e-10
+                    && std::abs(dec - point[3]) < 1.e-10, "SIP forward projection");
+            require(Astrometry::inputSkyToPixel(wcs, point[2], point[3], x, y)
+                    && std::hypot(x - point[0], y - point[1]) < 2.e-7,
+                    "SIP inverse must solve the forward polynomial");
+        }
+    }
+
+    double x = 123, y = 456;
+    require(!Astrometry::inputSkyToPixel(wcs, 179.98, -62, x, y) && x == 123 && y == 456,
+            "sky behind tangent plane must leave outputs untouched");
+    sip = SipDistortion{};
+    sip.a.order = sip.b.order = 2;
+    sip.a.coefficients[1][0] = -1;
+    require(!Astrometry::inputSkyToPixel(wcs, wcs.crval[0], wcs.crval[1], x, y)
+            && x == 123 && y == 456, "singular SIP Jacobian must be rejected");
+
+    wcs.sip.reset();
+    double originalRa, originalDec, ra, dec;
+    Astrometry::coordinateTransferSimple(originalRa, originalDec, x, y, 1,
+                                          wcs.crpix, wcs.cd, wcs.crval);
+    require(Astrometry::inputPixelToSky(wcs, x, y, ra, dec)
+            && ra == originalRa && dec == originalDec, "unchanged legacy TAN projection");
+}
+
+void testSipReferenceCatalogs() {
+    constexpr int nx = 400, ny = 400;
+    WCSParams wcs;
+    wcs.crpix[0] = wcs.crpix[1] = 1.0;
+    wcs.crval[0] = 135.0;
+    wcs.cd[0][0] = wcs.cd[1][1] = 0.001;
+    auto& sip = wcs.sip.emplace();
+    sip.a.order = sip.b.order = 2;
+    sip.a.coefficients[2][0] = 0.0025;
+    const auto directory = makeTemporaryDirectory("sip_catalogs");
+    const auto catalogPath = directory / "reference.cat";
+    const auto tangentCatalogPath = directory / "tangent.cat";
+    WCSParams tangentWcs = wcs;
+    tangentWcs.sip.reset();
+    std::vector<float> image(nx * ny, 0.0f);
+    std::vector<int> weight(image.size(), 1);
+    const int stars[][2] = {{328, 36}, {352, 100}, {384, 156}, {364, 232}, {340, 268}, {388, 352},
+                            {296, 208}, {320, 312}, {392, 76}, {332, 180}, {300, 120}, {352, 380}};
+    {
+        std::ofstream catalog(catalogPath), tangentCatalog(tangentCatalogPath);
+        catalog << std::setprecision(17) << "ra dec\n";
+        tangentCatalog << std::setprecision(17) << "ra dec\n";
+        for (const auto& star : stars) {
+            double ra, dec;
+            require(Astrometry::inputPixelToSky(wcs, star[0], star[1], ra, dec),
+                    "project synthetic reference");
+            catalog << ra << " " << dec << "\n";
+            require(Astrometry::inputPixelToSky(tangentWcs, star[0], star[1], ra, dec),
+                    "project synthetic TAN reference");
+            tangentCatalog << ra << " " << dec << "\n";
+            image[(star[1] - 1) * nx + star[0] - 1] = 20.0f;
+        }
+        // This position lies in the padded reference footprint, outside the
+        // range U >= -100 of U = u + 0.0025*u^2. Only this row must be skipped.
+        double ra, dec, x, y;
+        require(Astrometry::inputPixelToSky(tangentWcs, -119, 200, ra, dec)
+                && !Astrometry::inputSkyToPixel(wcs, ra, dec, x, y),
+                "synthetic reference must have no real SIP inverse");
+        catalog << ra << " " << dec << "\n";
+    }
+    for (bool multipleTiles : {false, true}) {
+        const auto outputPath = directory / (multipleTiles ? "0001300_002_astro.dat" : "0001300_001_astro.dat");
+        const auto match = [&](WCSParams& inputWcs, const std::filesystem::path& catalog,
+                               const std::filesystem::path& path) {
+            int error = 0;
+            if (multipleTiles) {
+                Astrometry::genAstrometryDataMulti({catalog.string()}, nx, ny, image, weight,
+                                                    inputWcs, path.string(), error);
+            } else {
+                Astrometry::genAstrometryData(catalog.string(), nx, ny, image, weight,
+                                               inputWcs, path.string(), error);
+            }
+            return error;
+        };
+        require(match(wcs, catalogPath, outputPath) == 0 && wcs.sip.has_value(), "both Gaia layouts must retain valid SIP");
+        std::ifstream output(outputPath);
+        std::string line;
+        std::getline(output, line);
+        std::getline(output, line);
+        int matched = 0, detections = 0, references = 0;
+        constexpr int count = sizeof(stars) / sizeof(stars[0]);
+        require((output >> matched >> detections >> references) && matched == count
+                && detections == count && references == count,
+                "SIP footprint and inverse must agree in both Gaia layouts");
+        for (const auto& star : stars) {
+            double ra, dec, x, y;
+            require((output >> ra >> dec >> x >> y) && x == star[0] && y == star[1],
+                    "matched catalog must publish observed detector coordinates");
+        }
+        output.close();
+
+        // A numerically corrupt footprint must produce the full legacy TAN catalog.
+        const auto tangentPath = directory / "tangent_astro.dat";
+        require(match(tangentWcs, tangentCatalogPath, tangentPath) == 0, "TAN baseline must finish");
+        WCSParams invalidWcs = wcs;
+        invalidWcs.sip->a.coefficients[2][0] = std::numeric_limits<double>::infinity();
+        std::ostringstream diagnostics;
+        auto* previous = std::cerr.rdbuf(diagnostics.rdbuf());
+        const int error = match(invalidWcs, tangentCatalogPath, outputPath);
+        std::cerr.rdbuf(previous);
+        require(error == 0 && !invalidWcs.sip
+                && diagnostics.str().find(outputPath.filename().string()) != std::string::npos,
+                "unusable footprint must clear SIP and identify the exposure and CCD");
+        std::ifstream fallback(outputPath), tangent(tangentPath);
+        std::getline(tangent, line);
+        std::getline(tangent, line);
+        require((tangent >> matched) && matched == count, "TAN baseline must match every injected star");
+        tangent.seekg(0);
+        std::ostringstream fallbackText, tangentText;
+        fallbackText << fallback.rdbuf();
+        tangentText << tangent.rdbuf();
+        require(!tangentText.str().empty() && fallbackText.str() == tangentText.str(),
+                "whole-chip failure must use the TAN footprint and reference projection");
+    }
+    std::filesystem::remove_all(directory);
 }
 
 // ==========================================
@@ -171,7 +330,7 @@ void testReferenceCatalogGrowth() {
 // ==========================================
 void testUserSelectionLimit() {
     constexpr int columns = 20;
-    constexpr int rows = 15;
+    constexpr int rows = LensingConfig::n_user_max / columns + 1;
     constexpr int spacing = 8;
     constexpr int margin = 3;
     constexpr int nx = 2 * margin + (columns - 1) * spacing + 1;
@@ -210,7 +369,7 @@ void testUserSelectionLimit() {
     Astrometry::getAstrometryCatalog(nx, ny, image, weight, detected, xs, ys);
     require(detected == columns * rows && xs.size() == static_cast<std::size_t>(detected)
                 && ys.size() == static_cast<std::size_t>(detected),
-            "selection regression must detect all 300 sources before truncation");
+            "selection regression must detect all sources before truncation");
 
     const auto readUserCount = [&](const std::filesystem::path& output_path,
                                    int expected_count) {
@@ -301,6 +460,8 @@ void testMatchedCatalogReaderGrowth() {
 // Method: Exercise source, component, reference, and matched-row paths past old limits.
 // ==========================================
 int main() {
+    testInputSipProjection();
+    testSipReferenceCatalogs();
     testSourceRowGrowth();
     testConnectedComponentGrowth();
     testReferenceCatalogGrowth();

@@ -21,6 +21,11 @@ namespace Astrometry {
     void coordinateTransferSimple(double& a, double& d, double& x, double& y, int direc,
                                   const double cRPIX[2], const double cD[2][2], const double cRVAL[2]);
 
+    // Projections of the science image's input WCS use one-based FITS pixels.
+    // A failed projection leaves the output coordinates untouched.
+    bool inputPixelToSky(const WCSParams& wcs, double x, double y, double& ra, double& dec);
+    bool inputSkyToPixel(const WCSParams& wcs, double ra, double dec, double& x, double& y);
+
     void fieldDistortionPU(double x, double y, int npd, const double PU[2][LensingConfig::npd],
                            const double cD[2][2], const double cRPIX[2],
                            double& g1, double& g2, double& cos2, double& sin2, int& parity);

@@ -108,6 +108,8 @@ int main(int argc,char* argv[]) {
         "--fd-expo-list","--fd-output-dir","--fd-output-base"})
         expect(!scan({"pipeline",option,"value"},path),"removed CLI rejected: "+option);
     auto defaults=makeDefaultRuntimeConfig();
+    expect(defaults.lensing.astrometry_use_sip == LensingConfig::ASTROMETRY_use_sip,
+           "SIP default originates in the compiled lensing config");
     RuntimeConfig placeholder{};
     expect(!validateRuntimeConfig(placeholder,error),
            "a raw value-initialized RuntimeConfig is not a runnable configuration");
@@ -229,8 +231,21 @@ int main(int argc,char* argv[]) {
             && c.lensing.chipnx==defaults.lensing.chipnx,"generated template preserves compiled science settings");
     }
     c=defaults;
+    c.process.run_process_rearr=true;
+    expect(!applyRuntimeConfigText("[lensing]\nastrometry_use_sip=true\n","SIP syntax",c,error),
+           "SIP switch requires an integer");
+    expect(applyRuntimeConfigText("[lensing]\nastrometry_use_sip=2\n","SIP domain",c,error)
+           && !validateRuntimeConfig(c,error) && error.find("astrometry_use_sip")!=std::string::npos,
+           "SIP values outside zero and one fail validation");
+    expect(applyRuntimeConfigText("[lensing]\nastrometry_use_sip=0\n","SIP off",c,error)
+           && validateRuntimeConfig(c,error) && c.lensing.astrometry_use_sip==0,
+           "zero selects the linear Gaia projection");
+    expect(applyRuntimeConfigText("[lensing]\nastrometry_use_sip=1\n","SIP on",c,error)
+           && validateRuntimeConfig(c,error),"one enables the SIP Gaia projection");
     expect(RuntimeConfigStore::initialize(c,error),"freeze runtime configuration");
     expect(RuntimeConfigStore::isInitialized(),"store initialized");
+    expect(RuntimeConfigStore::get().lensing.astrometry_use_sip==1,
+           "the active SIP option reaches science consumers through the frozen store");
     expect(!RuntimeConfigStore::initialize(c,error),"store cannot be replaced");
     std::cout<<assertions<<" assertions, "<<failures<<" failures\n";
     return failures?1:0;

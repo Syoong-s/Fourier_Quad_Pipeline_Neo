@@ -423,7 +423,16 @@ namespace PreProcess {
         WCSParams wcs;
         std::string prefix = UniversalUtils::getPrefix(imageFile);
 
-        const bool image_read_ok = FitsIO::readImagePara(imageFile, nx, ny, array, wcs);
+        std::string sip_error;
+        const bool image_read_ok = FitsIO::readImagePara(imageFile, nx, ny, array, wcs,
+            lensing.astrometry_use_sip == 1 ? &sip_error : nullptr);
+        if (!sip_error.empty()) {
+            const auto separator = prefix.rfind('_');
+            const std::string ccd = separator == std::string::npos ? "unknown" : prefix.substr(separator + 1);
+            std::cerr << "Stage 1 SIP fallback: exposure=" << prefix.substr(0, separator)
+                      << " CCD=" << ccd << " image=" << imageFile
+                      << " (" << sip_error << "); using the original WCS path\n";
+        }
         const bool source_image_unreadable =
             !image_read_ok || (!array.empty() && array[0] < -99990.0f);
         if (source_image_unreadable) {
@@ -612,7 +621,8 @@ namespace PreProcess {
             ? FitsIO::writeImage(normFilename, 1, 1, std::vector<float>{1.0f})
             : FitsIO::writeNormHDU(imageFile, normFilename, nx, ny, normap,
                                    bg_coeffs, sig_coeffs, lensing.ccd_split,
-                                   LensingConfig::nct);
+                                   LensingConfig::nct, wcs.sip.has_value()
+                                       && lensing.astrometry_trivial == 0 && proc_error == 0);
         if (!norm_write_ok) {
             std::cerr << "Error writing normalized image: " << normFilename << std::endl;
             proc_error = 1;
@@ -1508,25 +1518,55 @@ namespace PreProcess {
        }
    }
 
-   void detectArtificialStripes(int nx, int ny, std::vector<int>& weight,
+    void detectArtificialStripes(int nx, int ny, std::vector<int>& weight,
                                  const std::vector<float>& diffx, const std::vector<float>& diffy,
                                  float sigx, float sigy, float medx, float medy) {
-        std::vector<float> entropy(nx * ny);
-        ImageProcessing::getEntropy(nx, ny, diffx, sigx, medx, 2, entropy);
-        
-        float sig = 0.0f, med = 0.0f;
-        ImageProcessing::getSigMed(nx, ny, entropy, sig, med);
-        for (int i = 0; i < nx * ny; ++i) {
-            if (weight[i] == 1 && std::abs(entropy[i] - med) > 10.0f * sig) {
-                weight[i] = 0;
-            }
+        const int pixelCount = nx * ny;
+        std::vector<unsigned char> candidate(pixelCount, 0);
+        {
+            std::vector<float> entropy;
+            const auto markOutliers = [&](const std::vector<float>& diff, float sigma, float median) {
+                ImageProcessing::getEntropy(nx, ny, diff, sigma, median, 2, entropy);
+                float entropySigma = 0.0f, entropyMedian = 0.0f;
+                ImageProcessing::getSigMed(nx, ny, entropy, entropySigma, entropyMedian);
+                for (int i = 0; i < pixelCount; ++i) {
+                    if (weight[i] == 1 && std::abs(entropy[i] - entropyMedian) > 10.0f * entropySigma) {
+                        candidate[i] = 1;
+                    }
+                }
+            };
+            markOutliers(diffx, sigx, medx);
+            markOutliers(diffy, sigy, medy);
         }
 
-        ImageProcessing::getEntropy(nx, ny, diffy, sigy, medy, 2, entropy);
-        ImageProcessing::getSigMed(nx, ny, entropy, sig, med);
-        for (int i = 0; i < nx * ny; ++i) {
-            if (weight[i] == 1 && std::abs(entropy[i] - med) > 10.0f * sig) {
-                weight[i] = 0;
+        // mergeDefects rejects an entire source for one adjacent bad pixel.
+        // Suppress an entropy component only if every pixel lies on the
+        // one-pixel rim of sources marked by maskSourceRegions (weight == 2).
+        std::vector<int> component;
+        for (int i = 0; i < pixelCount; ++i) {
+            if (!candidate[i]) continue;
+            candidate[i] = 0;
+            component.clear();
+            component.push_back(i);
+            bool extendsBeyondRim = false;
+            for (size_t head = 0; head < component.size(); ++head) {
+                const int x = component[head] % nx;
+                const int y = component[head] / nx;
+                bool touchesSource = false;
+                for (int yy = std::max(y - 1, 0); yy <= std::min(y + 1, ny - 1); ++yy) {
+                    for (int xx = std::max(x - 1, 0); xx <= std::min(x + 1, nx - 1); ++xx) {
+                        const int neighbor = yy * nx + xx;
+                        if (weight[neighbor] == 2) touchesSource = true;
+                        if (candidate[neighbor]) {
+                            candidate[neighbor] = 0;
+                            component.push_back(neighbor);
+                        }
+                    }
+                }
+                if (!touchesSource) extendsBeyondRim = true;
+            }
+            if (extendsBeyondRim) {
+                for (int pixel : component) weight[pixel] = 0;
             }
         }
     }

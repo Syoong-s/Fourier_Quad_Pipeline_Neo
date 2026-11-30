@@ -14,6 +14,7 @@
 #include <cmath>
 #include <algorithm>
 #include <iomanip>
+#include <limits>
 #include <utility>
 
 // Global/extern variables representing exposure filenames list (defined in main.cpp)
@@ -242,6 +243,136 @@ namespace Astrometry {
         }
     }
 
+    namespace {
+        constexpr double degreesToRadians = 0.017453292519943295769236907684886;
+
+        struct PolynomialValue {
+            double value = 0.0;
+            double du = 0.0;
+            double dv = 0.0;
+        };
+
+        // Analytic derivatives keep the inverse in the same pixel convention as the forward map.
+        PolynomialValue evaluateSip(const SipPolynomial& poly, double u, double v) {
+            PolynomialValue result;
+            if (poly.order < 0 || poly.order >= static_cast<int>(poly.coefficients.size())) {
+                result.value = std::numeric_limits<double>::quiet_NaN();
+                return result;
+            }
+            std::array<double, 10> up{1.0}, vp{1.0};
+            for (int degree = 1; degree <= poly.order; ++degree) {
+                up[degree] = up[degree - 1] * u;
+                vp[degree] = vp[degree - 1] * v;
+            }
+            for (int i = 0; i <= poly.order; ++i) {
+                for (int j = 0; j <= poly.order - i; ++j) {
+                    const double c = poly.coefficients[i][j];
+                    if (c == 0.0) continue;
+                    result.value += c * up[i] * vp[j];
+                    if (i > 0) result.du += i * c * up[i - 1] * vp[j];
+                    if (j > 0) result.dv += j * c * up[i] * vp[j - 1];
+                }
+            }
+            return result;
+        }
+
+        bool solveInputWcsMatrix(double a, double b, double c, double d,
+                                 double rhsX, double rhsY, double& x, double& y) {
+            const double det = a * d - b * c;
+            const double scale = std::max({std::abs(a), std::abs(b), std::abs(c), std::abs(d)});
+            if (!std::isfinite(det) || std::abs(det) <=
+                std::numeric_limits<double>::epsilon() * scale * scale) return false;
+            x = (d * rhsX - b * rhsY) / det;
+            y = (a * rhsY - c * rhsX) / det;
+            return std::isfinite(x) && std::isfinite(y);
+        }
+
+        bool invertSip(const SipDistortion& sip, double targetU, double targetV,
+                       double& u, double& v) {
+            constexpr double residualTolerancePixels = 1.0e-7;
+            for (int iteration = 0; iteration < 32; ++iteration) {
+                const auto a = evaluateSip(sip.a, u, v);
+                const auto b = evaluateSip(sip.b, u, v);
+                const double rx = u + a.value - targetU;
+                const double ry = v + b.value - targetV;
+                double stepU, stepV;
+                if (!solveInputWcsMatrix(1.0 + a.du, a.dv, b.du, 1.0 + b.dv,
+                                         rx, ry, stepU, stepV)) return false;
+                if (std::max(std::abs(rx), std::abs(ry)) <= residualTolerancePixels) return true;
+                u -= stepU;
+                v -= stepV;
+            }
+            return false;
+        }
+    }
+
+    bool inputPixelToSky(const WCSParams& wcs, double x, double y, double& ra, double& dec) {
+        double projectedRa, projectedDec;
+        if (!wcs.sip) {
+            coordinateTransferSimple(projectedRa, projectedDec, x, y, 1,
+                                     wcs.crpix, wcs.cd, wcs.crval);
+        } else {
+            const double u = x - wcs.crpix[0], v = y - wcs.crpix[1];
+            const double U = u + evaluateSip(wcs.sip->a, u, v).value;
+            const double V = v + evaluateSip(wcs.sip->b, u, v).value;
+            const double xi = (wcs.cd[0][0] * U + wcs.cd[0][1] * V) * degreesToRadians;
+            const double eta = (wcs.cd[1][0] * U + wcs.cd[1][1] * V) * degreesToRadians;
+            if (!std::isfinite(xi) || !std::isfinite(eta)) return false;
+            const double dec0 = wcs.crval[1] * degreesToRadians;
+            const double denominator = std::cos(dec0) - eta * std::sin(dec0);
+            projectedRa = std::fmod(wcs.crval[0] + std::atan2(xi, denominator) / degreesToRadians, 360.0);
+            if (projectedRa < 0.0) projectedRa += 360.0;
+            projectedDec = std::atan2(std::sin(dec0) + eta * std::cos(dec0),
+                                      std::hypot(denominator, xi)) / degreesToRadians;
+        }
+        if (!std::isfinite(projectedRa) || !std::isfinite(projectedDec)) return false;
+        ra = projectedRa;
+        dec = projectedDec;
+        return true;
+    }
+
+    bool inputSkyToPixel(const WCSParams& wcs, double ra, double dec, double& x, double& y) {
+        double projectedX, projectedY;
+        if (!wcs.sip) {
+            coordinateTransferSimple(ra, dec, projectedX, projectedY, -1,
+                                     wcs.crpix, wcs.cd, wcs.crval);
+        } else {
+            const double dra = std::remainder(ra - wcs.crval[0], 360.0) * degreesToRadians;
+            const double dec0 = wcs.crval[1] * degreesToRadians;
+            const double latitude = dec * degreesToRadians;
+            const double cosDec = std::cos(latitude), sinDec = std::sin(latitude);
+            const double cosDec0 = std::cos(dec0), sinDec0 = std::sin(dec0);
+            const double cosDistance = sinDec * sinDec0 + cosDec * cosDec0 * std::cos(dra);
+            if (!(cosDistance > 0.0) || std::abs(dec) > 90.0) return false;
+            const double xi = cosDec * std::sin(dra) / (cosDistance * degreesToRadians);
+            const double eta = (sinDec * cosDec0 - cosDec * sinDec0 * std::cos(dra))
+                             / (cosDistance * degreesToRadians);
+            double U, V;
+            if (!solveInputWcsMatrix(wcs.cd[0][0], wcs.cd[0][1], wcs.cd[1][0], wcs.cd[1][1],
+                                     xi, eta, U, V)) return false;
+            double u = U, v = V;
+            const auto& sip = *wcs.sip;
+            bool converged = false;
+            if (sip.ap.order >= 0 && sip.bp.order >= 0) {
+                u += evaluateSip(sip.ap, U, V).value;
+                v += evaluateSip(sip.bp, U, V).value;
+                converged = invertSip(sip, U, V, u, v);
+            }
+            if (!converged) {
+                // A/B define the actual distortion, including when the AP/BP approximation fails.
+                u = U;
+                v = V;
+                if (!invertSip(sip, U, V, u, v)) return false;
+            }
+            projectedX = u + wcs.crpix[0];
+            projectedY = v + wcs.crpix[1];
+        }
+        if (!std::isfinite(projectedX) || !std::isfinite(projectedY)) return false;
+        x = projectedX;
+        y = projectedY;
+        return true;
+    }
+
     void fieldDistortionPU(double x, double y, int npd, const double PU[2][LensingConfig::npd],
                            const double cD[2][2], const double cRPIX[2],
                            double& g1, double& g2, double& cos2, double& sin2, int& parity) {
@@ -440,6 +571,52 @@ namespace Astrometry {
 
         dra = dra * (1.0 + 2.0 * astrometryShiftRatio);
         ra = ra_c;
+    }
+
+    namespace {
+        // Check both directions at the chip boundary. A folded or unusable SIP model
+        // must not select Gaia rows with a different WCS than the one used to match them.
+        void inputSkyRange(WCSParams& wcs, int nx, int ny, double& ra, double dec[2],
+                           double& dra, double shiftRatio, const std::string& filename) {
+            if (wcs.sip) {
+                constexpr int edgeIntervals = 16;
+                constexpr double roundTripTolerancePixels = 1.0e-4;
+                std::vector<double> ras, decs;
+                bool valid = true;
+                for (int edge = 0; edge < 4 && valid; ++edge) {
+                    for (int k = 0; k <= edgeIntervals; ++k) {
+                        const double t = static_cast<double>(k) / edgeIntervals;
+                        const double x = edge < 2 ? 1.0 + t * (nx - 1)
+                                                  : (edge == 2 ? 1.0 : nx);
+                        const double y = edge >= 2 ? 1.0 + t * (ny - 1)
+                                                  : (edge == 0 ? 1.0 : ny);
+                        double a, d, checkX, checkY;
+                        if (!inputPixelToSky(wcs, x, y, a, d) ||
+                            !inputSkyToPixel(wcs, a, d, checkX, checkY) ||
+                            std::hypot(checkX - x, checkY - y) > roundTripTolerancePixels) {
+                            valid = false;
+                            break;
+                        }
+                        ras.push_back(a);
+                        decs.push_back(d);
+                    }
+                }
+                if (valid) {
+                    double decCenter, decWidth;
+                    const int n = static_cast<int>(ras.size());
+                    getRaDecBound(n, ras, decs, ra, dra, decCenter, decWidth);
+                    const double margin = (0.5 + shiftRatio) * decWidth;
+                    dec[0] = decCenter - margin;
+                    dec[1] = decCenter + margin;
+                    dra *= 1.0 + 2.0 * shiftRatio;
+                    return;
+                }
+                std::cerr << "Warning: invalid SIP footprint for " << filename
+                          << ", using TAN for this chip\n";
+                wcs.sip.reset();
+            }
+            getRaDecRange(nx, ny, ra, dec, dra, wcs.crpix, wcs.cd, wcs.crval, shiftRatio);
+        }
     }
 
     // ==========================================
@@ -888,7 +1065,8 @@ namespace Astrometry {
         double ra = 0.0, dra = 0.0;
         double dec[2] = {0.0, 0.0};
 
-        getRaDecRange(nx, ny, ra, dec, dra, wcs.crpix, wcs.cd, wcs.crval, astrometry_shift_ratio);
+        inputSkyRange(wcs, nx, ny, ra, dec, dra, astrometry_shift_ratio, filename);
+        int failedProjections = 0;
 
         std::vector<double> ra_r;
         std::vector<double> dec_r;
@@ -931,15 +1109,22 @@ namespace Astrometry {
             if (std::abs(diffra(a, ra)) > dra * 0.5) continue;
             if (d < dec[0] || d > dec[1]) continue;
 
+            double x_pixel, y_pixel;
+            if (!inputSkyToPixel(wcs, a, d, x_pixel, y_pixel)) {
+                ++failedProjections;
+                continue;
+            }
             ra_r.push_back(a);
             dec_r.push_back(d);
-            double x_pixel = 0.0, y_pixel = 0.0;
-            coordinateTransferSimple(a, d, x_pixel, y_pixel, -1, wcs.crpix, wcs.cd, wcs.crval);
             xr.push_back(x_pixel);
             yr.push_back(y_pixel);
         }
         ifs.close();
         const int n_ref = static_cast<int>(ra_r.size());
+        if (failedProjections > 0) {
+            std::cerr << "Warning: skipped " << failedProjections
+                      << " unprojectable Gaia positions for " << filename << '\n';
+        }
 
         int n_user = 0;
         std::vector<double> xs, ys;
@@ -1014,8 +1199,8 @@ namespace Astrometry {
         double ra = 0.0, dra = 0.0;
         double dec[2] = {0.0, 0.0};
 
-        getRaDecRange(nx, ny, ra, dec, dra, wcs.crpix, wcs.cd, wcs.crval,
-                      astrometry_shift_ratio);
+        inputSkyRange(wcs, nx, ny, ra, dec, dra, astrometry_shift_ratio, filename);
+        int failedProjections = 0;
 
         std::vector<double> ra_r;
         std::vector<double> dec_r;
@@ -1050,16 +1235,22 @@ namespace Astrometry {
                 if (std::abs(diffra(a, ra)) > dra * 0.5) continue;
                 if (d < dec[0] || d > dec[1]) continue;
 
+                double x_pixel, y_pixel;
+                if (!inputSkyToPixel(wcs, a, d, x_pixel, y_pixel)) {
+                    ++failedProjections;
+                    continue;
+                }
                 ra_r.push_back(a);
                 dec_r.push_back(d);
-                double x_pixel = 0.0, y_pixel = 0.0;
-                coordinateTransferSimple(a, d, x_pixel, y_pixel, -1,
-                                         wcs.crpix, wcs.cd, wcs.crval);
                 xr.push_back(x_pixel);
                 yr.push_back(y_pixel);
             }
         }
         const int n_ref = static_cast<int>(ra_r.size());
+        if (failedProjections > 0) {
+            std::cerr << "Warning: skipped " << failedProjections
+                      << " unprojectable Gaia positions for " << filename << '\n';
+        }
 
         int n_user = 0;
         std::vector<double> xs, ys;
