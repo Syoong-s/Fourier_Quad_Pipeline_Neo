@@ -81,6 +81,8 @@ inline constexpr std::string_view SUMMARY_FILENAME = "catalog_summary.txt";  // 
 
 namespace OutputLayout {
 
+inline constexpr const char* STAR_LOCUS_SVG_DIRECTORY = "stamps/svg_StarLocus";
+
 // Complete process_init base-directory contract without per-chip products.
 inline constexpr std::array<const char*, 16> NON_CHIP_BASE_DIRECTORIES = {
     "science",
@@ -89,7 +91,7 @@ inline constexpr std::array<const char*, 16> NON_CHIP_BASE_DIRECTORIES = {
     "expolists",
     "result",
     "stamps/dat_StarInfo",
-    "stamps/svg_StarLocus",
+    STAR_LOCUS_SVG_DIRECTORY,
     "stamps/fits_StarP",
     "stamps/fits_PsfSrc",
     "stamps/dat_ExpoInfo",

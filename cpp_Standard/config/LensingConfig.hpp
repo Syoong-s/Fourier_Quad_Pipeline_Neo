@@ -55,7 +55,7 @@ namespace LensingConfig {
     // Method: Keep the common scientific cuts compile-time selectable while
     //         runtime configuration continues to own geometry and PSF modes.
     // ==========================================
-    constexpr int PsfGroupingType = 4;  // 1 F77; 2 threshold graph; 3 mutual KNN; 4 adaptive pair fractions.
+    constexpr int PsfGroupingType = 4;  // 1 F77; 2 threshold graph; 3 mutual KNN; 4 adaptive pairs and spatial morphology.
     // ---
     constexpr int psf_exposure_min_candidates = 60;  // Minimum exposure-wide PSF candidates.
     constexpr double psf_count_pilot_clip_sigma = 3.0;  // Robust star-area pilot clipping multiplier.
@@ -75,6 +75,8 @@ namespace LensingConfig {
     constexpr double psf_pair_chi_valid_peak_fraction = 0.3678794411714423216;  // exp(-1) pair-chi peak threshold.
     constexpr double psf_bad_fraction_valid_peak_fraction = 0.10;  // Bad-pair-fraction peak threshold.
     constexpr double psf_adaptive_elbow_search_height_fraction = 0.10;  // Elbow candidates must lie below this smoothed main-peak fraction.
+    constexpr int psf_morphology_neighbors = 15;  // Other candidates in the same CCD used for the local median PSF.
+    constexpr double psf_morphology_sigma_cut = 4.0;  // Type 4 residual cut in units of 1.4826 * MAD.
     constexpr bool psf_press_rejection_enabled = false;  // Enable optional post-fit PRESS cleanup.
     constexpr double psf_press_sigma_cut = 4.0;  // Standardized PRESS rejection sigma.
     constexpr int psf_press_max_removals = 5;  // Maximum PRESS removals permitted per chip.
@@ -295,6 +297,10 @@ namespace LensingConfig {
                       && psf_adaptive_elbow_search_height_fraction < 1.0,
                   "PSF adaptive elbow search height fraction must lie in (0,1)");
     static_assert(psf_knn_k > 0, "PSF KNN count must be positive");
+    static_assert(psf_morphology_neighbors >= 3 && psf_morphology_neighbors % 2 == 1,
+                  "PSF morphology requires an odd neighborhood of at least three peers");
+    static_assert(psf_morphology_sigma_cut > 0.0,
+                  "PSF morphology residual multiplier must be positive");
     static_assert(psf_press_max_removals >= 0,
                   "PSF PRESS removal cap must be non-negative");
     static_assert(psf_loo_min_denom > 0.0 && psf_loo_min_denom < 1.0,

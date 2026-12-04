@@ -176,7 +176,7 @@ All entries in this section are compiled settings in `config/LensingConfig.hpp`.
 | `nstar_min` (`int`) | `npo * 3 / 2 = 96` | No | Derived minimum stars for exposure PSF fitting; change `npo` rather than this expression alone. |
 | `npl` (`int`) | `10` | No | Local PSF polynomial coefficient count minus one. |
 | `nstar_min_local` (`int`) | `16` | No | Minimum retained stars for a local fit. |
-| `PsfGroupingType` (`int`) | `4` | No | `1` F77 selection, `2` threshold graph, `3` mutual KNN, `4` adaptive pair/fraction cuts. |
+| `PsfGroupingType` (`int`) | `4` | No | `1` F77 selection, `2` threshold graph, `3` mutual KNN, `4` adaptive pair/fraction cuts followed by spatial morphology. |
 | `psf_exposure_min_candidates` (`int`) | `60` | No | Positive minimum exposure-wide PSF candidates. |
 | `psf_count_pilot_clip_sigma` (`double`) | `3.0` | No | Positive pilot median/MAD clipping multiplier for integer star areas. |
 | `psf_count_pilot_clip_iterations` (`int`) | `3` | No | Positive maximum pilot clipping passes. |
@@ -195,11 +195,17 @@ All entries in this section are compiled settings in `config/LensingConfig.hpp`.
 | `psf_pair_chi_valid_peak_fraction` (`double`) | `0.3678794411714423216` | No | `exp(-1)`; strict relative-height threshold for a valid pair-chi peak; in `(0,1)`. |
 | `psf_bad_fraction_valid_peak_fraction` (`double`) | `0.10` | No | Strict relative-height threshold for a valid bad-pair fraction peak; in `(0,1)`. |
 | `psf_adaptive_elbow_search_height_fraction` (`double`) | `0.10` | No | Elbow candidates must lie below this fraction of the smoothed main peak; in `(0,1)`. |
+| `psf_morphology_neighbors` (`int`) | `15` | No | Other candidates used for the Type 4 local median. Use an odd integer of at least 3. |
+| `psf_morphology_sigma_cut` (`double`) | `4.0` | No | Positive multiplier of the robust scatter for each Type 4 morphology cut. |
 | `psf_press_rejection_enabled` (`bool`) | `false` | No | Enable post-fit PRESS cleanup only after validating its effect on the target data. |
 | `psf_press_sigma_cut` (`double`) | `4.0` | No | Positive standardized PRESS rejection sigma multiplier. |
 | `psf_press_max_removals` (`int`) | `5` | No | Nonnegative maximum PRESS removals per chip. |
 | `psf_loo_min_denom` (`double`) | `1.0e-6` | No | Minimum leave-one-out denominator in `(0,1)`; numerical guard. |
 | `step_psf` (`int`) | `100` | No | Positive spatial PSF star sampling step in pixels. |
+
+After the adaptive pair/fraction cuts (including a missing elbow), Type 4 checks each provisional star against the other candidates on its CCD. For both Fourier ellipticity and the normalized two-dimensional power spectrum, it compares the star with its nearest neighbors in detector pixels and with a robust affine fit to candidates outside its tile in a 3 × 3 CCD grid. Each residual has its own per-CCD threshold, the median plus `psf_morphology_sigma_cut × 1.4826 × MAD`. Stage 5 removes a candidate when both spatial comparisons exceed their thresholds for the same feature. A single excess is flagged for inspection. Insufficient spatial support or an undefined threshold prevents rejection by that comparison. The usual minimum retained count and PRESS step follow the morphology check.
+
+The per-CCD diagnostic in `stamps/svg_StarLocus/<chip-prefix>_type4_morphology.svg` maps the four residuals before the minimum-star and PRESS decisions. Hover over a point for its detector coordinates, residual, cut and morphology decision. Amber marks a retained source above one cut, and red marks a rejected source above the plotted cut. A coherent patch of contaminants can influence the local median, so inspect the cross-tile residual panel when a region stands out.
 
 ## Stamps and detection (`LensingConfig`)
 
