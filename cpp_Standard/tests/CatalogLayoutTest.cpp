@@ -443,7 +443,7 @@ void testRearrRowWidth(int& failures) {
     static_assert(LensingConfig::shear_cat_ncols == 24,
                   "Stage 7 must publish 24 shear fields");
     static_assert(LensingConfig::expo_cat_ncols == 25,
-                  "Stage 9 must append Chi2 as the 25th source field");
+                  "Stage 10 must append Chi2 as the 25th source field");
     static_assert(LensingConfig::ichi2 == 24,
                   "exposure Chi2 must immediately follow WCS parity");
     RuntimeConfig options = makeDefaultRuntimeConfig();

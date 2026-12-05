@@ -1,4 +1,11 @@
 #include "process_main/SourceExtractor.hpp"
+#include "process_main/POFKStamps.hpp"
+#include "process_main/POFKCalibration.hpp"
+#include <unistd.h>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <limits>
 #include "process_main/F77NoiseSelection.hpp"
 #include "process_main/ProcessMainState.hpp"
 #include "process_main/OutputFile.hpp"
@@ -29,7 +36,10 @@
 #include <utility>
 #include <system_error>
 
-// Global/extern variables representing exposure filenames list (defined in main.cpp)
+namespace {
+constexpr char stage3SourceColumns[] =
+    "ig xp yp sigma peak imax jmax half_light_flux half_light_area flag";
+}
 
 namespace SourceExtractor {
 
@@ -128,6 +138,10 @@ namespace SourceExtractor {
 
     }
 
+    // ==========================================
+    // Function: Extract sources and photometry products for one exposure
+    // Method: Process each chip and propagate I/O failures to all MPI ranks.
+    // ==========================================
     void procSource(int iexpo) {
         if (iexpo <= 0 || iexpo > static_cast<int>(ProcessMain::state.exposure_files.size())) {
             std::cerr << "Error: invalid iexpo index: " << iexpo << std::endl;
@@ -139,7 +153,11 @@ namespace SourceExtractor {
         UniversalUtils::getImageList(expo_file_path, image_files, dir_output);
         
         for (const std::string& image_file : image_files) {
-            chipProcessSource(image_file, dir_output);
+            try {
+                chipProcessSource(image_file, dir_output);
+            } catch (const std::exception& error) {
+                MPIFailure::abortWorld("Stage 3 source extraction", image_file + ": " + error.what());
+            }
         }
     }
 
@@ -154,6 +172,8 @@ namespace SourceExtractor {
         const Universalblock::NormStatus normStatus =
             Universalblock::checkNorm(imageFile, dirOutput);
         if (normStatus == Universalblock::NormStatus::Invalid) {
+            POFKStamps::writeChip(dirOutput, UniversalUtils::getPrefix(imageFile),
+                                  imageFile, 0, 0, {}, {}, true);
             return;
         }
         if (normStatus != Universalblock::NormStatus::Valid) {
@@ -231,6 +251,7 @@ namespace SourceExtractor {
             }
         }
 
+        const std::vector<float> photometry_pixels = array;
         if (LensingConfig::include_BGsub == 1) {
             subtractBackground(nx, ny, array, bg_coeffs, lensing.ccd_split,
                                LensingConfig::nct, LensingConfig::ncx);
@@ -312,6 +333,7 @@ namespace SourceExtractor {
         if (proc_error != 0) {
             std::cout << "Error / proc_source " << imageFile << " " << proc_error << " " << nstar << " " << ngal << std::endl;
         }
+        POFKStamps::writeChip(dirOutput, PREFIX, imageFile, nx, ny, photometry_pixels, weight);
     }
 
     // ==========================================
@@ -642,7 +664,7 @@ namespace SourceExtractor {
         std::string filename_info = OutputLayout::chipPath(
             dirOutput, "stamps/dat_SrcInfo", prefix, "_source_info.dat");
         MainIO::OutputFile fout(filename_info);
-        fout << "ig xp yp sigma peak imax jmax half_light_flux half_light_area flag\n";
+        fout << stage3SourceColumns << '\n';
         for (int i = 0; i < ngal; ++i) {
             for (int j = 0; j < LensingConfig::iflag + 1; ++j) {
                 fout << source_para[i][j] << (j == LensingConfig::iflag ? "" : " ");
@@ -779,7 +801,7 @@ namespace SourceExtractor {
         std::string filename_info = OutputLayout::chipPath(
             dirOutput, "stamps/dat_SrcInfo", prefix, "_source_info.dat");
         MainIO::OutputFile fout(filename_info);
-        fout << "ig xp yp sigma peak imax jmax half_light_flux half_light_area flag\n";
+        fout << stage3SourceColumns << '\n';
         for (int i = 0; i < ngal; ++i) {
             for (int j = 0; j < LensingConfig::iflag + 1; ++j) {
                 fout << source_para[i][j] << (j == LensingConfig::iflag ? "" : " ");
@@ -1800,4 +1822,181 @@ namespace SourceExtractor {
             sortfile[i] = filenames[i];
         }
     }
+}
+
+namespace POFKStamps {
+
+// ==========================================
+// Function: Read the accepted Stage 3 targets in publication order
+// Method: Skip the column labels and read ig, xp, yp and sigma from each row.
+// ==========================================
+static std::vector<Target> readTargets(const std::string& filename) {
+    std::ifstream stream(filename);
+    if (!stream) throw std::runtime_error("open Stage 3 source_info: " + filename);
+    std::string line;
+    std::getline(stream, line);
+    std::vector<Target> targets;
+    while (std::getline(stream, line)) {
+        Target target;
+        double id;
+        if (std::sscanf(line.c_str(), "%lf %lf %lf %lf", &id, &target.x, &target.y, &target.sigma) != 4)
+            throw std::runtime_error("read Stage 3 target: " + filename);
+        target.id = static_cast<long long>(id);
+        targets.push_back(target);
+    }
+    if (stream.bad()) throw std::runtime_error("read Stage 3 source_info: " + filename);
+    return targets;
+}
+
+// ==========================================
+// Function: Construct a fixed-center POFK stamp and its sky-plane covariance
+// Method: Fit one plane to usable native pixels in the 112-minus-96 square
+//         ring. Inspect the original 80-pixel Stage 3 footprint for defects
+//         on that flattened image and produce only its central 64 pixels.
+// ==========================================
+bool makeStamp(int nx, int ny, const std::vector<float>& image, const std::vector<int>& weight,
+               const Target& target, std::mt19937& rng, std::vector<float>& stamp,
+               ImageProcessing::StampPlane& plane, int& nfill) {
+    constexpr int ns = LensingConfig::ns, nl = LensingConfig::nl;
+    constexpr int innerOrigin = (outerSide - nl) / 2;
+    constexpr int offset = (nl - ns) / 2;
+    static_assert(ns <= nl && nl <= innerSide && innerSide < outerSide);
+    if (!(target.sigma > 0) || !std::isfinite(target.sigma) || !std::isfinite(target.x)
+        || !std::isfinite(target.y) || target.x < 1 || target.x > nx
+        || target.y < 1 || target.y > ny) return false;
+    const int left = static_cast<int>(std::floor(target.x + 0.5)) - 1 - outerSide / 2;
+    const int top = static_cast<int>(std::floor(target.y + 0.5)) - 1 - outerSide / 2;
+    if (left + innerOrigin < 0 || top + innerOrigin < 0
+        || left + innerOrigin + nl > nx || top + innerOrigin + nl > ny) return false;
+
+    // Off-chip outer pixels have zero weight, including when just one side
+    // of the ring is clipped. The plane uses the full cutout's one-based coordinates.
+    std::vector<float> skyPixels(outerSide * outerSide, 0.0f);
+    std::vector<int> skyWeight(outerSide * outerSide, 0);
+    const int xmin = std::max(0, -left), xmax = std::min(outerSide, nx - left);
+    const int ymin = std::max(0, -top), ymax = std::min(outerSide, ny - top);
+    for (int y = ymin; y < ymax; ++y) {
+        for (int x = xmin; x < xmax; ++x) {
+            const int local = y * outerSide + x, chip = (top + y) * nx + left + x;
+            if (std::isfinite(image[chip])) {
+                skyPixels[local] = image[chip];
+                skyWeight[local] = weight[chip];
+            }
+        }
+    }
+    int flag = 0;
+    ImageProcessing::flattenStamp2D(innerSide, outerSide, skyPixels, skyWeight, flag, &plane);
+    if (flag < 0) return false;
+
+    std::vector<float> pixels(nl * nl);
+    std::vector<int> local_weight(nl * nl);
+    for (int y = 0; y < nl; ++y) {
+        const int start = (y + innerOrigin) * outerSide + innerOrigin;
+        std::copy_n(skyPixels.begin() + start, nl, pixels.begin() + y * nl);
+        std::copy_n(skyWeight.begin() + start, nl, local_weight.begin() + y * nl);
+    }
+    int bx[2]{}, by[2]{}, area{}, half_area{}, peak_x{}, peak_y{};
+    double flux{}, peak{}, half{}, radius{};
+    ImageProcessing::markSource(nl, pixels, local_weight, target.sigma,
+                                LensingConfig::source_thresh, LensingConfig::core_thresh,
+                                bx, by, flux, area, peak, half, half_area, flag, radius, peak_x, peak_y);
+    if (flag < 0 || peak > LensingConfig::saturation_thresh / target.sigma
+        || radius >= LensingConfig::ns_2 - LensingConfig::flag_thresh) return false;
+    std::normal_distribution<double> noise(0.0, target.sigma);
+    for (int y = 0; y < ns; ++y) {
+        for (int x = 0; x < ns; ++x) {
+            const int local = (y + offset) * nl + x + offset;
+            if (local_weight[local] == 0) {
+                stamp[y * ns + x] = static_cast<float>(noise(rng));
+                ++nfill;
+            } else {
+                stamp[y * ns + x] = pixels[local];
+            }
+        }
+    }
+    return true;
+}
+
+// ==========================================
+// Function: Check a CFITSIO output operation
+// Method: Include the CFITSIO message and destination in the pipeline failure.
+// ==========================================
+static void checkFits(int status, const std::string& path) {
+    if (!status) return;
+    char message[FLEN_STATUS];
+    fits_get_errstatus(status, message);
+    throw std::runtime_error("Stage 3 photometry FITS " + path + ": " + message);
+}
+
+// ==========================================
+// Function: Write the single-CCD photometry MEF
+// Method: Publish atomically, in source_info order, with a primary calibration
+//         header and one plane-subtracted image extension per target (including failures).
+// ==========================================
+void writeChip(const std::string& root, const std::string& prefix,
+                      const std::string& science, int nx, int ny,
+                      const std::vector<float>& image, const std::vector<int>& weight,
+                      bool invalid) {
+    const auto info = OutputLayout::chipPath(root, "stamps/dat_SrcInfo", prefix, "_source_info.dat");
+    const auto path = OutputLayout::chipPath(
+        root, OutputLayout::PHOTOMETRY_STAMP_DIRECTORY, prefix, "_photometry.fits");
+    if (invalid) {
+        MainIO::OutputFile empty(info);
+        empty << stage3SourceColumns << '\n';
+        empty.close();
+    }
+    const auto targets = readTargets(info);
+    std::string temp = path + ".XXXXXX";
+    const int descriptor = mkstemp(temp.data());
+    if (descriptor < 0) throw std::runtime_error("create temporary photometry file in " + path);
+    close(descriptor);
+    fitsfile* output = nullptr;
+    int status = 0;
+    try {
+        fits_create_file(&output, ("!" + temp).c_str(), &status);
+        fits_create_img(output, BYTE_IMG, 0, nullptr, &status);
+        if (!invalid) POFKCalibration::writePrimary(output, science, status);
+        checkFits(status, path);
+
+        // FNV-1a over the CCD identity, then seed independently for each target.
+        std::uint32_t chip_seed = 2166136261u;
+        for (unsigned char ch : prefix) chip_seed = (chip_seed ^ ch) * 16777619u;
+        for (std::size_t i = 0; i < targets.size(); ++i) {
+            const auto& target = targets[i];
+            const auto id = static_cast<std::uint64_t>(target.id);
+            std::seed_seq seed{chip_seed, static_cast<std::uint32_t>(id),
+                               static_cast<std::uint32_t>(id >> 32), static_cast<std::uint32_t>(i)};
+            std::mt19937 rng(seed);
+            std::vector<float> stamp(LensingConfig::nsns, std::numeric_limits<float>::quiet_NaN());
+            ImageProcessing::StampPlane plane;
+            int nfill = 0;
+            int valid = makeStamp(nx, ny, image, weight, target, rng, stamp, plane, nfill);
+            long axes[2]{LensingConfig::ns, LensingConfig::ns};
+            fits_create_img(output, FLOAT_IMG, 2, axes, &status);
+            fits_write_img(output, TFLOAT, 1, stamp.size(), stamp.data(), &status);
+            fits_write_key(output, TINT, "PFKVALID", &valid, "1 = valid photometry stamp", &status);
+            fits_write_key(output, TINT, "NFILL", &nfill, "noise-filled pixels in the 64x64 crop", &status);
+            if (valid) {
+                const char* coeff_keys[] = {"BGA", "BGB", "BGC"};
+                const char* cov_keys[] = {"BGCAA", "BGCAB", "BGCAC", "BGCBB", "BGCBC", "BGCCC"};
+                for (std::size_t k = 0; k < plane.coefficients.size(); ++k)
+                    fits_write_key(output, TDOUBLE, coeff_keys[k], &plane.coefficients[k],
+                                   "removed plane: 1,x,y in one-based cutout coordinates", &status);
+                for (std::size_t k = 0; k < plane.covariance.size(); ++k)
+                    fits_write_key(output, TDOUBLE, cov_keys[k], &plane.covariance[k],
+                                   "covariance of the removed sky plane", &status);
+            }
+            checkFits(status, path);
+        }
+        fits_close_file(output, &status);
+        output = nullptr;
+        checkFits(status, path);
+        std::filesystem::rename(temp, path);
+    } catch (...) {
+        int close_status = 0;
+        if (output) fits_close_file(output, &close_status);
+        unlink(temp.c_str());
+        throw;
+    }
+}
 }

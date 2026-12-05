@@ -9,7 +9,7 @@ namespace ExposureInfo {
         std::vector<float> parameters;
 
         // ==========================================
-        // Function: Reset Stage-8 aggregate storage
+        // Function: Reset Stage-9 aggregate storage
         // Method: Allocate exactly the requested number of zeroed values.
         // ==========================================
         void reset(std::size_t count) {

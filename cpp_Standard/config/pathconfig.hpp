@@ -82,6 +82,9 @@ inline constexpr std::string_view SUMMARY_FILENAME = "catalog_summary.txt";  // 
 namespace OutputLayout {
 
 inline constexpr const char* STAR_LOCUS_SVG_DIRECTORY = "stamps/svg_StarLocus";
+inline constexpr const char* PHOTOMETRY_STAMP_DIRECTORY = "stamps/fits_Photometry";
+inline constexpr const char* REAL_PSF_DIRECTORY = "stamps/dat_Psfreal";
+inline constexpr const char* PHOTOMETRY_CATALOGUE_DIRECTORY = "stamps/cat_photometry";
 
 // Complete process_init base-directory contract without per-chip products.
 inline constexpr std::array<const char*, 16> NON_CHIP_BASE_DIRECTORIES = {
@@ -104,7 +107,7 @@ inline constexpr std::array<const char*, 16> NON_CHIP_BASE_DIRECTORIES = {
 };
 
 // Complete process_main per-chip product-directory contract.
-inline constexpr std::array<const char*, 16> CHIP_PRODUCT_DIRECTORIES = {
+inline constexpr std::array<const char*, 19> CHIP_PRODUCT_DIRECTORIES = {
     "stamps/Norm",
     "stamps/cat_Orig",
     "stamps/dat_StarCanInfo",
@@ -113,13 +116,16 @@ inline constexpr std::array<const char*, 16> CHIP_PRODUCT_DIRECTORIES = {
     "stamps/fits_StarCanP",
     "stamps/dat_SrcInfo",
     "stamps/fits_Src",
+    PHOTOMETRY_STAMP_DIRECTORY,
     "stamps/fits_Noise",
     "stamps/fits_SrcP",
     "stamps/dat_PsfFit",
+    REAL_PSF_DIRECTORY,
     "stamps/fits_PsfLocal",
     "stamps/dat_Shear",
     "stamps/dat_StarXY",
     "stamps/fits_PsfResi",
+    PHOTOMETRY_CATALOGUE_DIRECTORY,
     "astrometry/dat_Astro",
 };
 

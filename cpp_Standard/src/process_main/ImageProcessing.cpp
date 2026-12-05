@@ -647,10 +647,11 @@ namespace ImageProcessing {
     }
 
     // ==========================================
-    // Function: Subtract a fitted 2D background plane from a stamp
+    // Function: Subtract a fitted 2D background plane and optionally record its covariance
     // Method: Mirror F77 flatten_stamp_2D coordinates while using row-major storage.
     // ==========================================
-    void flattenStamp2D(int ns, int nl, std::vector<float>& stamp, const std::vector<int>& weight, int& ierror) {
+    void flattenStamp2D(int ns, int nl, std::vector<float>& stamp, const std::vector<int>& weight,
+                        int& ierror, StampPlane* plane) {
         ierror = 0;
         int d1 = (nl - ns) / 2;
         std::vector<Point3D> points;
@@ -672,7 +673,15 @@ namespace ImageProcessing {
         }
 
         double aa = 0.0, bb = 0.0, cc = 0.0;
-        UniversalUtils::findSlope2D(points, aa, bb, cc);
+        const bool fitted = UniversalUtils::findSlope2D(
+            points, aa, bb, cc, plane ? &plane->covariance : nullptr);
+        if (plane) {
+            if (!fitted) {
+                ierror = -1;
+                return;
+            }
+            plane->coefficients = {aa, bb, cc};
+        }
 
         for (int i = 0; i < nl; ++i) {
             for (int j = 0; j < nl; ++j) {

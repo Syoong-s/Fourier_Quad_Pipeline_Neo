@@ -206,6 +206,7 @@ RUN ln -s "${CPP_STACK_PREFIX}/bin/x86_64-conda-linux-gnu-g++" /usr/local/bin/g+
     && ompi_info --all | grep -F "MCA schizo: slurm" \
     && pkg-config --exact-version=4.6.4 cfitsio \
     && pkg-config --exact-version=3.3.11 fftw3 \
+    && python3 -c 'import astropy, numpy, scipy' \
     && test -r "${PMI2_PREFIX}/include/slurm/pmi2.h" \
     && test -r "${PMI2_PREFIX}/lib/libpmi2.so"
 

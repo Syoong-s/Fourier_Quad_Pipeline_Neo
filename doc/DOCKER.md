@@ -27,7 +27,7 @@ Edit `cpp_docker/project.json` to map your host directories into container paths
 | `run_directory` | Output directory for generated `pipeline.ini` and `cpppipeline.env` (outside the source tree). |
 | `mounts` | List of host-to-container bind mounts (`host`, `container`, `mode`, optional `create`). |
 | `paths` | Container-side paths mapped into the managed `[...]` sections of `pipeline.ini`. |
-| `environment` | Container environment variables (thread counts default to `1`). |
+| `environment` | Container environment variables (thread counts default to `1`). For POFK Stage 8, `FQ_POFK_PYTHON` and `FQ_POFK_WORKER` select paths visible inside the container. The dataset mount must allow writes to `stamps/cat_photometry/<exposure>/` for Stage 8. |
 | `hpc` | Apptainer SIF and Slurm settings used when generating `cpppipeline.env` (see [HPC.md](HPC.md)). |
 
 > [!NOTE]

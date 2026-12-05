@@ -17,9 +17,16 @@ namespace ImageProcessing {
     void markNoise(int n, const std::vector<float>& stamp, std::vector<int>& weight, double sig,
                    double source_thresh, double core_thresh);
 
+    // Plane coefficients in the outer stamp's one-based pixel grid and the
+    // upper triangle of their OLS covariance (aa, ab, ac, bb, bc, cc).
+    struct StampPlane {
+        std::array<double, 3> coefficients{};
+        std::array<double, 6> covariance{};
+    };
+
     // Stamp flattening
     void flattenStamp2D(int ns, int nl, std::vector<float>& stamp,
-                        const std::vector<int>& weight, int& ierror);
+                        const std::vector<int>& weight, int& ierror, StampPlane* plane = nullptr);
     void flattenStampNew(int ns, int nl, std::vector<float>& stamp,
                          const std::vector<int>& weight, int& ierror);
 

@@ -140,6 +140,33 @@ int main(int argc,char* argv[]) {
                "partial INI overrides one field without resetting others");
     }
     auto c=defaults;
+    {
+        RuntimeConfig photometry=defaults;
+        expect(applyRuntimeConfigText("[lensing]\nprocess_stage=6469693230\n",
+                                      "with-pofk.ini",photometry,error),error);
+        expect(defaults.lensing.process_stage==340510170
+               && photometry.lensing.process_stage==defaults.lensing.process_stage*19,
+               "all ten stage factors fit in the selector and photometry is opt-in");
+        photometry.process.run_process_main=true;
+        photometry.process.run_process_extcat=false;
+        photometry.process.run_process_fd=false;
+        photometry.process.run_process_rearr=false;
+        photometry.lensing.process_stage=19;
+        photometry.lensing.ext_cat=1;
+        photometry.extcat.output_directory.clear();
+        expect(validateRuntimeConfig(photometry,error),
+               "standalone Stage 8 needs no external catalogue directory");
+        photometry.lensing.ext_cat=0;
+        photometry.lensing.process_stage=23;
+        expect(validateRuntimeConfig(photometry,error),
+               "Stage 9 exposure diagnostics can run independently");
+        photometry.lensing.process_stage=19*29;
+        expect(!validateRuntimeConfig(photometry,error) && error.find("29 without 23")!=std::string::npos,
+               "Stage 10 needs Stage 9 even when Stage 8 photometry is enabled");
+        photometry.lensing.process_stage=23*29;
+        expect(validateRuntimeConfig(photometry,error),
+               "Stage 9 and Stage 10 can run together with photometry disabled");
+    }
     expect(defaults.init.decom_type == InitConfig::DecomType
            && defaults.init.init_dq == InitConfig::Init_Dq
            && defaults.init.science_ext == InitConfig::Science_Ext

@@ -1,4 +1,5 @@
 #include "process_main/PSFModel.hpp"
+#include "process_main/EmpiricalPSF.hpp"
 #include "process_main/ProcessMainState.hpp"
 #include "process_main/PSFModelState.hpp"
 #include "process_main/PSFCandidateQuality.hpp"
@@ -35,6 +36,7 @@
 #include <memory>
 #include <new>
 #include <stdexcept>
+#include <unistd.h>
 
 // Extern variables defined elsewhere (e.g. main.cpp)
 
@@ -719,6 +721,67 @@ namespace PSFModel {
     }
 
     // ==========================================
+    // Function: Publish the real-space POFK PSF table for each physical CCD
+    // Method: Match the final fit survivors to their original index in the Stage-3
+    //         candidate cube. Publish either a complete cubic grid or an explicit
+    //         invalid header, replacing any previous run's table atomically.
+    // ==========================================
+    static void writeRealPSF(const std::vector<std::string>& imageFiles,
+                             const std::string& root, const ExposurePSFState& state) {
+        for (int k = 0; k < static_cast<int>(imageFiles.size()); ++k) {
+            const auto& survivors = state.chips[k].fit;
+            const std::string prefix = UniversalUtils::getPrefix(imageFiles[k]);
+            EmpiricalPSF::Fit model;
+            model.status = "no_final_star_fit";
+            int nx = 0, ny = 0;
+            // Stage 3 requires the native science and Norm axes to match.
+            // Recover the same axes from the archived Norm header even when
+            // only Stage 1--5 products are present.
+            const std::string norm = OutputLayout::chipPath(
+                root, "stamps/Norm", prefix, "_norm.fits");
+            if (!FitsIO::readPara(norm, nx, ny)) {
+                model.status = "invalid_ccd_geometry";
+            } else if (survivors.valid) {
+                const std::string source = OutputLayout::chipPath(
+                    root, "stamps/fits_StarCan", prefix, "_star_can.fits");
+                FitsIO::StampCubeShape shape;
+                std::vector<float> pixels;
+                if (FitsIO::readStampCube(source, shape, pixels)) {
+                    std::vector<EmpiricalPSF::Candidate> selected;
+                    for (int index : survivors.star_indices) {
+                        selected.push_back({index, state.getStarPara(k,index,1),
+                                            state.getStarPara(k,index,2)});
+                    }
+                    model = EmpiricalPSF::fit(pixels, nx, ny, selected);
+                } else {
+                    model.status = "unreadable_star_cube";
+                }
+            }
+
+            const std::string file = OutputLayout::chipPath(
+                root, OutputLayout::REAL_PSF_DIRECTORY, prefix, "_PSF_real_cubic.dat");
+            const std::string temporary = file + ".tmp." + std::to_string(getpid());
+            MainIO::OutputFile output(temporary);
+            output << "# " << (model.coefficients.empty() ? 0 : 1) << " "
+                   << model.support.size() << " " << nx << " " << ny
+                   << "\n# status " << model.status << " selected "
+                   << survivors.star_indices.size() << "\n";
+            output << std::setprecision(17);
+            for (const auto& position : model.support) {
+                output << "# support_xy " << position[0] << " " << position[1] << "\n";
+            }
+            for (std::size_t i = 0; i < model.coefficients.size(); ++i) {
+                output << model.coefficients[i]
+                       << ((i+1) % EmpiricalPSF::terms == 0 ? '\n' : ' ');
+            }
+            output.close();
+            std::error_code error;
+            std::filesystem::rename(temporary,file,error);
+            if (error) MainIO::failOutput("publish real PSF table",file,error.message());
+        }
+    }
+
+    // ==========================================
     // Function: Run Stage-5 PSF modeling for one exposure
     // Method: Execute candidate loading, selection, diagnostics, and configured
     //         local/hybrid fitting with MPI-wide handling of fatal inputs.
@@ -775,6 +838,8 @@ namespace PSFModel {
                 "select PSF fitting method",
                 "psf_type=" + std::to_string(lensing.psf_type));
         }
+
+        writeRealPSF(imageFiles, dirOutput, state);
     }
 
     // Coordinate scaling helpers (used by both PSFModel and PSFRecons)

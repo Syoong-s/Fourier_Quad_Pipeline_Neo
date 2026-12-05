@@ -119,6 +119,11 @@ void testPublication(const TemporaryTree& tree) {
             "production initializer returned failure");
 
     const std::filesystem::path target_root = tree.outputRoot() / "target";
+    for (const char* product : {"fits_Photometry", "dat_Psfreal", "cat_photometry"}) {
+        const auto directory = target_root / "stamps" / product / exposure;
+        require(std::filesystem::is_directory(directory),
+                "missing per-exposure photometry directory " + directory.string());
+    }
     const std::vector<std::string> rows = readLines(
         target_root / "expolists" / (exposure + ".list"));
     require(rows.size() == 3, "per-exposure list has the wrong chip count");

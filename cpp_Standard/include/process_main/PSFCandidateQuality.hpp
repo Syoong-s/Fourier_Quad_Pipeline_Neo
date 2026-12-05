@@ -122,7 +122,7 @@ inline CandidatePowerStatus assessF77CandidatePower(
 // ==========================================
 // Function: Validate diagnostics derived from an accepted candidate spectrum
 // Method: Reject only non-finite numerical results so NaN cannot reach star
-//         selection or Stage-8 aggregation after recovery is removed.
+//         selection or Stage-9 aggregation after recovery is removed.
 // ==========================================
 inline bool candidateDiagnosticsAreFinite(
     double size, double e1, double e2) {

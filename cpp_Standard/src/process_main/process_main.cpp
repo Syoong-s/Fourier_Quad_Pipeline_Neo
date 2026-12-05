@@ -9,6 +9,7 @@
 #include "LensingConfig.hpp"
 #include "general/MPIScheduler.hpp"
 #include "process_main/OutputFile.hpp"
+#include "process_main/POFKStage.hpp"
 #include "process_main/PSFModel.hpp"
 #include "process_main/PSFRecons.hpp"
 #include "process_main/PreProcess.hpp"
@@ -89,7 +90,7 @@ int process_main(const std::string& exposure_list) {
 // ==========================================
 int process_main(const std::string& exposure_list,
                  const RuntimeConfig& runtime_config) {
-    if (runtime_config.lensing.ext_cat == 1) {
+    if (mainUsesExternalCatalog(runtime_config.lensing)) {
         PipelineCatalog::CatalogLayout layout;
         std::string layout_error;
         const int local_layout_ok = PipelineCatalog::resolveCatalogLayout(
@@ -131,7 +132,7 @@ int process_main(const std::string& exposure_list,
         }
     }
 
-    if (runtime_config.lensing.ext_cat == 1) {
+    if (mainUsesExternalCatalog(runtime_config.lensing)) {
         if (external_layout == nullptr) {
             if (rank == 0) {
                 std::cerr << "External catalog is enabled but no CatalogLayout was supplied"
@@ -181,12 +182,13 @@ int process_main(const std::string& exposure_list,
 
     // ==========================================
     // Function: Validate stage dependency before execution
-    // Method: Stage 9 consumes Stage 8 exposure chi2, so reject PROCESS_stage with 23 but without 19.
+    // Method: Stage 10 consumes Stage 9 exposure chi2 from this run.
     // ==========================================
     const LensingRuntimeConfig& lensing = runtime_config.lensing;
-    if (lensing.process_stage % 23 == 0 && lensing.process_stage % 19 != 0) {
+    if (lensing.process_stage % LensingConfig::CATALOG_COMBINE_STAGE_PRIME == 0
+        && lensing.process_stage % LensingConfig::EXPOSURE_INFO_STAGE_PRIME != 0) {
         if (rank == 0) {
-            std::cerr << "Error: Stage 9 requires Stage 8. PROCESS_stage enables "
+            std::cerr << "Error: Stage 10 requires Stage 9. PROCESS_stage enables "
                          "CatalogCombiner without ExposureInfo."
                       << std::endl;
         }
@@ -235,7 +237,12 @@ int process_main(const std::string& exposure_list,
         PSFModel::freePSFMemory();
     }
 
-    if (lensing.process_stage % 19 == 0) {
+    if (lensing.process_stage % LensingConfig::POFK_STAGE_PRIME == 0) {
+        MPIScheduler::distribute(exposure_count, POFKStage::processExposure, "POFK photometry ...");
+        MPIScheduler::barrier();
+    }
+
+    if (lensing.process_stage % LensingConfig::EXPOSURE_INFO_STAGE_PRIME == 0) {
         const int mpi_parameter_count = exposure_count * 6;
         const std::size_t parameter_count =
             static_cast<std::size_t>(mpi_parameter_count);
@@ -269,7 +276,7 @@ int process_main(const std::string& exposure_list,
         MPIScheduler::barrier();
     }
 
-    if (lensing.process_stage % 23 == 0) {
+    if (lensing.process_stage % LensingConfig::CATALOG_COMBINE_STAGE_PRIME == 0) {
         MPIScheduler::distribute(exposure_count, CatalogCombiner::procComb, "combine ...");
     }
     MPIScheduler::barrier();

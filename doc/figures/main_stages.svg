@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 448" width="1060" height="448" role="img" aria-labelledby="title desc">
+  <title id="title">Fourier_Quad configuration and main-stage execution order</title>
+  <desc id="desc">Rank 0 applies INI settings to compiled defaults, then broadcasts them to all MPI ranks. Read the left column first. Stage 8 is optional photometry, Stage 9 aggregates exposure diagnostics, and Stage 10 uses them to combine catalogs.</desc>
+  <style>
+    text { font: 17px sans-serif; fill: #20354a }
+    .heading { font: bold 23px sans-serif; fill: #152a41 }
+    .label { font: bold 14px sans-serif; fill: #465c70 }
+    .num { font-family: monospace; font-weight: bold; text-anchor: middle }
+    .factor { font-family: monospace; text-anchor: end }
+    .optional { fill: #8b3f0a; font-weight: bold }
+    .arrow { fill: none; stroke: #596d82; stroke-width: 2 }
+  </style>
+  <rect width="1060" height="448" fill="white"/>
+  <text class="heading" x="28" y="36">Configuration</text>
+  <g text-anchor="middle">
+    <rect x="28" y="53" width="288" height="43" rx="5" fill="#eef3f8"/>
+    <text x="172" y="80">Compiled header defaults</text>
+    <path class="arrow" d="M325 74h26m-8-6 8 6-8 6"/>
+    <rect x="360" y="53" width="334" height="43" rx="5" fill="#eef3f8"/>
+    <text x="527" y="80">Rank 0 applies INI overrides</text>
+    <path class="arrow" d="M703 74h26m-8-6 8 6-8 6"/>
+    <rect x="738" y="53" width="294" height="43" rx="5" fill="#eef3f8"/>
+    <text x="885" y="80">Broadcast to MPI ranks</text>
+  </g>
+  <text class="heading" x="28" y="145">Main stages in execution order</text>
+  <g class="label">
+    <text x="28" y="185">Stage</text><text x="99" y="185">Operation</text><text x="455" y="185">Prime</text>
+    <text x="552" y="185">Stage</text><text x="623" y="185">Operation</text><text x="979" y="185">Prime</text>
+  </g>
+  <path d="M28 195h480m44 0h480M528 173v215" fill="none" stroke="#c2ced9"/>
+  <rect x="548" y="272" width="484" height="36" rx="4" fill="#fcf1e4"/>
+  <g transform="translate(0,223)">
+    <text class="num" x="47">1</text><text x="99">Image preprocessing</text><text class="factor" x="494">2</text>
+    <text class="num" x="571">6</text><text x="623">Galaxy power spectra</text><text class="factor" x="1018">13</text>
+  </g>
+  <g transform="translate(0,259)">
+    <text class="num" x="47">2</text><text x="99">Astrometric solution</text><text class="factor" x="494">3</text>
+    <text class="num" x="571">7</text><text x="623">Fourier_Quad shear measurement</text><text class="factor" x="1018">17</text>
+  </g>
+  <g transform="translate(0,295)">
+    <text class="num" x="47">3</text><text x="99">Source and star-candidate extraction</text><text class="factor" x="494">5</text>
+    <text class="num optional" x="571">8</text><text class="optional" x="623">POFK photometry (optional)</text><text class="factor optional" x="1018">19</text>
+  </g>
+  <g transform="translate(0,331)">
+    <text class="num" x="47">4</text><text x="99">Star-candidate power spectra</text><text class="factor" x="494">7</text>
+    <text class="num" x="571">9</text><text x="623">Exposure diagnostics</text><text class="factor" x="1018">23</text>
+  </g>
+  <g transform="translate(0,367)">
+    <text class="num" x="47">5</text><text x="99">PSF star selection and modeling</text><text class="factor" x="494">11</text>
+    <text class="num" x="571">10</text><text x="623">Catalog combination</text><text class="factor" x="1018">29</text>
+  </g>
+  <text x="28" y="419">Default shear run: 340510170</text>
+  <text x="552" y="419">All ten stages: 6469693230</text>
+</svg>

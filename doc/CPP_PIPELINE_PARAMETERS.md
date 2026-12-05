@@ -152,7 +152,10 @@ Edit `config/LensingConfig.hpp`.
 | `ASTROMETRY_trivial` (`int`) | `0` | `[lensing].astrometry_trivial` | `0`: Gaia astrometry; `1`: deliberately use identity mapping. |
 | `ASTROMETRY_use_sip` (`int`) | `0` | `[lensing].astrometry_use_sip` | Set to `1` in the native INI to use FITS SIP distortion for the CCD sky footprint and the predicted Gaia pixel positions in Stage 1. The default `0` uses the existing projection. |
 | `AstroCatType` (`int`) | `2` | `[lensing].astrometry_cat_type` | `1`: legacy large Gaia tiles; `2`: one-degree tiles. |
-| `PROCESS_stage` (`int`) | `223092870` | `[lensing].process_stage` | Product of enabled primes `2,3,5,7,11,13,17,19,23`. Stage 9 (`23`) requires Stage 8 (`19`). |
+| `POFK_STAGE_PRIME` (`int64_t`) | `19` | No | Selects optional Stage 8 single-exposure POFK photometry. |
+| `EXPOSURE_INFO_STAGE_PRIME` (`int64_t`) | `23` | No | Selects Stage 9 exposure diagnostics. |
+| `CATALOG_COMBINE_STAGE_PRIME` (`int64_t`) | `29` | No | Selects Stage 10 catalog combination. Include Stage 9 in the same run. |
+| `PROCESS_stage` (`int64_t`) | `340510170` | `[lensing].process_stage` | Stage primes `2,3,5,7,11,13,17,23,29` select the default shear stages. Factor `19` adds POFK photometry. All ten give `6469693230`. Stage 10 (`29`) requires Stage 9 (`23`). |
 | `include_FLAT` (`int`) | `0` | `[lensing].include_flat` | `0` off; `1` applies super-flat correction. |
 | `include_Mask` (`int`) | `2` | `[lensing].include_mask` | Mask-input selector `0–3`. Review all active consumers before omitting DQ. |
 | `include_BGsub` (`int`) | `1` | No | `0` off; `1` subtracts the fitted Science background. |
@@ -397,8 +400,12 @@ Defined in `config/pathconfig.hpp`. They contain relative names below the datase
 
 | Parameter (type) | Compiled default | INI override | Meaning and constraints |
 | --- | --- | --- | --- |
+| `STAR_LOCUS_SVG_DIRECTORY` (`const char*`) | `stamps/svg_StarLocus` | No | Stage 5 star-selection diagnostic plots. |
+| `PHOTOMETRY_STAMP_DIRECTORY` (`const char*`) | `stamps/fits_Photometry` | No | Stage 3 photometry stamps by exposure and CCD. |
+| `REAL_PSF_DIRECTORY` (`const char*`) | `stamps/dat_Psfreal` | No | Stage 5 real-space PSF coefficients by exposure and CCD. |
+| `PHOTOMETRY_CATALOGUE_DIRECTORY` (`const char*`) | `stamps/cat_photometry` | No | Stage 8 POFK catalogues by exposure and CCD. |
 | `NON_CHIP_BASE_DIRECTORIES` (`std::array<const char*, 16>`) | `16 paths below` | No | Complete fixed dataset directories without a chip suffix. |
-| `CHIP_PRODUCT_DIRECTORIES` (`std::array<const char*, 16>`) | `16 paths below` | No | Complete fixed per-chip product-directory prefixes. |
+| `CHIP_PRODUCT_DIRECTORIES` (`std::array<const char*, 19>`) | `19 paths below` | No | Per-chip product directories. Initialization creates a subdirectory for each exposure in each listed directory. |
 
 | `NON_CHIP_BASE_DIRECTORIES` | `CHIP_PRODUCT_DIRECTORIES` |
 | --- | --- |
@@ -418,6 +425,9 @@ Defined in `config/pathconfig.hpp`. They contain relative names below the datase
 | `stamps/dat_StarCompV2` | `stamps/dat_StarXY` |
 | `astrometry/Head` | `stamps/fits_PsfResi` |
 | `astrometry/dat_Chk` | `astrometry/dat_Astro` |
+| | `stamps/fits_Photometry` |
+| | `stamps/dat_Psfreal` |
+| | `stamps/cat_photometry` |
 
 ## Field distortion (`FDConfig`)
 
@@ -484,7 +494,7 @@ The five INI sections are `[process]`, `[astrocat]`, `[extcat]`, `[init]` and `[
 
 | Relationship | User action |
 | --- | --- |
-| **Main stages** | Select prime factors in `process_stage`; include `19` whenever including `23`. |
+| **Main stages** | Select prime factors in `process_stage`. Include `23` whenever including `29`. |
 | **Gaia producer and consumer** | Set `[astrocat].output_directory` and `[lensing].astrometry_cat` together when reusing newly produced tiles, and set `[lensing].astrometry_cat_type = 2`. |
 | **External source tiles** | `[extcat].output_directory` and `[lensing].source_cat` address the same runtime field. Set only one, or make both identical. |
 | **Projection** | Set `use_explicit_columns = true` together with `input_columns`; set `use_explicit_coordinate_columns = true` for explicit RA/Dec positions. |

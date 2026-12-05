@@ -105,7 +105,10 @@ int main(int argc,char* argv[]) {
     std::optional<PipelineCatalog::CatalogLayout> external_layout;
     std::string schema_error;
     int schema_ok=1;
-    if (runtime_config.lensing.ext_cat==1) {
+    if (runtime_config.lensing.ext_cat==1
+        && (!runtime_config.process.run_process_main || mainUsesExternalCatalog(runtime_config.lensing)
+            || runtime_config.process.run_process_extcat || runtime_config.process.run_process_rearr
+            || runtime_config.process.run_process_fd)) {
         PipelineCatalog::CatalogLayout layout;
         schema_ok=allSucceeded(PipelineCatalog::resolveCatalogLayout(runtime_config,layout,schema_error)?1:0);
         if (schema_ok) external_layout=std::move(layout);

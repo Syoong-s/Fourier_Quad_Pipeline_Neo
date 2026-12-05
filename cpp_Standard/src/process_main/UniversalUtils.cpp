@@ -426,7 +426,7 @@ namespace UniversalUtils {
     }
 
     // ==========================================
-    // Function: Fit a 2D plane
+    // Function: Fit a 2D plane and optionally return the covariance of its coefficients
     // Method: Factor the [1, x, y] design matrix with column-scaled rank-revealing QR and solve
     //         directly; zero the coefficients and report the diagnostics on any non-Normal status.
     // Note:   numerical_fix F3. Same cure as fit2D. The legacy float normal equations plus an
@@ -434,11 +434,12 @@ namespace UniversalUtils {
     //         from the origin -- on raw pixel coordinates cond(A^T A) reached 2.3e8, which is what
     //         made the published sigabc differ by 70% in bb and change sign in cc.
     // ==========================================
-    void findSlope2D(const std::vector<Point3D>& points, double& aa, double& bb, double& cc) {
+    bool findSlope2D(const std::vector<Point3D>& points, double& aa, double& bb, double& cc,
+                     std::array<double, 6>* covariance) {
         aa = 0.0; bb = 0.0; cc = 0.0;
         int n = static_cast<int>(points.size());
         if (n < 3) {
-            return;
+            return false;
         }
 
         Eigen::MatrixXd design(n, 3);
@@ -453,7 +454,7 @@ namespace UniversalUtils {
         if (!design.allFinite() || !rhs.allFinite()) {
             LinearSolve::reportFailure("UniversalUtils::findSlope2D",
                                        LinearSolve::SolveStatus::FailedSolver);
-            return;
+            return false;
         }
 
         LinearSolve::LeastSquaresQR solver;
@@ -462,7 +463,7 @@ namespace UniversalUtils {
         if (status != LinearSolve::SolveStatus::Normal) {
             LinearSolve::reportFailure("UniversalUtils::findSlope2D", status,
                                        LinearSolve::diagnosticsContext(diagnostics));
-            return;
+            return false;
         }
 
         Eigen::VectorXd solution;
@@ -470,12 +471,23 @@ namespace UniversalUtils {
         if (status != LinearSolve::SolveStatus::Normal) {
             LinearSolve::reportFailure("UniversalUtils::findSlope2D", status,
                                        LinearSolve::diagnosticsContext(diagnostics));
-            return;
+            return false;
         }
 
+        if (covariance) {
+            Eigen::MatrixXd inverse_gram;
+            if (n <= 3 || solver.unscaledCovariance(inverse_gram) != LinearSolve::SolveStatus::Normal)
+                return false;
+            const double variance = (rhs - design * solution).squaredNorm() / (n - 3);
+            inverse_gram *= variance;
+            if (!inverse_gram.allFinite()) return false;
+            *covariance = {inverse_gram(0, 0), inverse_gram(0, 1), inverse_gram(0, 2),
+                           inverse_gram(1, 1), inverse_gram(1, 2), inverse_gram(2, 2)};
+        }
         aa = solution(0);
         bb = solution(1);
         cc = solution(2);
+        return true;
     }
 
     // ==========================================

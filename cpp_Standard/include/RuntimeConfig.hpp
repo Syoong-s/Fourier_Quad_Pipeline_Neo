@@ -105,6 +105,8 @@ RuntimeConfig makeDefaultRuntimeConfig();
 // Validate only --config PATH / --config=PATH. No implicit INI lookup.
 bool findRuntimeConfigPath(int argc, char* argv[], std::string& path, std::string& error);
 bool applyRuntimeConfigText(const std::string& text, const std::string& source, RuntimeConfig& config, std::string& error);
+// Standalone Stage 8 consumes prepared CCD products in both catalogue modes.
+bool mainUsesExternalCatalog(const LensingRuntimeConfig& lensing);
 bool validateRuntimeConfig(const RuntimeConfig& config, std::string& error);
 namespace RuntimeConfigStore {
 bool initialize(RuntimeConfig config, std::string& error);

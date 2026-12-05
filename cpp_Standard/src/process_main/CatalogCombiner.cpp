@@ -36,7 +36,7 @@ std::string trimRight(std::string str) {
 }
 
 // ==========================================
-// Function: Count every physical line in one Stage-9 input catalog
+// Function: Count every physical line in one Stage-10 input catalog
 // Method: Use a fresh getline stream and distinguish clean EOF from an I/O failure.
 // ==========================================
 std::size_t countCatalogLines(const std::string& filename,
@@ -60,7 +60,7 @@ std::size_t countCatalogLines(const std::string& filename,
 }
 
 // ==========================================
-// Function: Determine the fixed number of paired Stage-9 data rows
+// Function: Determine the fixed number of paired Stage-10 data rows
 // Method: Count shear then orig, retry both with fresh streams after one mismatch,
 //         and preserve a one-line shear catalog as the header-only sentinel.
 // ==========================================
@@ -418,8 +418,8 @@ void combineExpoCatalog(int nchip, const std::vector<std::string>& imageFiles,
 }
 
 // ==========================================
-// Function: Run Stage-9 catalog combination for one exposure
-// Method: Resolve chip paths, obtain the reduced Stage-8 chi2, and invoke the
+// Function: Run Stage-10 catalog combination for one exposure
+// Method: Resolve chip paths, obtain the reduced Stage-9 chi2, and invoke the
 //         shared external/non-external catalog combiner.
 // ==========================================
 void procComb(int iexpo) {

@@ -90,7 +90,8 @@ def environment(value, label):
     result = {}
     for k, v in value.items():
         require(ENV_NAME.fullmatch(k) is not None, 'Invalid environment variable name: ' + k)
-        require(not k.startswith(('SLURM_', 'PMI_', 'PMI2_', 'APPTAINER', 'SINGULARITY', 'FQ_')),
+        pofk_override = k in ('FQ_POFK_PYTHON', 'FQ_POFK_WORKER')
+        require(pofk_override or not k.startswith(('SLURM_', 'PMI_', 'PMI2_', 'APPTAINER', 'SINGULARITY', 'FQ_')),
                 'Reserved environment variable cannot be overridden: ' + k)
         result[k] = text(v, label + '.' + k)
     return result
@@ -523,7 +524,7 @@ def validate_ini(p, content):
             require(mount and mount['mode'] == 'rw', key + ' requires a rw mount when generating catalog tiles')
     if active.get('lensing.process_stage'):
         n = int(active['lensing.process_stage'])
-        require(n % 23 != 0 or n % 19 == 0, 'process_stage with factor 23 must also have factor 19')
+        require(n % 29 != 0 or n % 23 == 0, 'Stage 10 catalog combination (29) requires Stage 9 exposure diagnostics (23)')
     for key, values in {'ccd_split':(1,2),'astrometry_trivial':(0,1),'astrometry_cat_type':(1,2),
                         'include_flat':(0,1),'include_mask':(0,1,2,3),'ext_cat':(0,1),'ext_psf':(0,1),
                         'deblending':(0,1),'psf_type':(1,2),'psf_ms':(0,1)}.items():

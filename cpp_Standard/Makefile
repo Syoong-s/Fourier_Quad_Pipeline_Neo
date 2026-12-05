@@ -35,6 +35,8 @@ SRCS = main.cpp \
        src/process_fd/FDMeasurement.cpp \
        src/process_fd/QuadraticFitting.cpp \
        src/process_main/process_main.cpp \
+       src/process_main/POFKStage.cpp \
+       src/process_main/POFKInference.cpp \
        src/process_main/ExternalCatalogReader.cpp \
        src/process_init/process_init.cpp \
        src/process_init/Initializer.cpp \
@@ -49,6 +51,7 @@ SRCS = main.cpp \
        src/process_main/FourierTransformSt2.cpp \
        src/process_main/PSFStarSelection.cpp \
        src/process_main/PSFMorphology.cpp \
+       src/process_main/EmpiricalPSF.cpp \
        src/process_main/PSFModel.cpp \
        src/process_main/PSFRecons.cpp \
        src/process_main/ShearMeasurement.cpp \

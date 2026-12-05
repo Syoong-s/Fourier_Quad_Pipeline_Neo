@@ -205,10 +205,10 @@ void testStructuralAndDiagnosticValidity() {
             "finite diagnostics must pass");
     require(!candidateDiagnosticsAreFinite(
                 1.0, std::numeric_limits<double>::quiet_NaN(), 0.0),
-            "NaN ellipticity must be rejected before Stage 8");
+            "NaN ellipticity must be rejected before Stage 9");
     require(!candidateDiagnosticsAreFinite(
                 std::numeric_limits<double>::infinity(), 0.0, 0.0),
-            "infinite size must be rejected before Stage 8");
+            "infinite size must be rejected before Stage 9");
 }
 
 }  // namespace

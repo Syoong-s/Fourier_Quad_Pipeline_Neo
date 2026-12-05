@@ -87,7 +87,7 @@ bool resolveCatalogLayout(const RuntimeConfig& config,
 // ==========================================
 // Structure: RearrCatalogSchema
 // Method: Describe only the complete-row width and sky columns needed by
-//         process_rearr for either external or internal Stage-9 output.
+//         process_rearr for either external or internal Stage-10 output.
 // ==========================================
 struct RearrCatalogSchema {
     std::size_t all_columns = 0;

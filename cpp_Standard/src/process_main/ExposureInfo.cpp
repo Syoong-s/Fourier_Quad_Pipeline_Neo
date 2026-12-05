@@ -110,7 +110,7 @@ void getExpoInfo(const std::vector<std::string>& imageFiles, int nchip, const st
 }
 
 // ==========================================
-// Function: Compute and store Stage-8 diagnostics for one exposure
+// Function: Compute and store Stage-9 diagnostics for one exposure
 // Method: Aggregate the assigned exposure and grow only to the current
 //         exposure's six-value slot when the orchestrator buffer is absent.
 // ==========================================

@@ -59,7 +59,7 @@ COMMON = OrderedDict([
     ])),
 ])
 LENSING_COMMON = OrderedDict([
-    ('process_stage', ('positive', 'Product of enabled stage primes. Factor 23 requires factor 19.')),
+    ('process_stage', ('positive', 'Product of enabled stage primes. Stage 8 POFK photometry uses 19. Stage 10 catalog combination (29) requires Stage 9 exposure diagnostics (23). The default shear run uses 340510170. All ten stages use 6469693230.')),
     ('astrometry_cat', ('path', 'Gaia tile directory read by the main phase.')),
     ('source_cat', ('path', 'Source tiles: aliases extcat.output_directory.')),
     ('ccd_split', ('int', 'CCD partition: 1 for the whole CCD, 2 for amplifier halves.')),

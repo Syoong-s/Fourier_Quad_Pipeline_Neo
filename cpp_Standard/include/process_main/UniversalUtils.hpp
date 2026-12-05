@@ -69,7 +69,8 @@ namespace UniversalUtils {
                                        LinearSolve::SolveDiagnostics* diagnostics = nullptr);
 
     // 2D Plane fitting
-    void findSlope2D(const std::vector<Point3D>& points, double& aa, double& bb, double& cc);
+    bool findSlope2D(const std::vector<Point3D>& points, double& aa, double& bb, double& cc,
+                     std::array<double, 6>* covariance = nullptr);
 
     // 2D Linear Coordinate Fitting (xt = A * x)
     LinearSolve::SolveStatus fitLinear2D(const std::vector<std::array<double, 2>>& x,

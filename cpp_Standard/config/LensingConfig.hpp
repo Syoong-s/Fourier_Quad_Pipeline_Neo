@@ -4,6 +4,7 @@
 #include "pathconfig.hpp"
 
 #include <cmath>
+#include <cstdint>
 
 namespace LensingConfig {
     // Compiled camera fallbacks copied into RuntimeConfig before file/CLI overrides.
@@ -21,17 +22,19 @@ namespace LensingConfig {
     // Method: Select legacy large Gaia tiles (1) or repartitioned 1-degree tiles (2).
     // ==========================================
     constexpr int AstroCatType = 2;        // Select legacy large Gaia tiles (1) or repartitioned 1-degree tiles (2).
-    constexpr int PROCESS_stage =          // Prime-product stage selector.
-                                2 *        // Pre-Process
+    constexpr std::int64_t POFK_STAGE_PRIME = 19;
+    constexpr std::int64_t EXPOSURE_INFO_STAGE_PRIME = 23;
+    constexpr std::int64_t CATALOG_COMBINE_STAGE_PRIME = 29;
+    constexpr std::int64_t PROCESS_stage = // The default shear pipeline runs stages 1–7, 9 and 10.
+                                2LL *      // Pre-Process
                                 3 *        // Astrometry
                                 5 *        // Source extractor
                                 7 *        // FFT for star candidate
                                 11 *       // Star selection
                                 13 *       // FFT for source
                                 17 *       // Shear measurement
-                                19 *       // Exposure info
-                                23 *       // Catalog Combiners
-                                1;
+                                EXPOSURE_INFO_STAGE_PRIME *
+                                CATALOG_COMBINE_STAGE_PRIME;
     constexpr int include_FLAT = 0;    // Apply super-flat correction when one.
     constexpr int include_Mask = 2;    // Select the DQ-mask input mode.
     constexpr int include_BGsub = 1;   // Subtract the fitted science-image background.

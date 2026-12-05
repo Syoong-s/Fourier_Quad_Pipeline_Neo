@@ -85,6 +85,22 @@ class LauncherTests(unittest.TestCase):
         self.assertNotIn('run_process_init = true', ini)
 
     # ==========================================
+    # Function: Verify the selectable final measurement stages
+    # Method: Exercise standalone runs, combined stages and the exposure diagnostics dependency.
+    # ==========================================
+    def test_photometry_and_catalog_stage_selection(self):
+        p = self.load()
+        template = fq.render_ini(p)
+        for selection in (19, 23, 23 * 29, 340510170, 6469693230):
+            with self.subTest(selection=selection):
+                ini = template.replace('# process_stage =\n', f'process_stage = {selection}\n')
+                fq.validate_ini(p, ini)
+        for selection in (29, 19 * 29):
+            with self.subTest(selection=selection), self.assertRaisesRegex(fq.ConfigError, 'Stage 10.*requires Stage 9'):
+                ini = template.replace('# process_stage =\n', f'process_stage = {selection}\n')
+                fq.validate_ini(p, ini)
+
+    # ==========================================
     # Function: Check per-dataset expressions through the launcher INI validator
     # Method: Exercise grouped logic, literal punctuation, escaping, and errors.
     # ==========================================
@@ -245,8 +261,12 @@ class LauncherTests(unittest.TestCase):
             fq.check_generated(p)
 
     def test_run_passes_only_config_to_program(self):
+        self.obj['environment'] = {'FQ_POFK_PYTHON':'/tools/python3',
+                                   'FQ_POFK_WORKER':'/tools/pofk.py'}
         p = self.configured()
         cmd = fq.docker_command(p, 'run')
+        self.assertIn('FQ_POFK_PYTHON=/tools/python3', cmd)
+        self.assertIn('FQ_POFK_WORKER=/tools/pofk.py', cmd)
         i = cmd.index('/workspace/src_pipe/Fourier_Quad_Pipe')
         self.assertEqual(cmd[i+1:], ['--config', '/fq-config/pipeline.ini'])
         self.assertIn('mpirun', cmd)

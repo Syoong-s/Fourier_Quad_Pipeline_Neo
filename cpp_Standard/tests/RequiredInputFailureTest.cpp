@@ -58,6 +58,8 @@ public:
             std::filesystem::path(star_file_).parent_path());
         std::filesystem::create_directories(
             std::filesystem::path(source_file_).parent_path());
+        std::filesystem::create_directories(
+            root_ / OutputLayout::PHOTOMETRY_STAMP_DIRECTORY / "exposure");
     }
 
     ~TemporaryInputTree() {

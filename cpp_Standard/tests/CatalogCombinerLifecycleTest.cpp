@@ -45,17 +45,17 @@ void require(bool condition, const std::string& message) {
 }
 
 // ==========================================
-// Function: Require one production Stage-9 failure and return its diagnostic text
+// Function: Require one production Stage-10 failure and return its diagnostic text
 // Method: Redirect child stderr through a pipe, then accept only nonzero exit or signal.
 // ==========================================
 template <typename Operation>
 std::string requireAbort(Operation operation, const std::string& message) {
     int diagnostic_pipe[2] = {-1, -1};
     require(::pipe(diagnostic_pipe) == 0,
-            "pipe failed for fatal Stage-9 case");
+            "pipe failed for fatal Stage-10 case");
 
     const pid_t child = ::fork();
-    require(child >= 0, "fork failed for fatal Stage-9 case");
+    require(child >= 0, "fork failed for fatal Stage-10 case");
     if (child == 0) {
         ::close(diagnostic_pipe[0]);
         if (::dup2(diagnostic_pipe[1], STDERR_FILENO) < 0) {
@@ -78,14 +78,14 @@ std::string requireAbort(Operation operation, const std::string& message) {
         if (count < 0 && errno == EINTR) {
             continue;
         }
-        require(count == 0, "read failed for fatal Stage-9 diagnostic");
+        require(count == 0, "read failed for fatal Stage-10 diagnostic");
         break;
     }
     ::close(diagnostic_pipe[0]);
 
     int status = 0;
     require(::waitpid(child, &status, 0) == child,
-            "waitpid failed for fatal Stage-9 case");
+            "waitpid failed for fatal Stage-10 case");
     require((WIFEXITED(status) && WEXITSTATUS(status) != EXIT_SUCCESS)
                 || WIFSIGNALED(status),
             message);
@@ -93,14 +93,14 @@ std::string requireAbort(Operation operation, const std::string& message) {
 }
 
 // ==========================================
-// Class: Own one isolated Stage-9 input and output tree
+// Class: Own one isolated Stage-10 input and output tree
 // Method: Create production-layout chip paths and remove them after the test.
 // ==========================================
 class TemporaryCatalogTree {
 public:
     // ==========================================
     // Function: Initialize the synthetic exposure tree
-    // Method: Create a minimal chip FITS and every parent directory used by Stage 9.
+    // Method: Create a minimal chip FITS and every parent directory used by Stage 10.
     // ==========================================
     TemporaryCatalogTree()
         : root_(std::filesystem::temp_directory_path()
@@ -189,7 +189,7 @@ public:
         std::ofstream shear(shear_file_, std::ios::trunc);
         std::ofstream orig(orig_file_, std::ios::trunc);
         require(static_cast<bool>(shear) && static_cast<bool>(orig),
-                "synthetic Stage-9 inputs must open");
+                "synthetic Stage-10 inputs must open");
 
         for (int column = 0; column < LensingConfig::shear_cat_ncols; ++column) {
             shear << (column == 0 ? "s0" : " s" + std::to_string(column));
@@ -242,7 +242,7 @@ public:
     }
 
     // ==========================================
-    // Function: Invoke Stage 9 for the synthetic exposure
+    // Function: Invoke Stage 10 for the synthetic exposure
     // Method: Pass the single live chip through the production catalog combiner.
     // ==========================================
     void combine(float chi2) const {
@@ -297,7 +297,7 @@ void testNoOutputCases(TemporaryCatalogTree& tree) {
 
 // ==========================================
 // Function: Verify missing and unreadable norm products are fatal
-// Method: Exercise both integrity states through Stage 9, then restore a valid
+// Method: Exercise both integrity states through Stage 10, then restore a valid
 //         sentinel so the ordinary output lifecycle cases can continue.
 // ==========================================
 void testNormIntegrityFailures(TemporaryCatalogTree& tree) {
@@ -305,17 +305,17 @@ void testNormIntegrityFailures(TemporaryCatalogTree& tree) {
     tree.removeNorm();
     requireAbort(
         [&]() { tree.combine(0.0f); },
-        "Missing norm must terminate Stage 9");
+        "Missing norm must terminate Stage 10");
 
     tree.writeMalformedNorm();
     requireAbort(
         [&]() { tree.combine(0.0f); },
-        "ReadError norm must terminate Stage 9");
+        "ReadError norm must terminate Stage 10");
     tree.writeNorm(-1.0f);
 }
 
 // ==========================================
-// Function: Verify lazy creation and the complete Stage-9 schema
+// Function: Verify lazy creation and the complete Stage-10 schema
 // Method: Require exposure/CCD header and data order, exact width, and terminal Chi2.
 // ==========================================
 void testLiveOutput(TemporaryCatalogTree& tree) {
@@ -392,7 +392,7 @@ void testScientificInvalidPairConsumption(TemporaryCatalogTree& tree) {
 }
 
 // ==========================================
-// Function: Verify Stage-9 sentinel rejection preserves row pairing
+// Function: Verify Stage-10 sentinel rejection preserves row pairing
 // Method: Combine one full-width sentinel shear row with its original row and
 //         require a header-only science catalog.
 // ==========================================
@@ -474,7 +474,7 @@ void testFatalPairingCases(TemporaryCatalogTree& tree) {
 }
 
 // ==========================================
-// Function: Verify exact Stage-7 header and data widths at the Stage-9 boundary
+// Function: Verify exact Stage-7 header and data widths at the Stage-10 boundary
 // Method: Reject surplus numeric data and short or wide headers independently.
 // ==========================================
 void testShearColumnCounts(TemporaryCatalogTree& tree) {
@@ -512,7 +512,7 @@ void testShearColumnCounts(TemporaryCatalogTree& tree) {
 }  // namespace
 
 // ==========================================
-// Function: Run Stage-9 output lifecycle regressions
+// Function: Run Stage-10 output lifecycle regressions
 // Method: Initialize runtime state and cover lifecycle, lockstep, and fatal mismatches.
 // ==========================================
 int main() {

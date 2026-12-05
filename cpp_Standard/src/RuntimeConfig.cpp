@@ -425,6 +425,14 @@ bool applyRuntimeConfigText(const std::string& text,const std::string& source,
 }
 
 // ==========================================
+// Function: Identify a main-phase run requiring the external catalogue layout
+// Method: Stage 8 reads prepared source rows in either upstream selection mode.
+// ==========================================
+bool mainUsesExternalCatalog(const LensingRuntimeConfig& lensing) {
+    return lensing.ext_cat == 1 && lensing.process_stage != LensingConfig::POFK_STAGE_PRIME;
+}
+
+// ==========================================
 // Function: Validate runtime option domains before MPI phase execution
 // Method: Check independent fields and coupled workflow requirements.
 // ==========================================
@@ -442,7 +450,7 @@ bool validateRuntimeConfig(const RuntimeConfig& config,std::string& error) {
     else if (process.run_process_astrocat && astrocat.existing_policy!="fail" && astrocat.existing_policy!="overwrite")
         error="astrocat.existing_policy must be fail or overwrite";
     else if (process.run_process_extcat && extcat.input_directory.empty()) error="external source-catalog input directory must not be empty";
-    else if ((process.run_process_extcat || (process.run_process_main && lensing.ext_cat==1)) && extcat.output_directory.empty()) error="external source-catalog output directory must not be empty";
+    else if ((process.run_process_extcat || (process.run_process_main && mainUsesExternalCatalog(lensing))) && extcat.output_directory.empty()) error="external source-catalog output directory must not be empty";
     else if (process.run_process_fd && lensing.ext_cat!=1) error="process_fd currently requires ext_cat=1";
     else if ((process.run_process_init || process.run_process_main || process.run_process_rearr || process.run_process_fd) && init.datasets.empty())
         error="at least one dataset must be configured";
@@ -458,8 +466,9 @@ bool validateRuntimeConfig(const RuntimeConfig& config,std::string& error) {
     else if (!valueInSet(lensing.psf_ms,{0,1})) error="invalid lensing.psf_ms";
     else if (!valueInSet(lensing.ccd_split,{1,2})) error="lensing.ccd_split must be 1 or 2";
     else if (lensing.process_stage<=0) error="lensing.process_stage must be positive";
-    else if (lensing.process_stage%23==0 && lensing.process_stage%19!=0)
-        error="Stage 9 requires Stage 8: process_stage has factor 23 without 19";
+    else if (lensing.process_stage % LensingConfig::CATALOG_COMBINE_STAGE_PRIME == 0
+             && lensing.process_stage % LensingConfig::EXPOSURE_INFO_STAGE_PRIME != 0)
+        error="Stage 10 requires Stage 9: process_stage has factor 29 without 23";
     else if (lensing.gal_smooth<0 || lensing.star_smooth<0) error="lensing smoothing parameters must be non-negative";
     else if (!(lensing.pixel_size>0) || !std::isfinite(lensing.pixel_size)) error="lensing.pixel_size must be finite and positive";
     else if (lensing.nmax_chip<=0 || lensing.chipnx<=0 || lensing.chipny<=0) error="lensing chip geometry must be positive";
