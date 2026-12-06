@@ -71,6 +71,7 @@ struct InitRuntimeConfig {
 
 struct LensingRuntimeConfig {
     std::int64_t process_stage{};
+    int pofk_mask_radius{};
     std::string astrometry_cat;
     int ccd_split{};
     int gal_smooth{};

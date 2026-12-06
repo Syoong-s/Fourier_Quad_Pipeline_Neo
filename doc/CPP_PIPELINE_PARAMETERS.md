@@ -153,6 +153,7 @@ Edit `config/LensingConfig.hpp`.
 | `ASTROMETRY_use_sip` (`int`) | `0` | `[lensing].astrometry_use_sip` | Set to `1` in the native INI to use FITS SIP distortion for the CCD sky footprint and the predicted Gaia pixel positions in Stage 1. The default `0` uses the existing projection. |
 | `AstroCatType` (`int`) | `2` | `[lensing].astrometry_cat_type` | `1`: legacy large Gaia tiles; `2`: one-degree tiles. |
 | `POFK_STAGE_PRIME` (`int64_t`) | `19` | No | Selects optional Stage 8 single-exposure POFK photometry. |
+| `pofk_mask_radius` (`int`) | `1` | `[lensing].pofk_mask_radius` | Stage 8 iterative mask-interpolation radius: `1` selects 3×3 neighbors, `2` selects 5×5; other values are rejected. The driver passes `--mask-radius` to the Python worker. Layers first identify available neighbors, then reverse propagation transfers all six kernel weights to originally valid pixels for flux and covariance. The stamp remains 64×64. |
 | `EXPOSURE_INFO_STAGE_PRIME` (`int64_t`) | `23` | No | Selects Stage 9 exposure diagnostics. |
 | `CATALOG_COMBINE_STAGE_PRIME` (`int64_t`) | `29` | No | Selects Stage 10 catalog combination. Include Stage 9 in the same run. |
 | `PROCESS_stage` (`int64_t`) | `340510170` | `[lensing].process_stage` | Stage primes `2,3,5,7,11,13,17,23,29` select the default shear stages. Factor `19` adds POFK photometry. All ten give `6469693230`. Stage 10 (`29`) requires Stage 9 (`23`). |

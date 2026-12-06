@@ -1,5 +1,6 @@
 #include "process_main/POFKStage.hpp"
 
+#include "RuntimeConfig.hpp"
 #include "general/OutputLayout.hpp"
 #include "process_main/MPIFailure.hpp"
 #include "process_main/POFKInference.hpp"
@@ -187,6 +188,7 @@ void measureChip(const std::string& chipName, const std::string& root) {
         "--stamps", path(OutputLayout::PHOTOMETRY_STAMP_DIRECTORY, "_photometry.fits"),
         "--source-info", path("stamps/dat_SrcInfo", "_source_info.dat"),
         "--psf", path(OutputLayout::REAL_PSF_DIRECTORY, "_PSF_real_cubic.dat"),
+        "--mask-radius", std::to_string(RuntimeConfigStore::get().lensing.pofk_mask_radius),
         "--output", packets.string()};
     runWorker(arguments);
     writeCatalogue(packets, scratch.directory / "catalogue", output);

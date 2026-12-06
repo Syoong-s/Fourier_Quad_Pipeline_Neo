@@ -23,6 +23,7 @@ namespace LensingConfig {
     // ==========================================
     constexpr int AstroCatType = 2;        // Select legacy large Gaia tiles (1) or repartitioned 1-degree tiles (2).
     constexpr std::int64_t POFK_STAGE_PRIME = 19;
+    constexpr int pofk_mask_radius = 1;  // Redistribution radius: 1 for 3x3, 2 for 5x5.
     constexpr std::int64_t EXPOSURE_INFO_STAGE_PRIME = 23;
     constexpr std::int64_t CATALOG_COMBINE_STAGE_PRIME = 29;
     constexpr std::int64_t PROCESS_stage = // The default shear pipeline runs stages 1–7, 9 and 10.

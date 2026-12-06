@@ -94,32 +94,54 @@ MASK_THRESHOLD = -99999.0
 
 
 # ==========================================
-# Function: Express 3x3 mean replacement as weights on original valid pixels
-# Method: Share each masked pixel's original weights equally among its valid
-#         neighbors, without modifying cached kernels or cascading replacements.
+# Function: Express iterative local means as weights on original valid pixels
+# Method: Record simultaneous repair layers, then transport accumulated kernel
+#         weights through those dependencies in reverse layer order.
 # ==========================================
-def redistribute_masked_weights(kernels, masked):
-    """Apply the same local rule to every mask, using only in-stamp neighbors.
+def redistribute_masked_weights(kernels, masked, mask_radius=1):
+    """Use a 3x3 (radius 1) or 5x5 (radius 2) neighborhood for every mask.
 
-    A mask with no original valid 3x3 neighbor cannot be redistributed. Raising
-    ValueError lets the worker retain its existing measurement-failure flag.
+    Earlier repair layers may supply later layers. Reversing these local mean
+    relations leaves all weights on original observations, so interpolated
+    pixels never become independent noise samples. Only an entirely masked
+    stamp lacks a starting observation.
     """
+    if mask_radius not in (1, 2):
+        raise ValueError("POFK mask radius must be 1 or 2")
     if not np.any(masked):
         return kernels
+    if np.all(masked):
+        raise ValueError("Photometry stamp has no valid pixels")
+
     rows, columns = np.nonzero(masked)
-    valid = np.pad(~masked, 1, mode="constant", constant_values=False)
-    neighbors = [(dy, dx, valid[rows+dy+1, columns+dx+1])
-                 for dy in (-1, 0, 1) for dx in (-1, 0, 1) if dy or dx]
-    counts = np.sum([usable for _, _, usable in neighbors], axis=0)
-    if np.any(counts == 0):
-        raise ValueError("Masked photometry pixel has no valid 3x3 neighbor")
+    known = np.pad(~masked, mask_radius, mode="constant", constant_values=False)
+    offsets = [(dy, dx) for dy in range(-mask_radius, mask_radius+1)
+               for dx in range(-mask_radius, mask_radius+1) if dy or dx]
+    layers = []
+    while rows.size:
+        neighbors = [(dy, dx, known[rows+dy+mask_radius, columns+dx+mask_radius])
+                     for dy, dx in offsets]
+        counts = np.sum([usable for _, _, usable in neighbors], axis=0)
+        ready = counts > 0
+        layer_rows, layer_columns = rows[ready], columns[ready]
+        layers.append((layer_rows, layer_columns, counts[ready],
+                       [(dy, dx, usable[ready]) for dy, dx, usable in neighbors]))
+        # Publish a whole layer at once. Same-round pixels cannot use one
+        # another, so the result does not depend on pixel traversal order.
+        known[layer_rows+mask_radius, layer_columns+mask_radius] = True
+        rows, columns = rows[~ready], columns[~ready]
+
+    # A nonempty original valid set reaches every pixel on the rectangular
+    # grid. Work backwards so inner-mask weights pass through repaired pixels
+    # before those pixels send their accumulated weights to earlier layers.
     effective = kernels.copy()
-    effective[:, masked] = 0.
-    shares = kernels[:, rows, columns] / counts
-    for dy, dx, usable in neighbors:
-        # For each fixed offset all destinations are distinct; later offsets
-        # accumulate further contributions on the same original valid pixels.
-        effective[:, rows[usable]+dy, columns[usable]+dx] += shares[:, usable]
+    for rows, columns, counts, neighbors in reversed(layers):
+        shares = effective[:, rows, columns] / counts
+        effective[:, rows, columns] = 0.
+        for dy, dx, usable in neighbors:
+            # A fixed offset has distinct destinations. Different offsets
+            # accumulate all paths back to the same original observation.
+            effective[:, rows[usable]+dy, columns[usable]+dx] += shares[:, usable]
     return effective
 
 
@@ -128,12 +150,13 @@ def redistribute_masked_weights(kernels, masked):
 # Method: Redistribute masked weights, then propagate valid-pixel sky and
 #         signed shot noise plus the correlated uncertainty of the fitted plane.
 # ==========================================
-def measure_stamp(stamp, kernels, sky_rms, gain, plane_cov, scale):
+def measure_stamp(stamp, kernels, sky_rms, gain, plane_cov, scale, mask_radius=1):
     """Gain is electrons/ADU; the catalog scale converts ADU to flux units.
 
     Stage 3 marks masked pixels with -99999.9 ADU. Detect these before any
     gain or unit conversion, and use the same effective weights for flux,
-    pixel covariance and the fitted-plane sensitivity.
+    pixel covariance and the fitted-plane sensitivity. Iteratively repaired
+    pixels contribute only through those original valid pixels.
     """
     stamp, kernels, plane_cov = (np.asarray(v, dtype=float) for v in (stamp, kernels, plane_cov))
     gain = np.broadcast_to(np.asarray(gain, dtype=float), (64, 64))
@@ -143,7 +166,8 @@ def measure_stamp(stamp, kernels, sky_rms, gain, plane_cov, scale):
             or np.linalg.eigvalsh(plane_cov)[0] < -1.e-12*np.linalg.norm(plane_cov)):
         raise ValueError("Invalid background-plane covariance")
     masked = stamp < MASK_THRESHOLD
-    weights = redistribute_masked_weights(kernels.reshape(6, 64, 64), masked).reshape(6, 4096)
+    weights = redistribute_masked_weights(kernels.reshape(6, 64, 64), masked,
+                                         mask_radius).reshape(6, 4096)
     pixels, pixel_gain, plane_design = stamp.ravel(), gain.ravel(), _PLANE_DESIGN
     if np.any(masked):
         valid = ~masked.ravel()

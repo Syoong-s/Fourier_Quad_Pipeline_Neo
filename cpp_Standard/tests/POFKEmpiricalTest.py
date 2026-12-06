@@ -8,11 +8,93 @@ import numpy as np
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src/process_main/pofk"))
-from empirical import EmpiricalPSF, measure_stamp, UnavailablePSF
+from empirical import EmpiricalPSF, measure_stamp, redistribute_masked_weights, UnavailablePSF
 from response import EmpiricalOperator, solve_empirical_kernels
 
 
+def iterative_interpolation(masked, radius):
+    """Independent forward-mean oracle on a small grid, including its linear map."""
+    height, width = masked.shape
+    original = np.flatnonzero(~masked.ravel())
+    interpolation = np.zeros((masked.size, original.size))
+    interpolation[original, np.arange(original.size)] = 1.
+    known = ~masked.copy()
+    while not known.all():
+        layer = []
+        for y, x in zip(*np.nonzero(~known)):
+            donors = [yy*width+xx
+                      for yy in range(max(0, y-radius), min(height, y+radius+1))
+                      for xx in range(max(0, x-radius), min(width, x+radius+1))
+                      if known[yy, xx]]
+            if donors:
+                layer.append((y, x, interpolation[donors].mean(axis=0)))
+        if not layer:
+            raise ValueError("No observed pixels")
+        for y, x, row in layer:
+            interpolation[y*width+x] = row
+            known[y, x] = True
+    return interpolation
+
+
 class POFKEmpiricalTest(unittest.TestCase):
+    def test_iterative_mask_weights(self):
+        rng = np.random.default_rng(412)
+        weights = rng.normal(size=(6, 9, 11))
+        original_weights = weights.copy()
+        masks = []
+        for region in ((slice(2, 7), slice(3, 8)),
+                       (slice(0, 5), slice(0, 5))):
+            masked = np.zeros((9, 11), dtype=bool)
+            masked[region] = True
+            masks.append(masked)
+        one_observation = np.ones((9, 11), dtype=bool)
+        one_observation[-1, -1] = False
+        masks.append(one_observation)
+        for radius in (1, 2):
+            for masked in masks:
+                with self.subTest(radius=radius, count=int(masked.sum())):
+                    interpolation = iterative_interpolation(masked, radius)
+                    expected = weights.reshape(6, -1) @ interpolation
+                    effective = redistribute_masked_weights(weights, masked, radius)
+                    np.testing.assert_allclose(effective[:, ~masked], expected, atol=8e-14)
+                    np.testing.assert_array_equal(effective[:, masked], 0.)
+                    np.testing.assert_allclose(effective.sum(axis=(1, 2)),
+                                               weights.sum(axis=(1, 2)), atol=8e-14)
+                    np.testing.assert_array_equal(weights, original_weights)
+            with self.assertRaises(ValueError):
+                redistribute_masked_weights(weights, np.ones((9, 11), dtype=bool), radius)
+
+    def test_iterative_mask_covariance(self):
+        rng = np.random.default_rng(413)
+        local_weights = rng.normal(size=(6, 11, 13))
+        local_mask = np.zeros((11, 13), dtype=bool)
+        local_mask[3:8, 4:9] = True
+        y, x = np.mgrid[:64, :64]
+        clean = 5. + .02*x - .03*y + .001*x*y
+        stamp = clean.copy()
+        stamp[23:28, 22:27] = np.float32(-99999.9)
+        weights = np.zeros((6, 64, 64))
+        weights[:, 20:31, 18:31] = local_weights
+        gain = np.where(x < 25, 2., 3.)
+        plane_cov = np.diag([.02, .00003, .00001])
+        scale, sky = .8, 4.
+        local_pixels = clean[20:31, 18:31][~local_mask]
+        local_gain = gain[20:31, 18:31][~local_mask]
+        design = np.stack((np.ones((64, 64)), x+25, y+25), axis=-1)
+        local_design = design[20:31, 18:31][~local_mask]
+        for radius in (1, 2):
+            with self.subTest(radius=radius):
+                mapping = iterative_interpolation(local_mask, radius)
+                effective = local_weights.reshape(6, -1) @ mapping
+                expected_flux = scale*(effective @ local_pixels)
+                variance = sky**2 + local_pixels/local_gain
+                sensitivity = effective @ local_design
+                expected_cov = ((effective*variance) @ effective.T
+                                + sensitivity @ plane_cov @ sensitivity.T)*scale**2
+                flux, cov = measure_stamp(stamp, weights, sky, gain, plane_cov, scale, radius)
+                np.testing.assert_allclose(flux, expected_flux, atol=2e-12)
+                np.testing.assert_allclose(cov, expected_cov, rtol=2e-13, atol=2e-10)
+
     # ==========================================
     # Function: Check the sign, origin, boundaries and adjoint of asymmetric H
     # Method: Compare isolated source positions to explicit point responses,

@@ -136,6 +136,27 @@ class POFKPixelsTest(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             worker.compress(self.stamps, self.info, self.psf, self.out)
 
+    def test_iterative_mask_and_empty_stamp(self):
+        self.write_point_sources()
+        with fits.open(self.stamps, mode="update") as images:
+            # Its centre initially has no usable 3x3 or 5x5 neighbor.
+            images[3].data[13:20, 13:20] = np.float32(-99999.9)
+            images[3].header["NFILL"] = 49
+        for radius in (1, 2):
+            with self.subTest(radius=radius):
+                worker.compress(self.stamps, self.info, self.psf, self.out, radius)
+                packets = np.loadtxt(self.out)
+                np.testing.assert_equal(packets[:, 0], [0, 4, 8])
+                self.assertTrue(np.isfinite(packets[2, 1:]).all())
+                np.testing.assert_allclose(packets[2, 2:8], 100.)
+        with fits.open(self.stamps, mode="update") as images:
+            images[3].data[:] = np.float32(-99999.9)
+            images[3].header["NFILL"] = 4096
+        worker.compress(self.stamps, self.info, self.psf, self.out)
+        packets = np.loadtxt(self.out)
+        self.assertEqual(packets[2, 0], 4 | 8)
+        self.assertTrue(np.isnan(packets[2, 1:]).all())
+
     # ==========================================
     # Function: Verify gain calibration carried by current stamp headers
     # Method: Test common and section-dependent amplifiers in FITS coordinates.

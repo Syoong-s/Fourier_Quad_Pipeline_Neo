@@ -262,6 +262,7 @@ expo_list = /data/work/expo_rband.list
 
 [lensing]
 process_stage = 19
+pofk_mask_radius = 1            # 1: 3x3 (default); 2: 5x5
 ext_cat = 0
 ```
 
@@ -275,25 +276,40 @@ Run `mpirun -np 4 ./Fourier_Quad_Pipe --config pofk.ini` from `cpp_Standard`. Ev
 
 With prior Stage 1 and astrometry products available, `process_stage = 7315` runs Stages 3, 4, 5 and 8 together. Stage 3 selection follows the configured catalogue mode. Stage 8 can read its products in either mode and uses only the chip names from the exposure list. Stage 8 pairs catalogue rows with image extensions in Stage 3 publication order. Stage 5 writes the real PSF at the end of the per-exposure routine after completing the selected local or hybrid power fit. Different positions, including their pixel phases, can yield different PSF kernels.
 
-Stage 8 detects masks directly from stamp values `< -99999.0`, before gain or flux-unit conversion. It does not use `NFILL` to locate masks or decide whether a stamp is masked. For each masked pixel and each of the six kernels, its **original** kernel weight is divided equally among the **originally valid** pixels in the surrounding 3×3 neighborhood, including diagonals and clipped to the 64×64 stamp. The masked pixel's effective weight is zero. Contributions from several masks accumulate on the valid pixels; redistributed weights are never redistributed again. The neighborhood is never enlarged. If any masked pixel has no originally valid neighbor in that 3×3 area, the source receives measurement-failure bit 64.
+Stage 8 detects masks directly from stamp values `< -99999.0`, before gain or flux-unit conversion. It does not use `NFILL` to locate masks or decide whether a stamp is masked. `[lensing].pofk_mask_radius` selects a fixed square neighborhood: `1` means 3×3 and is the default; `2` means 5×5. Other values are rejected. The C++ driver passes this setting to the Python worker as `--mask-radius`. Neighborhoods include diagonals, exclude the pixel itself and are clipped to the existing 64×64 stamp.
+
+Weight redistribution follows two passes:
+
+1. **Build interpolation layers.** Begin with the originally valid pixels. In each synchronous round, every remaining masked pixel with at least one available neighbor is assigned the mean of its available neighbors conceptually, and their dependency is recorded. Available neighbors are originally valid pixels or pixels assigned in earlier rounds. Pixels assigned in the current round become available only in the next round, so the result does not depend on the order of pixels within a round. Repeat until all masked pixels have been assigned.
+2. **Propagate weights back to measured pixels.** Start from the six original kernels and traverse those layers in reverse order. Divide each interpolated pixel's **current accumulated** six weights equally among the neighbors recorded for that pixel, then set its effective weights to zero. Weights received from later layers continue through earlier layers. The final effective weights are supported only on originally valid pixels.
+
+An initially empty local neighborhood no longer causes measurement-failure bit 64. For a finite stamp with at least one originally valid pixel, the layers can reach every masked pixel on the connected 64×64 grid. In particular, a fully masked 5×5 block surrounded by valid pixels is handled over successive rounds. The local radius remains fixed, but a chain of dependencies can carry influence across a larger masked region. Dependencies exist only in memory: no extra FITS headers, image extensions, mask files or interpolation records are written. If the entire stamp is masked, there is no measured pixel to use; Stage 8 sets invalid-input bit 4 together with mask bit 8 and does not fabricate a zero-flux measurement.
 
 The six fluxes and all 21 covariance entries use the resulting effective weights on valid pixels. Sentinel values are excluded from both flux and pixel-noise calculations. The fitted sky-plane covariance is propagated with the same effective weights and the coordinates of those valid pixels, so reused pixels contribute their combined weight to the covariance. The C++ total-flux inference and its frozen calibration coefficients are unchanged.
 
-This is algebraically equivalent to local-mean interpolation of the missing pixels. It preserves each kernel's weight sum when all masks have valid neighbors, but assumes that the neighbor mean approximates the missing surface brightness; it does not guarantee the original response or total flux for arbitrary masked structure. The covariance propagates measurement noise, not interpolation bias. Stage 3 can expand masks by two pixels: a complete 5×5 masked block has interior pixels with no valid 3×3 neighbors and therefore triggers the same measurement-failure rule.
+For a fixed mask, this is algebraically equivalent to the layered local-mean interpolation above. It preserves each kernel's weight sum when at least one originally valid pixel remains, but assumes that the interpolated mean approximates the missing surface brightness; it does not guarantee the original response or total flux for arbitrary masked structure. The covariance propagates measurement noise, not interpolation bias. The default 3×3 neighborhood keeps each averaging step more local, which can better preserve detail and limit curvature bias. The optional 5×5 neighborhood offers more potential initial neighbors and can require fewer rounds, at the cost of more work per round and averaging over a larger area. Neither radius is universally more accurate or faster.
 
-Stage 8 writes each CCD catalogue to `<dataset-root>/stamps/cat_photometry/<exposure>/<chip-prefix>_photometry.cat`. The 33 columns are quality flags, six signed fluxes, 21 lower-triangular covariance entries and `flux error lo68 hi68 mag`. Position and source ID come from the corresponding source-info row. Common flux units have zeropoint 22.5. Every unavailable numeric measurement in this final catalogue is written as the literal `-99999.9`. A measured nonpositive flux retains its signed value and has `mag = -99999.9`. An unflagged measurement has `flags = 0`. Bits 8 (stamp contains masked pixels) and 16 (PSF evaluated outside the calibration-star footprint) are informational and can be combined. Bits 4 (invalid source or stamp), 32 (unavailable calibration) and 64 (measurement or inference failure, including a mask with no valid 3×3 neighbor) invalidate total flux. To select successful total fluxes including flagged-but-measured targets, require `(flags & 100) == 0`. For magnitudes also require positive flux.
+Stage 8 writes each CCD catalogue to `<dataset-root>/stamps/cat_photometry/<exposure>/<chip-prefix>_photometry.cat`. The 33 columns are quality flags, six signed fluxes, 21 lower-triangular covariance entries and `flux error lo68 hi68 mag`. Position and source ID come from the corresponding source-info row. Common flux units have zeropoint 22.5. Every unavailable numeric measurement in this final catalogue is written as the literal `-99999.9`. A measured nonpositive flux retains its signed value and has `mag = -99999.9`. An unflagged measurement has `flags = 0`. Bits 8 (stamp contains masked pixels) and 16 (PSF evaluated outside the calibration-star footprint) are informational and can be combined. Bits 4 (invalid source or stamp, including an entirely masked stamp), 32 (unavailable calibration) and 64 (measurement or inference failure) invalidate total flux. Non-finite pixel values and other measurement failures retain the existing failure handling. To select successful total fluxes including flagged-but-measured targets, require `(flags & 100) == 0`. For magnitudes also require positive flux.
 
 The native build needs Python 3 with NumPy, SciPy, and Astropy for the pixel worker. `FQ_POFK_PYTHON` selects the interpreter (default `python3`); `FQ_POFK_WORKER` overrides the packaged `src/process_main/pofk/worker.py` path relative to the executable. The Docker and Apptainer launchers mount the same source tree, and newly built images include these Python dependencies.
 
-### Updating reductions that used random-filled photometry stamps
+### Updating POFK mask redistribution
 
 After replacing the source files, run `make clean` and then rebuild the executable in `cpp_Standard` with `make -j4` and your usual compiler/library options. Deploy the accompanying Python worker files as well; if `FQ_POFK_WORKER` points elsewhere, update that copy too.
 
-Old `_photometry.fits` files contain random noise at masked locations. Their `NFILL` counts cannot recover those locations, so **regenerate Stage 3 and then rerun Stage 8**. Running only Stage 8 on those old files does not apply the new mask treatment. Keep the original exposure list, `ext_cat` mode and other reduction settings. With existing Stage 1/2 products and the corresponding Stage 5 PSF tables, the smallest main-stage selection is:
+Keep the original exposure list, `ext_cat` mode and other reduction settings. The stages to rerun depend on how the existing `_photometry.fits` files store masked pixels:
+
+| Existing Stage 3 photometry product | Main-stage selection | Required action |
+|---|---|---|
+| Masked pixels already stored as `-99999.9` | `19` | Rerun Stage 8 with the updated worker and corresponding Stage 5 PSF tables. Stage 3 does not need to run again. |
+| Masked pixels replaced with random noise by an older version | `95` (`5 * 19`) | Regenerate Stage 3 and rerun Stage 8, using existing Stage 1/2 products and the corresponding Stage 5 PSF tables. `NFILL` counts cannot recover the overwritten mask locations. |
+
+For existing sentinel-based stamps, use:
 
 ```ini
 [lensing]
-process_stage = 95              # 5 * 19: Stages 3 and 8
+process_stage = 19              # Stage 8 only; use 95 for old random-filled stamps
+pofk_mask_radius = 1            # Default 3x3; set 2 for 5x5
 ```
 
 Use the photometry recipe's main-only phase switches above, then run:
@@ -302,7 +318,9 @@ Use the photometry recipe's main-only phase switches above, then run:
 mpirun -np 4 ./Fourier_Quad_Pipe --config /path/to/pofk.ini
 ```
 
-The mask change itself does not require rebuilding Stage 5. However, Stage 3 also rewrites the source-info table, source/noise stamps, star-candidate products and, in external-catalogue mode, the matched original catalogue. Its source-info table no longer contains columns previously appended by Stage 6. When maintaining the shear reduction as well, rerun the dependent stages together: use `process_stage = 1078282205` for Stages 3–10 with existing Stage 1/2 inputs, or `6469693230` for all ten stages. Run `rearr` and `fd` again if you also need to refresh their derived shear products.
+Once this version has been built and deployed, changing `pofk_mask_radius` only requires an INI update and another Stage 8 run; it does not require recompilation or regenerating Stage 3/5 products.
+
+If migration from random-filled stamps requires Stage 3, that stage also rewrites the source-info table, source/noise stamps, star-candidate products and, in external-catalogue mode, the matched original catalogue. Its source-info table no longer contains columns previously appended by Stage 6. When maintaining the shear reduction as well, rerun the dependent stages together: use `process_stage = 1078282205` for Stages 3–10 with existing Stage 1/2 inputs, or `6469693230` for all ten stages. Run `rearr` and `fd` again if you also need to refresh their derived shear products. These downstream shear reruns are not required for a Stage 8-only update to existing sentinel-based stamps.
 
 Stage 8 publishes the final per-CCD `_photometry.cat` directly. Stage 10 combines shear catalogues and does not read or merge these photometry files; it is not needed solely to publish the updated POFK measurements.
 

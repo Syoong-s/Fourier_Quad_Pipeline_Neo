@@ -21,6 +21,13 @@ mkdir -p "$dir/stamps/cat_photometry/example"
 export FQ_POFK_PYTHON=bash FQ_POFK_WORKER="$dir/worker.sh"
 cat > "$FQ_POFK_WORKER" <<'WORKER'
 test ! -e "${FQ_POFK_WORKER%/*}/stamps/dat_ExpoInfo/example_expo_info.dat" || exit 1
+mask_radius=
+previous=
+for argument in "$@"; do
+    if [ "$previous" = "--mask-radius" ]; then mask_radius=$argument; fi
+    previous=$argument
+done
+test "$mask_radius" = "${FQ_EXPECT_MASK_RADIUS:-1}" || exit 1
 cov='1 0 1 0 0 1 0 0 0 1 0 0 0 0 1 0 0 0 0 0 1'
 {
     echo "0 1 100 100 100 100 100 100 $cov"
@@ -56,6 +63,7 @@ awk '
 # Run Stages 8 and 9 together and check that exposure diagnostics follow photometry.
 mkdir -p "$dir/stamps/dat_StarInfo" "$dir/stamps/dat_ExpoInfo"
 printf 'ccdnum nstar FWHM e1 e2 chi_d\n10 0 0 0 0 0\n' > "$dir/stamps/dat_StarInfo/example_star_info_expo.dat"
-sed 's/^process_stage = 19$/process_stage = 437/' "$dir/main.ini" > "$dir/photometry-and-info.ini"
-./Fourier_Quad_Pipe --config "$dir/photometry-and-info.ini"
+sed -e 's/^process_stage = 19$/process_stage = 437/' \
+    -e '/^ext_cat = 0$/a pofk_mask_radius = 2' "$dir/main.ini" > "$dir/photometry-and-info.ini"
+FQ_EXPECT_MASK_RADIUS=2 ./Fourier_Quad_Pipe --config "$dir/photometry-and-info.ini"
 test -s "$dir/stamps/dat_ExpoInfo/example_expo_info.dat"

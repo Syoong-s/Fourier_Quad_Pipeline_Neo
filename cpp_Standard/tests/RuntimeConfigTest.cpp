@@ -110,6 +110,8 @@ int main(int argc,char* argv[]) {
     auto defaults=makeDefaultRuntimeConfig();
     expect(defaults.lensing.astrometry_use_sip == LensingConfig::ASTROMETRY_use_sip,
            "SIP default originates in the compiled lensing config");
+    expect(defaults.lensing.pofk_mask_radius == LensingConfig::pofk_mask_radius,
+           "POFK mask radius default originates in the compiled lensing config");
     RuntimeConfig placeholder{};
     expect(!validateRuntimeConfig(placeholder,error),
            "a raw value-initialized RuntimeConfig is not a runnable configuration");
@@ -136,10 +138,32 @@ int main(int argc,char* argv[]) {
         expect(applyRuntimeConfigText("[lensing]\npixel_size=0.31\n", "partial.ini", partial,error),error);
         expect(partial.lensing.pixel_size==0.31
                && partial.lensing.process_stage==LensingConfig::PROCESS_stage
+               && partial.lensing.pofk_mask_radius==LensingConfig::pofk_mask_radius
                && partial.lensing.nmax_chip==LensingConfig::DEFAULT_CHIP_COUNT,
                "partial INI overrides one field without resetting others");
     }
     auto c=defaults;
+    {
+        RuntimeConfig photometry=defaults;
+        photometry.process.run_process_main=true;
+        photometry.lensing.process_stage=LensingConfig::POFK_STAGE_PRIME;
+        for (const int radius : {1,2}) {
+            expect(applyRuntimeConfigText("[lensing]\npofk_mask_radius="+std::to_string(radius)+"\n",
+                                          "POFK radius",photometry,error),error);
+            expect(validateRuntimeConfig(photometry,error) && photometry.lensing.pofk_mask_radius==radius,
+                   "POFK accepts the configured 3x3 or 5x5 radius");
+        }
+        for (const int radius : {-1,0,3,5}) {
+            expect(applyRuntimeConfigText("[lensing]\npofk_mask_radius="+std::to_string(radius)+"\n",
+                                          "POFK radius domain",photometry,error),error);
+            expect(!validateRuntimeConfig(photometry,error) && error.find("pofk_mask_radius")!=std::string::npos,
+                   "POFK rejects radii outside one and two");
+        }
+        for (const std::string value : {"", "true", "1.5", "abc", "2147483648"})
+            expect(!applyRuntimeConfigText("[lensing]\npofk_mask_radius="+value+"\n",
+                                           "POFK radius syntax",photometry,error),
+                   "POFK radius requires an in-range integer token");
+    }
     {
         RuntimeConfig photometry=defaults;
         expect(applyRuntimeConfigText("[lensing]\nprocess_stage=6469693230\n",
@@ -255,6 +279,7 @@ int main(int argc,char* argv[]) {
             && c.process.run_process_main==defaults.process.run_process_main
             && c.process.run_process_fd==defaults.process.run_process_fd
             && c.lensing.process_stage==defaults.lensing.process_stage
+            && c.lensing.pofk_mask_radius==defaults.lensing.pofk_mask_radius
             && c.lensing.chipnx==defaults.lensing.chipnx,"generated template preserves compiled science settings");
     }
     c=defaults;
@@ -269,10 +294,14 @@ int main(int argc,char* argv[]) {
            "zero selects the linear Gaia projection");
     expect(applyRuntimeConfigText("[lensing]\nastrometry_use_sip=1\n","SIP on",c,error)
            && validateRuntimeConfig(c,error),"one enables the SIP Gaia projection");
+    expect(applyRuntimeConfigText("[lensing]\npofk_mask_radius=2\n","POFK radius store",c,error)
+           && validateRuntimeConfig(c,error),"five-pixel POFK neighborhood can be frozen");
     expect(RuntimeConfigStore::initialize(c,error),"freeze runtime configuration");
     expect(RuntimeConfigStore::isInitialized(),"store initialized");
     expect(RuntimeConfigStore::get().lensing.astrometry_use_sip==1,
            "the active SIP option reaches science consumers through the frozen store");
+    expect(RuntimeConfigStore::get().lensing.pofk_mask_radius==2,
+           "the active POFK radius reaches the Stage 8 worker through the frozen store");
     expect(!RuntimeConfigStore::initialize(c,error),"store cannot be replaced");
     std::cout<<assertions<<" assertions, "<<failures<<" failures\n";
     return failures?1:0;

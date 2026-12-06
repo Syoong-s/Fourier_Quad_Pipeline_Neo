@@ -31,7 +31,9 @@ def plane_covariance(header):
 
 
 # Project each stamp in source_info order and send its flag, local flux unit and moments.
-def compress(stamps, source_info, psf, output):
+def compress(stamps, source_info, psf, output, mask_radius=1):
+    if mask_radius not in (1, 2):
+        raise ValueError("POFK mask radius must be 1 or 2")
     rows = source_rows(source_info)
     packets = np.full((len(rows), 29), np.nan)
     packets[:, 0] = 0
@@ -60,8 +62,14 @@ def compress(stamps, source_info, psf, output):
             if not head["PFKVALID"] or not np.isfinite(rms) or rms <= 0:
                 packets[index, 0] = flags | 4
                 continue
-            if np.any(hdu.data < MASK_THRESHOLD):
+            masked = hdu.data < MASK_THRESHOLD
+            if np.any(masked):
                 flags |= 8
+            # Local gaps are repaired iteratively. Only an entirely masked
+            # stamp has no observation from which a repair can start.
+            if np.all(masked):
+                packets[index, 0] = flags | 4
+                continue
             packets[index, 0] = flags
             if not calibrated:
                 continue
@@ -71,7 +79,7 @@ def compress(stamps, source_info, psf, output):
                     flags |= 16
                 weights = field.kernels(x, y)
                 moments, cov = measure_stamp(hdu.data, weights, rms, gain[left:left + 64],
-                                             plane_covariance(head), scale)
+                                             plane_covariance(head), scale, mask_radius)
                 packets[index, 1] = scale * rms
                 packets[index, 2:8] = moments
                 packets[index, 8:] = cov[np.tril_indices(6)]
@@ -92,8 +100,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("stamps", "source-info", "psf", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--mask-radius", type=int, choices=(1, 2), default=1,
+                        help="iterative mask neighborhood radius: 1=3x3, 2=5x5 (default: 1)")
     args = parser.parse_args()
-    compress(args.stamps, args.source_info, args.psf, args.output)
+    compress(args.stamps, args.source_info, args.psf, args.output, args.mask_radius)
 
 
 if __name__ == "__main__":

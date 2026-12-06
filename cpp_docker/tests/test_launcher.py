@@ -300,9 +300,19 @@ class LauncherTests(unittest.TestCase):
         p = self.load()
         ini = fq.render_ini(p)
         fq.validate_ini(p, ini)
-        for key in ('run_process_init', 'chipnx', 'pixel_size'):
+        for key in ('run_process_init', 'chipnx', 'pixel_size', 'pofk_mask_radius'):
             with self.subTest(key=key):
                 with self.assertRaises(fq.ConfigError): fq.validate_ini(p, ini.replace('# '+key+' =\n', key+' =\n'))
+
+    def test_pofk_mask_radius(self):
+        p = {'catalogue': fq.sections(), 'paths': {}}
+        for value in ('1', '2'):
+            with self.subTest(value=value):
+                active = fq.validate_ini(p, '[lensing]\npofk_mask_radius = ' + value + '\n')
+                self.assertEqual(active['lensing.pofk_mask_radius'], value)
+        for value in ('', '-1', '0', '3', '5', '1.5', 'true', '2147483648'):
+            with self.subTest(value=value), self.assertRaises(fq.ConfigError):
+                fq.validate_ini(p, '[lensing]\npofk_mask_radius = ' + value + '\n')
 
     def test_catalog_output_permissions_when_enabled(self):
         self.obj['paths']['astrocat.output_directory'] = '/data/input/tiles'

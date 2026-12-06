@@ -525,7 +525,7 @@ def validate_ini(p, content):
     if active.get('lensing.process_stage'):
         n = int(active['lensing.process_stage'])
         require(n % 29 != 0 or n % 23 == 0, 'Stage 10 catalog combination (29) requires Stage 9 exposure diagnostics (23)')
-    for key, values in {'ccd_split':(1,2),'astrometry_trivial':(0,1),'astrometry_cat_type':(1,2),
+    for key, values in {'ccd_split':(1,2),'pofk_mask_radius':(1,2),'astrometry_trivial':(0,1),'astrometry_cat_type':(1,2),
                         'include_flat':(0,1),'include_mask':(0,1,2,3),'ext_cat':(0,1),'ext_psf':(0,1),
                         'deblending':(0,1),'psf_type':(1,2),'psf_ms':(0,1)}.items():
         full = 'lensing.' + key
