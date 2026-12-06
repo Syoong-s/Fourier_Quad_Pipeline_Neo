@@ -44,10 +44,12 @@ bool checkPhotometryStamp(int centerX) {
     weight[(centerY - 18) * chip + centerX - 20] = 0;
     std::vector<float> first(ns * ns), repeat(ns * ns);
     ImageProcessing::StampPlane plane;
-    std::mt19937 rng(1234);
     int nfill = 0;
-    if (!POFKStamps::makeStamp(chip, chip, image, weight, target, rng, first, plane, nfill)
+    if (!POFKStamps::makeStamp(chip, chip, image, weight, target, first, plane, nfill)
         || nfill == 0 || first[(ns / 2 + 3) * ns + ns / 2 + 2] != 70.0f) return false;
+    if (first[(ns / 2 - 18) * ns + ns / 2 - 20] != POFKStamps::maskedPixelValue
+        || std::count(first.begin(), first.end(), POFKStamps::maskedPixelValue) != nfill)
+        return false;
     if (std::abs(plane.coefficients[0] - 100) > 1e-10
         || std::abs(plane.coefficients[1] - 0.25) > 1e-12
         || std::abs(plane.coefficients[2] + 0.125) > 1e-12) return false;
@@ -60,20 +62,19 @@ bool checkPhotometryStamp(int centerX) {
             if (std::abs(covariance(i, j) - plane.covariance[k++]) > 1e-14) return false;
         }
     }
-    rng.seed(1234);
     int next_fill = 0;
-    if (!POFKStamps::makeStamp(chip, chip, image, weight, target, rng, repeat, plane, next_fill)
+    if (!POFKStamps::makeStamp(chip, chip, image, weight, target, repeat, plane, next_fill)
         || repeat != first || next_fill != nfill) return false;
     weight[peak + 1] = 0;
-    if (POFKStamps::makeStamp(chip, chip, image, weight, target, rng, repeat, plane, next_fill))
+    if (POFKStamps::makeStamp(chip, chip, image, weight, target, repeat, plane, next_fill))
         return false;
     weight[peak + 1] = 1;
     // More than 30% of the nominal 3,328 sky pixels is required, including at chip edges.
     for (std::size_t i = 999; i < sky.size(); ++i) weight[sky[i]] = 0;
-    if (!POFKStamps::makeStamp(chip, chip, image, weight, target, rng, repeat, plane, next_fill))
+    if (!POFKStamps::makeStamp(chip, chip, image, weight, target, repeat, plane, next_fill))
         return false;
     weight[sky[998]] = 0;
-    return !POFKStamps::makeStamp(chip, chip, image, weight, target, rng, repeat, plane, next_fill);
+    return !POFKStamps::makeStamp(chip, chip, image, weight, target, repeat, plane, next_fill);
 }
 }
 

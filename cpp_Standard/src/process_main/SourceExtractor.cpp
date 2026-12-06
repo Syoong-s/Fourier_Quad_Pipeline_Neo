@@ -2,7 +2,6 @@
 #include "process_main/POFKStamps.hpp"
 #include "process_main/POFKCalibration.hpp"
 #include <unistd.h>
-#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -1852,15 +1851,16 @@ static std::vector<Target> readTargets(const std::string& filename) {
 // Function: Construct a fixed-center POFK stamp and its sky-plane covariance
 // Method: Fit one plane to usable native pixels in the 112-minus-96 square
 //         ring. Inspect the original 80-pixel Stage 3 footprint for defects
-//         on that flattened image and produce only its central 64 pixels.
+//         on that flattened image and preserve masks as sentinels in its central 64 pixels.
 // ==========================================
 bool makeStamp(int nx, int ny, const std::vector<float>& image, const std::vector<int>& weight,
-               const Target& target, std::mt19937& rng, std::vector<float>& stamp,
+               const Target& target, std::vector<float>& stamp,
                ImageProcessing::StampPlane& plane, int& nfill) {
     constexpr int ns = LensingConfig::ns, nl = LensingConfig::nl;
     constexpr int innerOrigin = (outerSide - nl) / 2;
     constexpr int offset = (nl - ns) / 2;
     static_assert(ns <= nl && nl <= innerSide && innerSide < outerSide);
+    nfill = 0;
     if (!(target.sigma > 0) || !std::isfinite(target.sigma) || !std::isfinite(target.x)
         || !std::isfinite(target.y) || target.x < 1 || target.x > nx
         || target.y < 1 || target.y > ny) return false;
@@ -1902,12 +1902,11 @@ bool makeStamp(int nx, int ny, const std::vector<float>& image, const std::vecto
                                 bx, by, flux, area, peak, half, half_area, flag, radius, peak_x, peak_y);
     if (flag < 0 || peak > LensingConfig::saturation_thresh / target.sigma
         || radius >= LensingConfig::ns_2 - LensingConfig::flag_thresh) return false;
-    std::normal_distribution<double> noise(0.0, target.sigma);
     for (int y = 0; y < ns; ++y) {
         for (int x = 0; x < ns; ++x) {
             const int local = (y + offset) * nl + x + offset;
             if (local_weight[local] == 0) {
-                stamp[y * ns + x] = static_cast<float>(noise(rng));
+                stamp[y * ns + x] = maskedPixelValue;
                 ++nfill;
             } else {
                 stamp[y * ns + x] = pixels[local];
@@ -1958,24 +1957,17 @@ void writeChip(const std::string& root, const std::string& prefix,
         if (!invalid) POFKCalibration::writePrimary(output, science, status);
         checkFits(status, path);
 
-        // FNV-1a over the CCD identity, then seed independently for each target.
-        std::uint32_t chip_seed = 2166136261u;
-        for (unsigned char ch : prefix) chip_seed = (chip_seed ^ ch) * 16777619u;
         for (std::size_t i = 0; i < targets.size(); ++i) {
             const auto& target = targets[i];
-            const auto id = static_cast<std::uint64_t>(target.id);
-            std::seed_seq seed{chip_seed, static_cast<std::uint32_t>(id),
-                               static_cast<std::uint32_t>(id >> 32), static_cast<std::uint32_t>(i)};
-            std::mt19937 rng(seed);
             std::vector<float> stamp(LensingConfig::nsns, std::numeric_limits<float>::quiet_NaN());
             ImageProcessing::StampPlane plane;
             int nfill = 0;
-            int valid = makeStamp(nx, ny, image, weight, target, rng, stamp, plane, nfill);
+            int valid = makeStamp(nx, ny, image, weight, target, stamp, plane, nfill);
             long axes[2]{LensingConfig::ns, LensingConfig::ns};
             fits_create_img(output, FLOAT_IMG, 2, axes, &status);
             fits_write_img(output, TFLOAT, 1, stamp.size(), stamp.data(), &status);
             fits_write_key(output, TINT, "PFKVALID", &valid, "1 = valid photometry stamp", &status);
-            fits_write_key(output, TINT, "NFILL", &nfill, "noise-filled pixels in the 64x64 crop", &status);
+            fits_write_key(output, TINT, "NFILL", &nfill, "masked pixels in the 64x64 crop", &status);
             if (valid) {
                 const char* coeff_keys[] = {"BGA", "BGB", "BGC"};
                 const char* cov_keys[] = {"BGCAA", "BGCAB", "BGCAC", "BGCBB", "BGCBC", "BGCCC"};

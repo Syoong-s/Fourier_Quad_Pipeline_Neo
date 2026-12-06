@@ -90,18 +90,50 @@ SKY_FIT_SIDE = 112
 _STAMP_COORDINATES = np.arange(-32, 32) + SKY_FIT_SIDE // 2 + 1
 _PLANE_DESIGN = np.column_stack((np.ones(4096), np.tile(_STAMP_COORDINATES, 64),
                                 np.repeat(_STAMP_COORDINATES, 64)))
+MASK_THRESHOLD = -99999.0
+
+
+# ==========================================
+# Function: Express 3x3 mean replacement as weights on original valid pixels
+# Method: Share each masked pixel's original weights equally among its valid
+#         neighbors, without modifying cached kernels or cascading replacements.
+# ==========================================
+def redistribute_masked_weights(kernels, masked):
+    """Apply the same local rule to every mask, using only in-stamp neighbors.
+
+    A mask with no original valid 3x3 neighbor cannot be redistributed. Raising
+    ValueError lets the worker retain its existing measurement-failure flag.
+    """
+    if not np.any(masked):
+        return kernels
+    rows, columns = np.nonzero(masked)
+    valid = np.pad(~masked, 1, mode="constant", constant_values=False)
+    neighbors = [(dy, dx, valid[rows+dy+1, columns+dx+1])
+                 for dy in (-1, 0, 1) for dx in (-1, 0, 1) if dy or dx]
+    counts = np.sum([usable for _, _, usable in neighbors], axis=0)
+    if np.any(counts == 0):
+        raise ValueError("Masked photometry pixel has no valid 3x3 neighbor")
+    effective = kernels.copy()
+    effective[:, masked] = 0.
+    shares = kernels[:, rows, columns] / counts
+    for dy, dx, usable in neighbors:
+        # For each fixed offset all destinations are distinct; later offsets
+        # accumulate further contributions on the same original valid pixels.
+        effective[:, rows[usable]+dy, columns[usable]+dx] += shares[:, usable]
+    return effective
 
 
 # ==========================================
 # Function: Compress one already flattened target stamp into six fluxes and C
-# Method: Propagate sky and signed shot-noise variances plus the correlated
-#         uncertainty of the fitted plane in its original one-based frame.
+# Method: Redistribute masked weights, then propagate valid-pixel sky and
+#         signed shot noise plus the correlated uncertainty of the fitted plane.
 # ==========================================
 def measure_stamp(stamp, kernels, sky_rms, gain, plane_cov, scale):
     """Gain is electrons/ADU; the catalog scale converts ADU to flux units.
 
-    The plane term uses full-stamp sensitivity. Stage 3 tags post-subtraction
-    noise replacements; their original per-pixel plane response is unavailable.
+    Stage 3 marks masked pixels with -99999.9 ADU. Detect these before any
+    gain or unit conversion, and use the same effective weights for flux,
+    pixel covariance and the fitted-plane sensitivity.
     """
     stamp, kernels, plane_cov = (np.asarray(v, dtype=float) for v in (stamp, kernels, plane_cov))
     gain = np.broadcast_to(np.asarray(gain, dtype=float), (64, 64))
@@ -110,9 +142,15 @@ def measure_stamp(stamp, kernels, sky_rms, gain, plane_cov, scale):
     if (not np.isfinite(plane_cov).all()
             or np.linalg.eigvalsh(plane_cov)[0] < -1.e-12*np.linalg.norm(plane_cov)):
         raise ValueError("Invalid background-plane covariance")
-    weights = kernels.reshape(6, 4096)
-    flux = weights @ stamp.ravel()
-    variance = np.maximum(.01*sky_rms**2, sky_rms**2 + stamp/gain).ravel()
-    plane_sensitivity = weights @ _PLANE_DESIGN
+    masked = stamp < MASK_THRESHOLD
+    weights = redistribute_masked_weights(kernels.reshape(6, 64, 64), masked).reshape(6, 4096)
+    pixels, pixel_gain, plane_design = stamp.ravel(), gain.ravel(), _PLANE_DESIGN
+    if np.any(masked):
+        valid = ~masked.ravel()
+        weights = weights[:, valid]
+        pixels, pixel_gain, plane_design = pixels[valid], pixel_gain[valid], plane_design[valid]
+    flux = weights @ pixels
+    variance = np.maximum(.01*sky_rms**2, sky_rms**2 + pixels/pixel_gain)
+    plane_sensitivity = weights @ plane_design
     covariance = (weights*variance) @ weights.T + (plane_sensitivity @ plane_cov) @ plane_sensitivity.T
     return scale*flux, scale**2*(covariance+covariance.T)/2.

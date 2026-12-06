@@ -3,7 +3,6 @@
 
 #include "LensingConfig.hpp"
 #include "process_main/ImageProcessing.hpp"
-#include <random>
 #include <string>
 #include <vector>
 
@@ -11,6 +10,7 @@ namespace POFKStamps {
 
 constexpr int outerSide = 112;
 constexpr int innerSide = 96;
+constexpr float maskedPixelValue = -99999.9f;
 
 struct Target {
     long long id{};
@@ -19,7 +19,7 @@ struct Target {
 
 // Implemented in Stage 3 (SourceExtractor.cpp).
 bool makeStamp(int nx, int ny, const std::vector<float>& image, const std::vector<int>& weight,
-               const Target& target, std::mt19937& rng, std::vector<float>& stamp,
+               const Target& target, std::vector<float>& stamp,
                ImageProcessing::StampPlane& plane, int& nfill);
 void writeChip(const std::string& root, const std::string& prefix, const std::string& science,
                int nx, int ny, const std::vector<float>& image, const std::vector<int>& weight,

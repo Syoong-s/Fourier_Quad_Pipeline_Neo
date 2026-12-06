@@ -39,7 +39,7 @@ class POFKPixelsTest(unittest.TestCase):
     # ==========================================
     # Function: Generate a current Stage 3 product set with known point flux
     # Method: Place three point images under a spatially constant ePSF and
-    #         mark the middle stamp invalid and the final stamp noise-filled.
+    #         mark the middle stamp invalid and one final-stamp pixel masked.
     # ==========================================
     def write_point_sources(self):
         header = fits.Header(dict(PFKZP=22.5, GAIN=2.))
@@ -53,6 +53,8 @@ class POFKPixelsTest(unittest.TestCase):
                 data = np.zeros((64, 64), dtype="f4")
                 if valid:
                     data[32, 32] = 100.
+                    if index == 2:
+                        data[16, 16] = -99999.9
                     for key in ("BGA", "BGB", "BGC", *worker.PLANE_COV_KEYS):
                         head[key] = 0.
                 else:

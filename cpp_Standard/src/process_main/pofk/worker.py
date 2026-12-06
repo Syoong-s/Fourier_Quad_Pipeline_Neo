@@ -12,7 +12,7 @@ import numpy as np
 from astropy.io import fits
 
 from detector import CalibrationUnavailable, detector_gain
-from empirical import EmpiricalPSF, UnavailablePSF, measure_stamp
+from empirical import EmpiricalPSF, MASK_THRESHOLD, UnavailablePSF, measure_stamp
 
 PLANE_COV_KEYS = ("BGCAA", "BGCAB", "BGCAC", "BGCBB", "BGCBC", "BGCCC")
 
@@ -60,7 +60,7 @@ def compress(stamps, source_info, psf, output):
             if not head["PFKVALID"] or not np.isfinite(rms) or rms <= 0:
                 packets[index, 0] = flags | 4
                 continue
-            if head["NFILL"] > 0:
+            if np.any(hdu.data < MASK_THRESHOLD):
                 flags |= 8
             packets[index, 0] = flags
             if not calibrated:
