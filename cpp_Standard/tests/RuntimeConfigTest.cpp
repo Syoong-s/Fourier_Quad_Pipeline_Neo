@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -108,6 +109,67 @@ int main(int argc,char* argv[]) {
         "--fd-expo-list","--fd-output-dir","--fd-output-base"})
         expect(!scan({"pipeline",option,"value"},path),"removed CLI rejected: "+option);
     auto defaults=makeDefaultRuntimeConfig();
+    expect(defaults.lensing.detection_sigma_type == LensingConfig::DetectionSigmaType,
+           "detection sigma defaults to the compiled setting");
+    {
+        auto detection=defaults;
+        detection.process.run_process_fd=false;
+        detection.process.run_process_main=true;
+        for (int ext : {0,1}) {
+            detection.lensing.ext_cat=ext;
+            for (int type : {1,2}) {
+                const std::string key=ext ? "DetectionSigmaType" : "detection_sigma_type";
+                expect(applyRuntimeConfigText("[lensing]\n"+key+"="+std::to_string(type)+"\n",
+                                              "detection.ini",detection,error),error);
+                expect(validateRuntimeConfig(detection,error) && detection.lensing.detection_sigma_type==type
+                       && detection.lensing.ext_cat==ext, "independent Stage 3 detection selector");
+            }
+        }
+        for (const std::string value : {"", "true", "1.5", "abc", "2147483648"})
+            expect(!applyRuntimeConfigText("[lensing]\ndetection_sigma_type="+value+"\n",
+                                         "bad-detection.ini",detection,error)
+                   && detection.lensing.detection_sigma_type==2, "reject malformed detection values atomically");
+        for (int type : {-1,0,3}) {
+            detection.lensing.detection_sigma_type=type;
+            expect(!validateRuntimeConfig(detection,error) && error.find("detection_sigma_type")!=std::string::npos,
+                   "reject unsupported Stage 3 detection modes");
+        }
+    }
+    expect(defaults.lensing.projected_sigma_tau == LensingConfig::ProjectedSigmaTau,
+           "projection scale defaults to the compiled value");
+    {
+        auto check=defaults;
+        check.process.run_process_fd=false;
+        check.process.run_process_main=true;
+        for (int ext : {0,1}) {
+            check.lensing.ext_cat=ext;
+            for (int type : {1,2}) {
+                check.lensing.detection_sigma_type=type;
+                for (const std::string key : {"projected_sigma_tau","ProjectedSigmaTau"}) {
+                    expect(applyRuntimeConfigText("[lensing]\n"+key+"=1e-2\n","tau.ini",check,error)
+                           && validateRuntimeConfig(check,error)
+                           && check.lensing.projected_sigma_tau==.01 && check.lensing.ext_cat==ext
+                           && check.lensing.detection_sigma_type==type,
+                           "tau is fractional and independent of catalogue and detection modes");
+                    expect(applyRuntimeConfigText("[lensing]\n"+key+"=0\n","tau.ini",check,error)
+                           && validateRuntimeConfig(check,error) && check.lensing.projected_sigma_tau==0.,
+                           "explicit zero turns off projection shrinkage");
+                }
+            }
+        }
+        check.lensing.projected_sigma_tau=.01;
+        for (const std::string value : {"","true","1%","nan","inf","1e309","1e-999"})
+            expect(!applyRuntimeConfigText("[lensing]\nprojected_sigma_tau="+value+"\n","bad.ini",check,error)
+                   && check.lensing.projected_sigma_tau==.01, "invalid projection scale is rejected atomically");
+        expect(applyRuntimeConfigText("[lensing]\nprojected_sigma_tau=-0.01\n","bad.ini",check,error)
+               && !validateRuntimeConfig(check,error) && error.find("projected_sigma_tau")!=std::string::npos,
+               "negative shrinkage scales fail validation");
+        for (double value : {std::numeric_limits<double>::quiet_NaN(),std::numeric_limits<double>::infinity()}) {
+            check.lensing.projected_sigma_tau=value;
+            expect(!validateRuntimeConfig(check,error) && error.find("projected_sigma_tau")!=std::string::npos,
+                   "nonfinite programmatic scales fail validation");
+        }
+    }
     expect(defaults.lensing.astrometry_use_sip == LensingConfig::ASTROMETRY_use_sip,
            "SIP default originates in the compiled lensing config");
     expect(defaults.lensing.pofk_mask_radius == LensingConfig::pofk_mask_radius,
@@ -280,6 +342,7 @@ int main(int argc,char* argv[]) {
             && c.process.run_process_fd==defaults.process.run_process_fd
             && c.lensing.process_stage==defaults.lensing.process_stage
             && c.lensing.pofk_mask_radius==defaults.lensing.pofk_mask_radius
+            && c.lensing.projected_sigma_tau==defaults.lensing.projected_sigma_tau
             && c.lensing.chipnx==defaults.lensing.chipnx,"generated template preserves compiled science settings");
     }
     c=defaults;

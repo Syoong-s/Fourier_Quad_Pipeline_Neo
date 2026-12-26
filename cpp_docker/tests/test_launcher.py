@@ -304,6 +304,39 @@ class LauncherTests(unittest.TestCase):
             with self.subTest(key=key):
                 with self.assertRaises(fq.ConfigError): fq.validate_ini(p, ini.replace('# '+key+' =\n', key+' =\n'))
 
+    # ==========================================
+    # Function: Keep the detection switch in sync with the C++ parser
+    # Method: Accept both spellings and exercise the enum domain.
+    # ==========================================
+    def test_detection_sigma_type(self):
+        p = {'catalogue': fq.sections(), 'paths': {}}
+        for key in ('detection_sigma_type', 'DetectionSigmaType'):
+            for value in ('1', '2'):
+                active = fq.validate_ini(p, '[lensing]\n' + key + ' = ' + value + '\n')
+                self.assertEqual(active['lensing.detection_sigma_type'], value)
+            for value in ('', '-1', '0', '3', '1.5', 'true'):
+                with self.subTest(key=key, value=value), self.assertRaises(fq.ConfigError):
+                    fq.validate_ini(p, '[lensing]\n' + key + ' = ' + value + '\n')
+
+    # ==========================================
+    # Function: Validate the optional projected-check scale
+    # Method: Test both spellings, a true zero, invalid fractions and the separate pixel scale.
+    # ==========================================
+    def test_projected_sigma_tau(self):
+        p = {'catalogue': fq.sections(), 'paths': {}}
+        self.assertIn('# projected_sigma_tau =\n', fq.render_ini(p))
+        for key in ('projected_sigma_tau', 'ProjectedSigmaTau'):
+            for value in ('0', '0.01', '1e-2', '2'):
+                active = fq.validate_ini(p, '[lensing]\n' + key + ' = ' + value + '\n')
+                self.assertEqual(active['lensing.projected_sigma_tau'], value)
+            for value in ('', '-0.01', '1%', 'nan', 'inf', '1e309', '1e-999', 'true'):
+                with self.subTest(key=key, value=value), self.assertRaises(fq.ConfigError):
+                    fq.validate_ini(p, '[lensing]\n' + key + ' = ' + value + '\n')
+        with self.assertRaises(fq.ConfigError):
+            fq.validate_ini(p, '[lensing]\nProjectedSigmaTau=0\nprojected_sigma_tau=0.01\n')
+        with self.assertRaises(fq.ConfigError):
+            fq.validate_ini(p, '[lensing]\npixel_size=0\n')
+
     def test_pofk_mask_radius(self):
         p = {'catalogue': fq.sections(), 'paths': {}}
         for value in ('1', '2'):

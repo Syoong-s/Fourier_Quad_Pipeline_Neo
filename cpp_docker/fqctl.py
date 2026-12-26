@@ -260,7 +260,8 @@ def science_block(p):
         for key, kind, desc in nonpaths:
             hints = {'bool': 'true / false', 'datasets': 'e.g. gband: "c4d_" && "v1"',
                      'columns': 'e.g. 1,2,3', 'tokens': 'comma-separated',
-                     'positive': 'positive integer', 'nonnegative': 'non-negative integer', 'float': 'positive number'}
+                     'positive': 'positive integer', 'nonnegative': 'non-negative integer', 'float': 'positive number',
+                     'nonnegative_float': 'non-negative number'}
             hint = hints.get(kind, kind if '|' in kind else '')
             lines += ['# ' + desc + (' [' + hint + ']' if hint else ''), '# ' + key + ' =']
     return '\n'.join(lines) + '\n'
@@ -467,6 +468,10 @@ def validate_ini(p, content):
             require(section is not None and '=' in clean, 'Expected [section] and key=value')
             key, raw = clean.split('=', 1)
             key = key.strip().lower()
+            if section == 'lensing' and key == 'detectionsigmatype':
+                key = 'detection_sigma_type'
+            if section == 'lensing' and key == 'projectedsigmatau':
+                key = 'projected_sigma_tau'
             require(key in p['catalogue'][section], 'Unknown setting: ' + section + '.' + key)
             full = section + '.' + key
             require(full not in active, 'Duplicate assignment: ' + full)
@@ -481,14 +486,19 @@ def validate_ini(p, content):
                 require(kind != 'nonnegative' or n >= 0, 'Expected a non-negative integer')
                 limit = 2**64-1 if section == 'extcat' else (2**63-1 if key == 'process_stage' else 2**31-1)
                 require(-2**31 <= n <= limit, 'Integer is out of range')
-            elif kind == 'float':
+            elif kind in ('float', 'nonnegative_float'):
                 require(re.fullmatch(r'[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?', value) is not None,
                         'Expected a decimal floating-point number')
                 try:
                     n = float(value)
                 except ValueError:
-                    raise ConfigError('Expected a positive number')
-                require(math.isfinite(n) and n > 0, 'Expected a finite positive number')
+                    raise ConfigError('Expected a decimal floating-point number')
+                if kind == 'nonnegative_float':
+                    require(math.isfinite(n) and n >= 0, 'Expected a finite non-negative number')
+                    if re.search(r'[1-9]', re.split(r'[eE]', value)[0]):
+                        require(n >= sys.float_info.min, 'Floating-point number is too small')
+                else:
+                    require(math.isfinite(n) and n > 0, 'Expected a finite positive number')
             elif '|' in kind:
                 require(value.lower() in kind.split('|'), 'Allowed values: ' + kind)
             elif kind in ('tokens', 'datasets', 'columns'):
@@ -525,7 +535,8 @@ def validate_ini(p, content):
     if active.get('lensing.process_stage'):
         n = int(active['lensing.process_stage'])
         require(n % 29 != 0 or n % 23 == 0, 'Stage 10 catalog combination (29) requires Stage 9 exposure diagnostics (23)')
-    for key, values in {'ccd_split':(1,2),'pofk_mask_radius':(1,2),'astrometry_trivial':(0,1),'astrometry_cat_type':(1,2),
+    for key, values in {'ccd_split':(1,2),'detection_sigma_type':(1,2),'pofk_mask_radius':(1,2),
+                        'astrometry_trivial':(0,1),'astrometry_cat_type':(1,2),
                         'include_flat':(0,1),'include_mask':(0,1,2,3),'ext_cat':(0,1),'ext_psf':(0,1),
                         'deblending':(0,1),'psf_type':(1,2),'psf_ms':(0,1)}.items():
         full = 'lensing.' + key

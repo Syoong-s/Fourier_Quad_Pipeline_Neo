@@ -158,7 +158,7 @@ Edit `config/LensingConfig.hpp`.
 | `CATALOG_COMBINE_STAGE_PRIME` (`int64_t`) | `29` | No | Selects Stage 10 catalog combination. Include Stage 9 in the same run. |
 | `PROCESS_stage` (`int64_t`) | `340510170` | `[lensing].process_stage` | Stage primes `2,3,5,7,11,13,17,23,29` select the default shear stages. Factor `19` adds POFK photometry. All ten give `6469693230`. Stage 10 (`29`) requires Stage 9 (`23`). |
 | `include_FLAT` (`int`) | `0` | `[lensing].include_flat` | `0` off; `1` applies super-flat correction. |
-| `include_Mask` (`int`) | `2` | `[lensing].include_mask` | Mask-input selector `0–3`. Review all active consumers before omitting DQ. |
+| `include_Mask` (`int`) | `2` | `[lensing].include_mask` | `0` skips external masks, `1` uses the flat mask, `2` uses DQ, and `3` combines both. |
 | `include_BGsub` (`int`) | `1` | No | `0` off; `1` subtracts the fitted Science background. |
 | `PreprocsType` (`int`) | `2` | No | `1`: historical F77 background/sigma estimators; `2`: current C++ estimators. |
 | `ext_cat` (`int`) | `1` | `[lensing].ext_cat` | `0` disables external source catalog; `1` enables it. FD requires `1`. |
@@ -169,6 +169,8 @@ Edit `config/LensingConfig.hpp`.
 | `PSF_Ms` (`int`) | `0` | `[lensing].psf_ms` | `0` off; `1` enables PCA/multi-scale PSF reconstruction. |
 
 With SIP enabled, a plain `TAN` header uses the usual projection without a warning. For a valid `TAN-SIP` header, Stage 1 numerically inverts the forward `A` and `B` polynomials to map sky coordinates to pixels. The optional `AP` and `BP` inverse polynomials must appear together and supply an initial estimate for the solver. If the axis types disagree or the SIP metadata are incomplete or invalid, Stage 1 reports the exposure, CCD, image path and reason on `stderr` and uses the existing projection for that image.
+
+**Detector identity.** Keep the physical CCD number in the image filename, DQ file, flat and astrometry table consistent. If the science `CCDNUM` differs from its filename suffix, Stage 1 first looks for the DQ file named by that physical number. A remap requires matching positive integer headers and matching axes. The same-name fallback must also identify that detector in this case. Unambiguous same-suffix calibrations may omit `CCDNUM`. Both stages use the same physical flat. An unresolved mismatch invalidates the calibration. This safeguard does not renumber input lists, output filenames or `.head` rows. Rebuild inconsistent lists and astrometry before a production run.
 
 ## PSF selection (`LensingConfig`)
 
@@ -190,7 +192,7 @@ All entries in this section are compiled settings in `config/LensingConfig.hpp`.
 | `psf_count_locus_min_samples` (`int`) | `30` | No | Positive minimum samples for an integer star-area locus. |
 | `psf_minchi_reference_fraction` (`double`) | `1.0 / 3.0` | No | Exposure top-size reference fraction in `(0,1]`. |
 | `psf_minchi_reference_max_per_chip` (`int`) | `5` | No | Positive per-chip cap on reference stars. |
-| `psf_minchi_sigma_cut` (`double`) | `4.0` | No | Positive minimum-chi rejection sigma multiplier. |
+| `psf_minchi_sigma_cut` (`double`) | `4.0` | No | Multiplier for the reference-pair threshold, including the sparse Type 4 fallback. |
 | `psf_knn_k` (`int`) | `20` | No | Positive number of retained neighbors for KNN grouping. |
 | `psf_group_merge_ratio` (`double`) | `0.30` | No | Nonnegative secondary-group relative-size threshold. |
 | `psf_group_merge_min_gaia` (`int`) | `1` | No | Nonnegative minimum Gaia matches in a merged group. |
@@ -201,15 +203,33 @@ All entries in this section are compiled settings in `config/LensingConfig.hpp`.
 | `psf_adaptive_elbow_search_height_fraction` (`double`) | `0.10` | No | Elbow candidates must lie below this fraction of the smoothed main peak; in `(0,1)`. |
 | `psf_morphology_neighbors` (`int`) | `15` | No | Other candidates used for the Type 4 local median. Use an odd integer of at least 3. |
 | `psf_morphology_sigma_cut` (`double`) | `4.0` | No | Positive multiplier of the robust scatter for each Type 4 morphology cut. |
+| `psf_type4_minchi_sigma` (`double`) | `3.0` | No | Number of lower-side widths above the median nearest-neighbour distance. |
+| `psf_type4_min_training` (`int`) | `12` | No | Minimum independent neighbours for recovery or training stars outside a held-out tile. |
+| `psf_type4_peer_bad_fraction` (`double`) | `0.10` | No | Maximum fraction of incompatible pairs for a fallback voter. |
+| `psf_type4_peer_size` (`double`) | `0.14` | No | Maximum relative deviation of total Fourier power and core area from their respective local medians for recovery. |
+| `psf_type4_peer_e` (`double`) | `0.06` | No | Maximum distance from the local component-wise median Fourier ellipticity vector for recovery. |
+| `psf_type4_size_ratio` (`double`) | `0.75` | No | A source can fail the extent check only if both Fourier size indicators fall below this fraction of both references. |
+| `psf_type4_moment_sigma` (`double`) | `2.0` | No | Positive width in science-image pixels of the Gaussian used to weight Fourier moments. |
+| `psf_type4_moment_ratio` (`double`) | `0.96` | No | Upper limit on the candidate-to-reference ratio of radial Fourier moments for the joint shape veto. Valid range `[0,1]`. Zero disables this veto. |
+| `psf_type4_moment_e` (`double`) | `0.03` | No | Nonnegative lower limit on the distance between weighted Fourier ellipticity vectors for the same veto. |
+| `psf_type4_snr_scale` (`double`) | `2.0` | No | PSF fit weight turnover as a multiple of `SNR_PSF`. Valid range `[0,2]`. Zero restores equal weights. |
 | `psf_press_rejection_enabled` (`bool`) | `false` | No | Enable post-fit PRESS cleanup only after validating its effect on the target data. |
 | `psf_press_sigma_cut` (`double`) | `4.0` | No | Positive standardized PRESS rejection sigma multiplier. |
 | `psf_press_max_removals` (`int`) | `5` | No | Nonnegative maximum PRESS removals per chip. |
 | `psf_loo_min_denom` (`double`) | `1.0e-6` | No | Minimum leave-one-out denominator in `(0,1)`; numerical guard. |
 | `step_psf` (`int`) | `100` | No | Positive spatial PSF star sampling step in pixels. |
 
-After the adaptive pair/fraction cuts (including a missing elbow), Type 4 checks each provisional star against the other candidates on its CCD. For both Fourier ellipticity and the normalized two-dimensional power spectrum, it compares the star with its nearest neighbors in detector pixels and with a robust affine fit to candidates outside its tile in a 3 × 3 CCD grid. Each residual has its own per-CCD threshold, the median plus `psf_morphology_sigma_cut × 1.4826 × MAD`. Stage 5 removes a candidate when both spatial comparisons exceed their thresholds for the same feature. A single excess is flagged for inspection. Insufficient spatial support or an undefined threshold prevents rejection by that comparison. The usual minimum retained count and PRESS step follow the morphology check.
+**Type 4 selection** uses one finite nearest-pair distance per candidate inside the size locus. For at least 30 such values the upper cut is the median plus `psf_type4_minchi_sigma × (median − 15.8655th percentile)`. A missing or zero width falls back to the reference-pair estimator. Types 1–3 keep their existing selection and fitting policies.
 
-The per-CCD diagnostic in `stamps/svg_StarLocus/<chip-prefix>_type4_morphology.svg` maps the four residuals before the minimum-star and PRESS decisions. Hover over a point for its detector coordinates, residual, cut and morphology decision. Amber marks a retained source above one cut, and red marks a rejected source above the plotted cut. A coherent patch of contaminants can influence the local median, so inspect the cross-tile residual panel when a region stands out.
+After the adaptive pair and fraction cuts, Type 4 can recover a rejected star using a fixed set of peers on that CCD. This set must have a majority of initially accepted stars. If that fails, at least three quarters of the input must qualify as fallback voters. Exclude the target itself and require agreement with **every** nearby voter on pair distance, plus the size and ellipticity limits above. Recovered stars never vote on other candidates.
+
+The spatial check compares each provisional star to both its nearest neighbours and a robust affine prediction from outside its tile on a 3 × 3 grid. The four residuals cover Fourier ellipticity and the normalized power spectrum. Each has a per-CCD threshold of median plus `psf_morphology_sigma_cut × 1.4826 × MAD`. Two excesses for the same feature reject the star. An additional extent check compares total normalized Fourier power and area above the `exp(−1)` contour to medians in the neighbourhood and outside the tile. For a disputed size, the local reference can be recomputed once after excluding confirmed shape outliers. An unsupported comparison cannot veto a star. The CCD still needs `nstar_min_local` survivors.
+
+The joint shape check measures signed power inside the disc centred on the true zero-frequency pixel of the comparison window. A Gaussian weight suppresses high-frequency noise. The radial moment is the weighted trace divided by the weighted flux. The ellipticity components are the difference of diagonal moments and twice the cross moment, each divided by the trace. Rejection requires a smaller radial moment ratio **and** a larger ellipticity-vector difference than the respective limits against **both** the local median spectrum and the prediction from outside the tile. Invalid or unavailable references cannot reject a star through this check. An elongated PSF shared by neighbouring stars need not fail. Recalibrate these limits for substantially different pixel scales or seeing.
+
+**Type 4 fitting** uses `w = 1 / (1 + (psf_type4_snr_scale × SNR_PSF / max(SNR, SNR_PSF))²)` in the chip polynomial, mean and leverage calculation. The default weight ratio is bounded by 5. Weights are pulled toward their mean if necessary to keep `(Σw)² / Σw² ≥ nstar_min_local`. Missing or invalid S/N and samples at the minimum use equal weights. This also applies to the chip fit in the hybrid model. PRESS remains optional.
+
+The per-CCD diagnostic in `stamps/svg_StarLocus/<chip-prefix>_type4_morphology.svg` maps the four residuals before the final minimum-star and PRESS decisions. Hover over a point to inspect its coordinates, residual, cut, size ratios and decision. The log records recovered counts and size vetoes.
 
 ## Stamps and detection (`LensingConfig`)
 
@@ -231,8 +251,11 @@ All entries without an INI mapping are in `config/LensingConfig.hpp` and require
 | `nstar_max` (`int`) | `1000` | No | Initial star-vector reservation hint; not a hard star limit. |
 | `src_npara` (`int`) | `12` | No | Stage-6 source-marker metadata field count; keep consumers consistent. |
 | `npd` (`int`) | `33` | No | PU astrometric distortion coefficient count; change only with a coordinated model change. |
+| `DetectionSigmaType` (`int`) | `1` | `[lensing].detection_sigma_type` | Stage 3 detection noise. `1` uses the Stage 1 variance plane. `2` applies a same-amplifier sky correction. Both `ext_cat` modes support either value, independently of `NstampType`. |
+| `ProjectedSigmaTau` (`double`) | `0.0` | `[lensing].projected_sigma_tau` | Fractional scale for the external projection check. Use a finite, nonnegative number. `0` disables shrinkage. `0.01` means 1%. |
 | `source_thresh` (`double`) | `2.0` | No | Positive source-detection S/N threshold. |
 | `core_thresh` (`double`) | `4.0` | No | Positive source-core threshold. |
+| `ext_source_tolerance` (`double`) | `2.0` | No | A footprint containing the pixel of the projected position always satisfies the distance check. Otherwise this limits the distance to the nearest footprint pixel centre. Zero requires membership and disables the aperture supplement. |
 | `n_neighbor` (`int`) | `5` | No | Positive neighbor count for deblending. |
 | `area_max` (`int`) | `ns * ns = 4096` | No | Derived maximum connected source area. |
 | `area_thresh` (`int`) | `6` | No | Positive minimum connected source area in pixels. |
@@ -241,9 +264,34 @@ All entries without an INI mapping are in `config/LensingConfig.hpp` and require
 | `gal_smooth` (`int`) | `0` | `[lensing].gal_smooth` | Nonnegative galaxy-stamp smoothing selector. |
 | `star_smooth` (`int`) | `2` | `[lensing].star_smooth` | Nonnegative star-stamp smoothing selector. |
 
+**Detection noise.** Set `detection_sigma_type = 2` in the INI `[lensing]` section to enable the correction without rebuilding. The alias `DetectionSigmaType` is also accepted. Set it to `1` to use the plane alone. An omitted key uses the compiled default. Other values fail validation.
+
+With mode 2, Stage 3 labels a preliminary set of islands solely to estimate the surrounding sky. Within each amplifier, it measures sky scatter in Stage 1 noise units on 16 × 16 tiles for the default stamp size. Both the 192 × 192 and 128 × 128 windows exclude a central 96 × 96 region. The broad correction uses a slope estimated outside a strip around the target. It requires adequate coverage and a reduction in prediction error when the two sides of the amplifier predict one another. Strong variations in the nearer window have a separate significance test. Insufficient evidence leaves the scale at one.
+
+The dimensionless scale `r` lies between 0.75 and 1.25. Bilinear interpolation stays within the amplifier and excludes at least the central 64 × 64 pixels. The final island search starts from the original bad-pixel mask and compares `normap / r` with the detection thresholds. The science image, the Stage 1 normalized FITS and the fitted noise planes remain unchanged.
+
+* With `ext_cat = 0`, use the mean plane width over the final island times `r` at its peak. Star candidates come from the resulting source catalogue.
+* With `ext_cat = 1`, use the plane width times `r` at the nearest pixel to the projection. The original subpixel position still determines association. Deblending uses the final island mask. Direct PSF candidates use the corrected blind detections, including stars absent from the external tile.
+
+By default, the stamp recheck and the published `source_info` sigma, peak and half-light flux use the same detection width. Candidate S/N and downstream quantities derived from these fields can change. With `ext_psf = 1` the source branch still uses the selected width and the pipeline skips internal PSF candidates. Changing the detector requires rerunning Stage 3 and its consumers. The switch leaves the Stage 5 selection algorithm and the Stage 1 astrometric source list unchanged. See the [selection and PSF tests](MAIN_PROCESS_VALIDATION.md#stage-3-detection-noise).
+
+**External projection check.** Set `projected_sigma_tau = 0.01` in `[lensing]` for a 1% scale. The alias `ProjectedSigmaTau` is also accepted. Omitting the key inherits the compiled value. An explicit `0` disables shrinkage even if the header selects a positive value. This setting has an effect only with `ext_cat = 1`, `detection_sigma_type = 2` and `NstampType = 2` or `3`. It works with either PSF source and either deblending setting.
+
+Let `sigma0` be the fitted plane width at the nearest pixel and `d = r - 1`. For positive `tau`, the projected core, connected pixels, neighbor mask and centered aperture check use `sigma0 * (1 + d * d² / (d² + tau²))`. A ±1% correction at `tau = 0.01` moves these thresholds by ±0.5%. Larger corrections retain a greater fraction. The hard selection thresholds remain in place.
+
+The published `source_info` sigma and the divisor of peak and half-light flux stay at `sigma0 * r`. Membership and summed pixels can change. The setting does not rescale the blank noise or covariance products, change the blind catalogue, or set PSF-star thresholds. Changing the mask or the accepted objects can shift later random draws and thus alter PSF stamps and fitted stars. Rerun Stage 3 and downstream consumers after changing this setting. See the [branch and PSF comparisons](MAIN_PROCESS_VALIDATION.md#stage-3-projected-sigma-shrinkage).
+
+**Detection and association.** Stage 3 labels complete eight-connected islands at `source_thresh`. Islands with at least `area_thresh` pixels are excluded from blank selection even when they fail the core or upper-area cut. Blind detection requires a peak at `core_thresh`. A tied peak nearest the flux centroid wins. After local plane removal, the original peak pixel must still belong to a detected island containing a valid core.
+
+For external targets with `NstampType = 2` or `3`, a masked centre is invalid. The match measures distance from the subpixel projection to the detected footprint, allowing the brightest pixel to be off centre. A detached peak can qualify at up to `min(3, ext_source_tolerance + 1)` pixels when the entire 3.5-pixel-radius aperture is usable. This supplement requires Gaussian-weighted signal of at least five times the nominal noise (width 1.75 pixels) and a weighted centroid within one pixel. Correlated noise changes the significance of this nominal S/N cut. Deblending considers the full redshift range of each connected patch across the input tiles.
+
 ## Background estimation (`LensingConfig`)
 
-Compiled settings in `config/LensingConfig.hpp`; rebuild after editing.
+Row and column tests use clipped sky projections, excluding the protected source footprints. A segment must stand out relative to the global distribution and nearby parallel lines. Weaker segments need a same-sign continuation. For isolated positive excursions from 4 to below 6 robust scale units the program repeats the sky test after omitting the two-pixel rim around protected sources. This extra omission applies only to the test. Narrow bright tracks have a separate count of bright pixels with usable sky on both sides. Both directions are evaluated before updating the mask. Very short faint streaks can escape detection.
+
+With `PreprocsType = 2`, Stage 1 uses the pilot polynomial to clip residuals symmetrically, expands the exclusion over source wings and refits at surviving pixel centroids. This temporary mask stays separate from the science mask. Optional row and column corrections require coverage of more than half the cells, significance above three estimated standard errors and support in an adjacent bin. Broad diffuse emission can enter a sky estimate. Inspect extended targets before enabling the correction on a new instrument.
+
+Stage 1 records nonzero axis corrections as `FQSKYBIN` and `FQSKY` in the normalized FITS header. For each amplifier the serialized coefficients give X then Y bin values in science units. Stage 3 applies the same interpolation with constant ends. Older files missing both keywords retain polynomial-only subtraction. Partial metadata is an error. Regenerate normalized images when changing the fit and keep Stage 1 and Stage 3 executables in sync.
 
 | Parameter (type) | Compiled default | INI override | Meaning and constraints |
 | --- | --- | --- | --- |
@@ -260,18 +308,29 @@ Compiled settings in `config/LensingConfig.hpp`; rebuild after editing.
 | `bg_fit_clip_sigma` (`double`) | `3.0` | No | Positive plane-fit clipping sigma. |
 | `bg_fit_max_iter` (`int`) | `4` | No | Maximum clipping iterations; nonnegative. |
 | `bg_min_fit_factor` (`int`) | `3` | No | Positive minimum sample-to-coefficient factor for a fit. |
+| `bg_refine_sigma` (`double`) | `3.5` | No | Two-sided outlier threshold in robust local sigma units. |
+| `bg_refine_radius` (`int`) | `4` | No | Radius of the temporary sky exclusion in pixels. |
+| `bg_profile_spacing` (`int`) | `64` | No | Minimum refinement bin size in pixels, at least 32 when enabled. Zero uses the ordinary block grid without axis profiles. |
 
 ## Noise products (`LensingConfig`)
 
-Compiled settings in `config/LensingConfig.hpp`. Types 1/2 are real-space stamps transformed downstream; Type 3 is already power.
+Types 1 and 2 produce real-space stamps. Type 3 produces a power spectrum. Set `NstampType` in `config/LensingConfig.hpp` and rebuild. Both blind and external catalogues use the selected method.
+
+**Type 2** uses a physical blank from the same amplifier. In random order it tries up to 16 positions on the second square ring and then 24 on the third ring. With `nl = 80`, the larger of the two coordinate offsets is 160 or 240 pixels.
+
+Stage 1 supplies a smooth noise model per amplifier, `sigma0 = sqrt((a + b*x + c*y)/2)`, using one-based pixel coordinates. The blind catalogue averages this value over the detected island. External targets use the rounded projection. `DetectionSigmaType` controls any extra factor used for detection. Noise construction starts from the uncorrected plane width so that the Type 2 transfer is applied once and the Type 3 covariance quality check keeps its original reference.
+
+Stage 3 measures the scatter of normalized sky around the target and each proposed blank. It builds one grid per CCD using the plane-based island mask. This is the preliminary mask in detection mode 2. Blank placement always uses the final mask. With the default stamp size the tiles are 16 × 16 pixels. The broad window is 192 × 192 with the central 96 × 96 excluded. A nearer window extends to 128 × 128 with the same exclusion. Centres snap to the nearest tile boundary. Both expanded 80 × 80 cutouts are excluded from the width estimates. A calibration on other parts of the amplifier determines how much of the broad variation is predictable. Strong nearby changes can also contribute. Insufficient coverage or weak evidence leaves the corresponding estimate at the Stage 1 value. The geometry derives from `ns` and `nl`. The covariance parameters starting at `noise_region_size` apply to Type 3.
+
+Write the two predicted widths as `sigma_target` and `sigma_blank`. The first gate tests `sigma_blank / sigma_target`. The second tests `1.4826 * MAD(blank) / sigma_blank` after background subtraction. Both intervals are open. Tail and mask cuts still apply. Scale the accepted blank by `sigma_target / sigma_blank` and fill masked pixels in both cutouts with Gaussian draws of width `sigma_target`. The blank's measured MAD and RMS do not set the scale. The correction adjusts amplitude and preserves the chosen blank's fluctuations. It cannot reconstruct a different correlation pattern at the target. See the [Type 2 validation](MAIN_PROCESS_VALIDATION.md#type-2-local-noise-validation).
 
 | Parameter (type) | Compiled default | INI override | Meaning and constraints |
 | --- | --- | --- | --- |
-| `NstampType` (`int`) | `2` | No | `1` deterministic F77 real-space blank stamp, `2` QC/random physical blank stamp, `3` local covariance Fourier power. |
-| `noise_sigma_ratio_min` (`double`) | `0.80` | No | Positive minimum blank-to-source sigma ratio. |
-| `noise_sigma_ratio_max` (`double`) | `1.25` | No | Maximum blank-to-source sigma ratio; greater than minimum. |
-| `noise_mad_ratio_min` (`double`) | `0.70` | No | Positive minimum blank-to-source MAD ratio. |
-| `noise_mad_ratio_max` (`double`) | `1.30` | No | Maximum blank-to-source MAD ratio; greater than minimum. |
+| `NstampType` (`int`) | `2` | No | `1` deterministic F77 real-space blank, `2` randomly sampled physical blank matched to local sky, `3` local covariance Fourier power. |
+| `noise_sigma_ratio_min` (`double`) | `0.80` | No | Lower bound on the predicted local blank-to-target sigma ratio. |
+| `noise_sigma_ratio_max` (`double`) | `1.25` | No | Upper bound on the predicted local blank-to-target sigma ratio. |
+| `noise_mad_ratio_min` (`double`) | `0.70` | No | Lower bound on blank MAD-derived width divided by predicted local blank sigma. |
+| `noise_mad_ratio_max` (`double`) | `1.30` | No | Upper bound on the same ratio. |
 | `noise_tail_sigma` (`double`) | `2.5` | No | Positive tail-count sigma threshold. |
 | `noise_max_tail_fraction` (`double`) | `0.05` | No | Maximum blank-stamp tail fraction, in `[0,1]`. |
 | `noise_max_mask_fraction` (`double`) | `0.02` | No | Maximum masked fraction of a blank stamp, in `[0,1]`. |
@@ -290,7 +349,7 @@ Compiled settings in `config/LensingConfig.hpp`. Types 1/2 are real-space stamps
 
 ## Sigma estimation (`LensingConfig`)
 
-Compiled settings in `config/LensingConfig.hpp`; rebuild after edits. Treat estimator/calibration changes as scientific changes and validate them on representative data.
+The default Stage 1 estimator averages the squared differences on the two diagonals of every usable square and fits the result at its centre. Its expected value for independent pixels of variance `σ²` is `2σ²`. Stage 3 evaluates the stored planes at one-based pixel positions and uses `sqrt(plane / 2)`. The right amplifier includes any extra column. Correlation persisting across the diagonal biases this estimate. Validate the difference lag and clipping calibration on representative images after resampling or changing instruments. See [main-process validation](MAIN_PROCESS_VALIDATION.md) for sample definitions, tests and limitations.
 
 | Parameter (type) | Compiled default | INI override | Meaning and constraints |
 | --- | --- | --- | --- |
@@ -298,7 +357,7 @@ Compiled settings in `config/LensingConfig.hpp`; rebuild after edits. Treat esti
 | `sig_block_max` (`int`) | `sig_blocksize * sig_blocksize = 40000` | No | Derived maximum pixels per block. |
 | `sig_max_blocks` (`int`) | `2048` | No | Positive maximum sampled blocks. |
 | `sig_min_block_pixels` (`int`) | `1000` | No | Minimum valid pixels in one block. |
-| `sig_min_block_triples` (`int`) | `1000` | No | Minimum valid pixel triples per block. |
+| `sig_min_block_triples` (`int`) | `1000` | No | Minimum valid four-corner samples per block. Legacy parameter name. |
 | `sig_min_blocks` (`int`) | `4` | No | Minimum blocks for a plane fit. |
 | `sig_hist_nbin` (`int`) | `256` | No | Positive mode-finding histogram bin count. |
 | `sig_hist_range` (`double`) | `6.0` | No | Positive histogram range in sigma units. |
@@ -306,13 +365,16 @@ Compiled settings in `config/LensingConfig.hpp`; rebuild after edits. Treat esti
 | `sig_min_lower_count` (`int`) | `1000` | No | Minimum lower-side samples. |
 | `sig_lower_quantile` (`double`) | `0.3173105` | No | Lower-side width quantile in `(0,1)`; calibration constant. |
 | `sig_clip_k` (`double`) | `3.0` | No | Positive symmetric clipping sigma multiplier. |
-| `sig_rdil` (`int`) | `2` | No | Positive pixel-sampling stride. |
+| `sig_rdil` (`int`) | `2` | No | Radius of the private noise-fit mask dilation. |
+| `sig_difference_lag` (`int`) | `4` | No | Side length in pixels of the two-diagonal difference sample. The separation on either diagonal is `sqrt(2) × lag`. |
 | `sig_clip_niter` (`int`) | `2` | No | Nonnegative clipping iteration count. |
-| `sig_min_fit_triples` (`int`) | `1000` | No | Minimum triples in the final fit. |
+| `sig_min_fit_triples` (`int`) | `1000` | No | Minimum valid four-corner samples in the final fit. Legacy parameter name. |
 | `sig_min_fit_frac` (`double`) | `0.20` | No | Minimum retained fit fraction, in `(0,1]`. |
-| `sig_median_ratio` (`double`) | `1.2678405` | No | Positive median-to-sigma calibration factor. |
+| `sig_median_ratio` (`double`) | `1.3862943611198906` | No | Median of a chi-squared variable with two degrees of freedom. Divide the block median by this value to estimate variance for independent Gaussian pixels. |
 | `sig_plane_min` (`double`) | `1.0e-8` | No | Positive lower floor for the sigma plane. |
 | `sig_max_plane_ratio` (`double`) | `4.0` | No | Maximum plane variation ratio; at least `1`. |
+| `sig_gradient_max_shrink` (`double`) | `0.10` | No | Maximum fractional adjustment of the slope and of the variance level for a marginally steep plane. |
+| `sig_gradient_block_tolerance` (`double`) | `0.10` | No | Fractional sigma agreement with clipped sky MADs. The adjustment requires 16 or more blocks, at least 90% support and all four quadrants. |
 | `sig_pivot_min` (`double`) | `1.0e-8` | No | Positive numerical pivot floor. |
 | `sig_scale_s1` (`double`) | `0.673475` | No | Stage-1 noise-calibration candidate. |
 | `sig_scale_s2` (`double`) | `1.027786` | No | Stage-2 noise-calibration value. |
@@ -327,7 +389,7 @@ Compiled in `config/LensingConfig.hpp`. These derived schema positions must rema
 | `iid` (`int`) | `1 - 1 = 0` | No | PSF polynomial chi-square; zero-based index, not a selection threshold. |
 | `ipixx` (`int`) | `2 - 1 = 1` | No | Source center x; zero-based index, not a selection threshold. |
 | `ipixy` (`int`) | `3 - 1 = 2` | No | Source center y; zero-based index, not a selection threshold. |
-| `isig` (`int`) | `4 - 1 = 3` | No | Local noise sigma; zero-based index, not a selection threshold. |
+| `isig` (`int`) | `4 - 1 = 3` | No | Stage 3 catalogue noise sigma from the Stage 1 plane. Type 2 keeps its stamp correction separate. |
 | `istar` (`int`) | `5 - 1 = 4` | No | Available PSF-star count; zero-based index, not a selection threshold. |
 | `ipeak` (`int`) | `5 - 1 = 4` | No | Historical peak alias; zero-based index, not a selection threshold. |
 | `i_imax` (`int`) | `6 - 1 = 5` | No | Peak x; zero-based index, not a selection threshold. |

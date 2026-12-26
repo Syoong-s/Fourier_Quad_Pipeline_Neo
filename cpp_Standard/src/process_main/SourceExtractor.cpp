@@ -27,10 +27,10 @@
 #include <string>
 #include <cmath>
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <fstream>
 #include <filesystem>
-#include <sstream>
 #include <iomanip>
 #include <utility>
 #include <system_error>
@@ -138,6 +138,33 @@ namespace SourceExtractor {
     }
 
     // ==========================================
+    // Function: Reconstruct Stage 1 noise in science-pixel units
+    // Method: Evaluate each plane over its own half-open amplifier span.
+    //         The right amplifier owns the last column of an odd-width CCD.
+    // ==========================================
+    bool buildSigmaMap(int nx, int ny, int ccdSplit, const std::vector<double>& coefficients,
+                       std::vector<float>& sigmap) {
+        if ((ccdSplit != 1 && ccdSplit != 2) || nx < ccdSplit || ny < 1
+            || coefficients.size() != static_cast<std::size_t>(3 * ccdSplit)) return false;
+        sigmap.resize(static_cast<std::size_t>(nx) * ny);
+        for (int amp = 0; amp < ccdSplit; ++amp) {
+            const int begin = amp == 0 ? 0 : nx / 2;
+            const int end = amp + 1 == ccdSplit ? nx : nx / 2;
+            const auto* plane = coefficients.data() + 3 * amp;
+            for (int y = 0; y < ny; ++y) {
+                const double row = plane[2] * (y + 1);
+                for (int x = begin; x < end; ++x) {
+                    const double variance = 0.5 * (plane[0] + plane[1] * (x + 1) + row);
+                    const float sigma = static_cast<float>(std::sqrt(variance));
+                    if (!(sigma > 0.0f) || !std::isfinite(sigma)) return false;
+                    sigmap[static_cast<std::size_t>(y) * nx + x] = sigma;
+                }
+            }
+        }
+        return true;
+    }
+
+    // ==========================================
     // Function: Extract sources and photometry products for one exposure
     // Method: Process each chip and propagate I/O failures to all MPI ranks.
     // ==========================================
@@ -189,7 +216,9 @@ namespace SourceExtractor {
         int nx = 0, ny = 0;
         std::vector<float> array;
 
-        if (!FitsIO::readImage(imageFile, nx, ny, array)) {
+        int science_ccd = 0;
+        if (!FitsIO::readImage(imageFile, nx, ny, array,
+                               lensing.include_flat == 1 ? &science_ccd : nullptr)) {
             MPIFailure::abortWorld("read source-extraction image", imageFile);
         }
 
@@ -200,10 +229,11 @@ namespace SourceExtractor {
         std::vector<float> normap;
         std::vector<double> bg_coeffs;
         std::vector<double> sig_coeffs;
+        SkyProfiles sky;
         int norm_nx = 0, norm_ny = 0;
         if (!FitsIO::readNormHDU(filename, norm_nx, norm_ny, normap,
                                   bg_coeffs, sig_coeffs, lensing.ccd_split,
-                                  LensingConfig::nct)) {
+                                  LensingConfig::nct, &sky)) {
             MPIFailure::abortWorld(
                 "read normalized map for source extraction", filename);
         }
@@ -217,19 +247,15 @@ namespace SourceExtractor {
 
         std::vector<float> flat;
         if (lensing.include_flat == 1) {
-            const int cid = UniversalUtils::getChipId(imageFile);
-            std::ostringstream oss;
-            oss << std::setw(2) << std::setfill('0') << cid;
-            const std::string flat_file = lensing.flat_path + "/flat_"
-                                        + oss.str() + "_weight.fits";
             int fnx = 0;
             int fny = 0;
-            if (!FitsIO::readImage(flat_file, fnx, fny, flat)) {
-                MPIFailure::abortWorld("read source-extraction flat", flat_file);
+            if (!FitsIO::readFlatField(lensing.flat_path, UniversalUtils::getChipId(imageFile),
+                                       science_ccd, fnx, fny, flat)) {
+                MPIFailure::abortWorld("read source-extraction flat", imageFile);
             }
             if (fnx != nx || fny != ny) {
                 MPIFailure::abortWorld(
-                    "validate source-extraction flat dimensions", flat_file);
+                    "validate source-extraction flat dimensions", imageFile);
             }
         }
 
@@ -237,57 +263,41 @@ namespace SourceExtractor {
         for (int y = 0; y < ny; ++y) {
             for (int x = 0; x < nx; ++x) {
                 int idx = y * nx + x;
-                if (normap[idx] < -900.0f) {
+                if (!std::isfinite(normap[idx]) || normap[idx] < -900.0f) {
                     weight[idx] = 0;
                 }
                 if (lensing.include_flat == 1) {
-                    if (flat[idx] < 0.5f) {
+                    if (!std::isfinite(flat[idx]) || flat[idx] < 0.5f) {
                         weight[idx] = 0;
                     } else {
                         array[idx] *= flat[idx];
                     }
                 }
+                if (!std::isfinite(array[idx])) {
+                    weight[idx] = 0;
+                    array[idx] = 0.0f;
+                }
             }
         }
+        // Element zero is a status code in the normalized FITS, never a sky sample.
+        weight[0] = 0;
 
         const std::vector<float> photometry_pixels = array;
         if (LensingConfig::include_BGsub == 1) {
             subtractBackground(nx, ny, array, bg_coeffs, lensing.ccd_split,
                                LensingConfig::nct, LensingConfig::ncx);
-        }
-
-        int nxc = nx / 2;
-        double sigabc[2][3] = {{0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}};
-        constexpr int nsig = 3;
-        for (int amp = 0; amp < lensing.ccd_split; ++amp) {
-            for (int coefficient = 0; coefficient < nsig; ++coefficient) {
-                sigabc[amp][coefficient] = sig_coeffs[
-                    static_cast<size_t>(amp) * static_cast<size_t>(nsig)
-                    + static_cast<size_t>(coefficient)];
-            }
-        }
-        std::vector<float> sigmap(nx * ny, 0.0f);
-        if (lensing.ccd_split == 2) {
-            for (int x = 0; x < nxc; ++x) {
-                int ii = x + nxc;
-                for (int y = 0; y < ny; ++y) {
-                    double val1 = sigabc[0][0] + sigabc[0][1] * (x + 1) + sigabc[0][2] * (y + 1);
-                    sigmap[y * nx + x] = std::sqrt(0.5 * val1);
-
-                    double val2 = sigabc[1][0] + sigabc[1][1] * (ii + 1) + sigabc[1][2] * (y + 1);
-                    sigmap[y * nx + ii] = std::sqrt(0.5 * val2);
-                }
-            }
-        } else {
-            for (int x = 0; x < nx; ++x) {
-                for (int y = 0; y < ny; ++y) {
-                    double val = sigabc[0][0] + sigabc[0][1] * (x + 1) + sigabc[0][2] * (y + 1);
-                    sigmap[y * nx + x] = std::sqrt(0.5 * val);
-                }
+            if (!sky.subtract(nx, ny, lensing.ccd_split, array)) {
+                MPIFailure::abortWorld("apply Stage 1 residual sky", filename);
             }
         }
 
-        getExpoCatalog(dirOutput, PREFIX, nx, ny, sigmap, weight, normap, proc_error);
+        StampNoise sigmap;
+        if (!buildSigmaMap(nx, ny, lensing.ccd_split, sig_coeffs, sigmap.plane)) {
+            MPIFailure::abortWorld("validate Stage 1 noise model", filename);
+        }
+
+        getExpoCatalog(dirOutput, PREFIX, nx, ny, lensing.ccd_split, lensing.detection_sigma_type,
+                       sigmap, weight, normap, proc_error);
 
         if (lensing.ext_cat == 0) {
             genSourceCatalog(
@@ -337,8 +347,9 @@ namespace SourceExtractor {
 
     // ==========================================
     // Function: Deblend external-catalog sources by redshift consistency
-    // Method: Read only configured RA, Dec, and ZP fields, mirror F77 missing-file behavior,
-    //         and reject malformed or out-of-range photometric-redshift rows.
+    // Method: Label each matching island once. Accumulate the full-precision
+    //         redshift range before applying the existing tolerance, so the
+    //         first matching catalogue row cannot determine the decision.
     // ==========================================
     void deBlending(const std::vector<std::string>& sortFile, int sortNum, int nx, int ny, std::vector<int>& weight,
                     const double cRPIX[2], const double cD[2][2], const double cRVAL[2],
@@ -349,6 +360,8 @@ namespace SourceExtractor {
         double dec_bound[2] = {0.0, 0.0};
         double dra = 0.0;
         double astrometry_shift_ratio = 0.2;
+        std::vector<std::pair<double, double>> ranges;
+        constexpr int first_label = 3;
 
         Astrometry::getRaDecRangeFine(nx, ny, ra_c, dec_bound, dra, cRPIX, cD, cRVAL, PU, LensingConfig::npd, astrometry_shift_ratio);
 
@@ -379,46 +392,34 @@ namespace SourceExtractor {
                 const double zp = record.zp;
                 if (zp < 0.0 || zp > 5.0) continue;
 
-                double z = zp;
                 if (std::abs(Astrometry::diffra(ra, ra_c)) > dra * 0.5) continue;
                 if (dec < dec_bound[0] || dec > dec_bound[1]) continue;
 
                 double xx = 0.0, yy = 0.0;
                 Astrometry::coordinateTransferPU(ra, dec, xx, yy, -1, cRPIX, cD, cRVAL, PU, LensingConfig::npd);
 
-                int ix = static_cast<int>(xx + 0.5);
-                int iy = static_cast<int>(yy + 0.5);
-
-                int ix_0 = ix - 1;
-                int iy_0 = iy - 1;
-
-                if (ix_0 < 0 || ix_0 >= nx || iy_0 < 0 || iy_0 >= ny) continue;
-
-                int idx = iy_0 * nx + ix_0;
-                int val = weight[idx];
-
-                if (val < 2) {
-                    continue;
-                } else if (val > 2) {
-                    double z1 = 0.001 * (val - 10.0);
-                    if (std::abs(z - z1) > LensingConfig::dz_thresh) {
-                        int old_w = val;
-                        int new_w = 0;
-                        fillPatch(nx, ny, weight, ix_0, iy_0, old_w, new_w);
-                    }
+                if (!(xx >= 0.5 && xx < nx + 0.5 && yy >= 0.5 && yy < ny + 0.5)) continue;
+                const int x = static_cast<int>(xx + 0.5) - 1;
+                const int y = static_cast<int>(yy + 0.5) - 1;
+                const int label = weight[y * nx + x];
+                if (label < 2) continue;
+                if (label == 2) {
+                    const int next = first_label + static_cast<int>(ranges.size());
+                    ranges.emplace_back(zp, zp);
+                    fillPatch(nx, ny, weight, x, y, 2, next);
                 } else {
-                    int old_w = 2;
-                    int new_w = static_cast<int>(z * 1000.0 + 10.0);
-                    fillPatch(nx, ny, weight, ix_0, iy_0, old_w, new_w);
+                    auto& range = ranges.at(label - first_label);
+                    range.first = std::min(range.first, zp);
+                    range.second = std::max(range.second, zp);
                 }
             }
             fin.close();
         }
 
-        for (int i = 0; i < nx * ny; ++i) {
-            if (weight[i] > 2) {
-                weight[i] = 2;
-            }
+        for (int& label : weight) {
+            if (label < first_label) continue;
+            const auto& range = ranges.at(label - first_label);
+            label = range.second > range.first + LensingConfig::dz_thresh ? 0 : 2;
         }
     }
 
@@ -450,150 +451,157 @@ namespace SourceExtractor {
     }
 
     // ==========================================
-    // Function: Build exposure source catalog
-    // Method: Match F77 get_expo_catalog scan and neighbor traversal order.
+    // Function: Label all eight-connected islands eligible for sky exclusion
+    // Method: Share the same growth rule in the pilot and official scan.
+    //         Reset pilot labels when forming the final mask. Only pixels
+    //         close to the threshold need an interpolated width at this step.
     // ==========================================
-    void getExpoCatalog(const std::string& dirOutput, const std::string& prefix, int nx, int ny, const std::vector<float>& sigmap,
+    template<class Visit>
+    static void labelIslands(int nx, int ny, const std::vector<float>& normap,
+                             std::vector<int>& weight, bool pilot, Visit visit,
+                             const LocalBlankNoise* local = nullptr) {
+        std::vector<unsigned char> pending(normap.size());
+        constexpr double threshold = LensingConfig::source_thresh;
+        if (!local) {
+            for (std::size_t i = 0; i < pending.size(); ++i)
+                pending[i] = weight[i] >= 1 && std::isfinite(normap[i]) && normap[i] >= threshold;
+        } else {
+            // Take a conservative one-ULP margin around the possible thresholds.
+            const double delta = LocalBlankNoise::maximum_residual * std::abs(threshold);
+            constexpr float inf = std::numeric_limits<float>::infinity();
+            const float low = std::nextafter(static_cast<float>(threshold - delta), -inf);
+            const float high = std::nextafter(static_cast<float>(threshold + delta), inf);
+            for (int y = 0; y < ny; ++y) {
+                for (int x = 0; x < nx; ++x) {
+                    const int i = y * nx + x;
+                    if (!weight[i]) continue;
+                    weight[i] = 1;
+                    const float v = normap[i];
+                    if (v < low || !std::isfinite(v)) continue;
+                    pending[i] = v >= high || v / local->detectionFactor(x, y) >= threshold;
+                }
+            }
+        }
+        std::vector<int> pixels;
+        const int lines = pilot ? ny : nx;
+        const int length = pilot ? nx : ny;
+        for (int line = 0; line < lines; ++line) {
+            for (int pos = 0; pos < length; ++pos) {
+                const int seed = pilot ? line * nx + pos : pos * nx + line;
+                if (!pending[seed]) continue;
+                pixels.clear();
+                pixels.push_back(seed);
+                pending[seed] = 0;
+                for (std::size_t head = 0; head < pixels.size(); ++head) {
+                    const int cx = pixels[head] % nx, cy = pixels[head] / nx;
+                    for (int xx = std::max(0, cx - 1); xx <= std::min(nx - 1, cx + 1); ++xx) {
+                        for (int yy = std::max(0, cy - 1); yy <= std::min(ny - 1, cy + 1); ++yy) {
+                            const int next = yy * nx + xx;
+                            if (!pending[next]) continue;
+                            pending[next] = 0;
+                            pixels.push_back(next);
+                        }
+                    }
+                }
+                if (pixels.size() < LensingConfig::area_thresh) continue;
+                for (const int i : pixels) weight[i] = 2;
+                if (pixels.size() < LensingConfig::area_max) visit(pixels);
+            }
+        }
+    }
+
+    // ==========================================
+    // Function: Build the detection catalogue and final source exclusion map
+    // Method: Calibrate on a temporary sky mask when requested. Restore the
+    //         Stage 1 mask for the corrected search. Evaluate the corrected
+    //         significance on demand and keep the input pixels untouched.
+    // ==========================================
+    void getExpoCatalog(const std::string& dirOutput, const std::string& prefix,
+                        int nx, int ny, int ccdSplit, int detectionSigmaType, StampNoise& sigmap,
                         std::vector<int>& weight, const std::vector<float>& normap, int& ierror) {
-        if (ierror == 1) return;
-
-        std::vector<int> mark(nx * ny, 0);
-        for (int x = 0; x < nx; ++x) {
-            for (int y = 0; y < ny; ++y) {
-                int idx = y * nx + x;
-                if (!normap.empty() && normap[idx] >= LensingConfig::source_thresh && weight[idx] >= 1) {
-                    mark[idx] = 1;
-                } else {
-                    mark[idx] = 0;
-                }
-            }
+        if (ierror != 0) return;
+        const auto size = static_cast<std::size_t>(nx) * ny;
+        if ((ccdSplit != 1 && ccdSplit != 2) || nx < ccdSplit || ny <= 0
+            || (detectionSigmaType != 1 && detectionSigmaType != 2)
+            || weight.size() != size || normap.size() != size || sigmap.plane.size() != size) {
+            ierror = 1;
+            return;
         }
 
-        std::string catname = OutputLayout::chipPath(
-            dirOutput, "stamps/cat_Orig", prefix, ".cat");
-        MainIO::OutputFile fout(catname);
+        sigmap.local = {};
+        if (detectionSigmaType == 2) {
+            // On entry the only labels are 0 (bad) and 1 (usable).
+            labelIslands(nx, ny, normap, weight, true, [](const std::vector<int>&) {});
+            sigmap.local.build(nx, ny, ccdSplit, normap, weight, true);
+        }
 
+        const auto* local = detectionSigmaType == 2 ? &sigmap.local : nullptr;
+        // ==========================================
+        // Function: Read the significance of a pixel on a detected island
+        // Method: Apply the same interpolated scale as in the threshold test.
+        // ==========================================
+        const auto significance = [&](int i) {
+            return local ? normap[i] / local->detectionFactor(i % nx, i / nx) : normap[i];
+        };
+        MainIO::OutputFile fout(OutputLayout::chipPath(dirOutput, "stamps/cat_Orig", prefix, ".cat"));
         fout << " xp yp total_area half_light_area sig sig_normed_total_flux sig_normed_half_light_flux sig_normed_peak rmax\n";
-
-        for (int x = 0; x < nx; ++x) {
-            for (int y = 0; y < ny; ++y) {
-                int start_idx = y * nx + x;
-                if (mark[start_idx] == 1) {
-                    std::vector<std::pair<int, int>> buffer;
-                    buffer.push_back({x, y});
-                    mark[start_idx] = -1;
-                    
-                    bool toobig = false;
-                    size_t head = 0;
-                    
-                    while (head < buffer.size() && !toobig) {
-                        auto [cx, cy] = buffer[head++];
-                        for (int dx = -1; dx <= 1 && !toobig; ++dx) {
-                            for (int dy = -1; dy <= 1 && !toobig; ++dy) {
-                                if (dx == 0 && dy == 0) continue;
-                                int nx_x = cx + dx;
-                                int ny_y = cy + dy;
-                                if (nx_x >= 0 && nx_x < nx && ny_y >= 0 && ny_y < ny) {
-                                    int n_idx = ny_y * nx + nx_x;
-                                    if (mark[n_idx] == 1) {
-                                        buffer.push_back({nx_x, ny_y});
-                                        mark[n_idx] = -1;
-                                        if (buffer.size() == static_cast<size_t>(LensingConfig::area_max)) {
-                                            toobig = true;
-                                        }
-                                    } else if (mark[n_idx] > 1) {
-                                        toobig = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    
-                    int nb = static_cast<int>(buffer.size());
-                    if (toobig) {
-                        for (const auto& p : buffer) {
-                            int idx = p.second * nx + p.first;
-                            mark[idx] = LensingConfig::area_max;
-                            weight[idx] = 2;
-                        }
-                    } else {
-                        if (nb >= LensingConfig::area_thresh) {
-                            double xc = 0.0;
-                            double yc = 0.0;
-                            double total_flux = 0.0;
-                            double sig = 0.0;
-                            double peak = -100000.0;
-                            double xp = 0.0;
-                            double yp = 0.0;
-                            
-                            for (const auto& p : buffer) {
-                                int idx = p.second * nx + p.first;
-                                mark[idx] = nb;
-                                weight[idx] = 2;
-                                
-                                double ix_1 = p.first + 1;
-                                double iy_1 = p.second + 1;
-                                xc += ix_1 * normap[idx];
-                                yc += iy_1 * normap[idx];
-                                total_flux += normap[idx];
-                                sig += sigmap[idx];
-                                
-                                if (normap[idx] > peak) {
-                                    peak = normap[idx];
-                                    xp = ix_1;
-                                    yp = iy_1;
-                                }
-                            }
-                            
-                            xc /= total_flux;
-                            yc /= total_flux;
-                            int total_area = nb;
-                            sig /= total_area;
-                            
-                            double thresh = peak * 0.5;
-                            double rmax = 0.0;
-                            int half_light_area = 0;
-                            double half_light_flux = 0.0;
-                            
-                            for (const auto& p : buffer) {
-                                int idx = p.second * nx + p.first;
-                                double ix_1 = p.first + 1;
-                                double iy_1 = p.second + 1;
-                                double r2 = (ix_1 - xc) * (ix_1 - xc) + (iy_1 - yc) * (iy_1 - yc);
-                                rmax = std::max(rmax, r2);
-                                
-                                if (normap[idx] >= thresh) {
-                                    half_light_area++;
-                                    half_light_flux += normap[idx];
-                                }
-                            }
-                            
-                            rmax = std::sqrt(rmax);
-                            if (peak >= LensingConfig::core_thresh) {
-                                fout << std::fixed << std::setprecision(10)
-                                     << xp << " " << yp << " " << total_area << " " << half_light_area << " "
-                                     << sig << " " << total_flux << " " << half_light_flux << " " << peak << " " << rmax << "\n";
-                            }
-                        } else {
-                            for (const auto& p : buffer) {
-                                int idx = p.second * nx + p.first;
-                                mark[idx] = nb;
-                            }
-                        }
-                    }
+        // ==========================================
+        // Function: Record one accepted island in detection-sigma units
+        // Method: Break peak ties near the flux centroid. Apply the peak's
+        //         residual correction to the island-averaged Stage 1 plane.
+        // ==========================================
+        labelIslands(nx, ny, normap, weight, false, [&](const std::vector<int>& pixels) {
+            double xc = 0.0, yc = 0.0, total_flux = 0.0, sig = 0.0;
+            float peak = 0.0f;
+            for (const int i : pixels) {
+                const float flux = significance(i);
+                xc += (i % nx + 1.) * flux;
+                yc += (i / nx + 1.) * flux;
+                total_flux += flux;
+                sig += sigmap.plane[i];
+                peak = std::max(peak, flux);
+            }
+            if (peak < LensingConfig::core_thresh) return;
+            xc /= total_flux;
+            yc /= total_flux;
+            sig /= pixels.size();
+            double xp = 0.0, yp = 0.0, rmax = 0.0, half_light_flux = 0.0;
+            double best = std::numeric_limits<double>::infinity();
+            int half_light_area = 0;
+            for (const int i : pixels) {
+                const double xx = i % nx + 1, yy = i / nx + 1;
+                const double r2 = (xx - xc) * (xx - xc) + (yy - yc) * (yy - yc);
+                rmax = std::max(rmax, r2);
+                const float flux = significance(i);
+                if (flux == peak && r2 < best) {
+                    best = r2;
+                    xp = xx;
+                    yp = yy;
+                }
+                if (flux >= peak * 0.5) {
+                    ++half_light_area;
+                    half_light_flux += flux;
                 }
             }
-        }
+            sig *= sigmap.local.detectionFactor(static_cast<int>(xp) - 1, static_cast<int>(yp) - 1);
+            fout << std::fixed << std::setprecision(10)
+                 << xp << " " << yp << " " << pixels.size() << " " << half_light_area << " "
+                 << sig << " " << total_flux << " " << half_light_flux << " " << peak << " "
+                 << std::sqrt(rmax) << "\n";
+        }, local);
         fout.close();
+        if constexpr (LensingConfig::NstampType == 2) {
+            if (detectionSigmaType == 1) sigmap.local.build(nx, ny, ccdSplit, normap, weight);
+        }
     }
 
     // ==========================================
     // Function: Publish detected source stamps and chip source metadata
-    // Method: Consume the temporary detection catalog, use the Stage-1 local-sigma map for noise
+    // Method: Consume the temporary detection catalog, use the chip noise model for blank
     //         candidates, and route all text/FITS products through checked main-process writers.
     // ==========================================
     void genSourceCatalog(const std::string& dirOutput, const std::string& prefix, int nx, int ny, const std::vector<float>& array,
-                          std::vector<int>& weight, const std::vector<float>& sigmap,
+                          std::vector<int>& weight, const StampNoise& sigmap,
                           int& ngal, int& procError) {
         ngal = 0;
 
@@ -625,7 +633,8 @@ namespace SourceExtractor {
                 int imax = 0, jmax = 0;
                 extractSourceAndNoise(
                     flag, source, noise, nx, ny, array, weight, sigmap, xp, yp, sig,
-                    imax, jmax, peak, half_light_flux, half_light_area);
+                    imax, jmax, peak, half_light_flux, half_light_area,
+                    {ImageProcessing::SourceAnchor::BlindPeak});
                 if (flag < 0) continue;
 
                 source_collect.insert(source_collect.end(), source.begin(), source.end());
@@ -674,13 +683,25 @@ namespace SourceExtractor {
     }
 
     // ==========================================
+    // Function: Shrink the fractional sky correction for projected stamp checks
+    // Method: Weight d = factor - 1 by d^2 / (d^2 + tau^2). Using hypot
+    //         keeps the ratio bounded even for very large finite tau.
+    // ==========================================
+    double projectedCheckSigma(double plane, double factor, double tau) {
+        if (tau == 0. || factor == 1.) return plane * factor;
+        const double d = factor - 1.;
+        const double ratio = d / std::hypot(d, tau);
+        return plane * (1. + d * ratio * ratio);
+    }
+
+    // ==========================================
     // Function: Extract source stamps from external catalog positions
     // Method: Read configured RA, Dec, and ZP fields while skipping missing tiles and malformed
     //         rows, then always publish the captured external header with any accepted rows.
     // ==========================================
     void genSourceExtCatalog(const std::string& dirOutput, const std::vector<std::string>& sortFile, int sortNum, const std::string& prefix,
                              int nx, int ny, const std::vector<float>& array, std::vector<int>& weight,
-                             const std::vector<float>& sigmap, const double cRPIX[2], const double cD[2][2],
+                             const StampNoise& sigmap, const double cRPIX[2], const double cD[2][2],
                              const double cRVAL[2], const double PU[2][LensingConfig::npd], int& ngal, int& procError) {
         ngal = 0;
 
@@ -699,6 +720,10 @@ namespace SourceExtractor {
 
         int ig = 0;
         bool header_captured = false;
+        const auto& lensing = RuntimeConfigStore::get().lensing;
+        const bool useLocalCheck = lensing.ext_cat == 1 && lensing.detection_sigma_type == 2
+                                  && LensingConfig::NstampType != 1;
+        const double tau = useLocalCheck ? lensing.projected_sigma_tau : 0.;
 
         if (procError != 1) {
             Astrometry::getRaDecRangeFine(nx, ny, ra_c, dec_bound, dra, cRPIX, cD, cRVAL, PU, LensingConfig::npd, astrometry_shift_ratio);
@@ -741,6 +766,7 @@ namespace SourceExtractor {
                 double xp = xx;
                 double yp = yy;
 
+                if (!std::isfinite(xp) || !std::isfinite(yp)) continue;
                 if (xp - LensingConfig::nl_2 < LensingConfig::chip_margin || xp + LensingConfig::nl_2 > nx - LensingConfig::chip_margin ||
                     yp - LensingConfig::nl_2 < LensingConfig::chip_margin || yp + LensingConfig::nl_2 > ny - LensingConfig::chip_margin) {
                     continue;
@@ -750,7 +776,9 @@ namespace SourceExtractor {
                 int yp_idx = static_cast<int>(yp + 0.5) - 1;
                 if (xp_idx < 0 || xp_idx >= nx || yp_idx < 0 || yp_idx >= ny) continue;
 
-                double sig = sigmap[yp_idx * nx + xp_idx];
+                const double plane = sigmap.plane[yp_idx * nx + xp_idx];
+                const double factor = sigmap.local.detectionFactor(xp_idx, yp_idx);
+                const double sig = plane * factor;
 
                 int flag = 0;
                 std::vector<float> source(LensingConfig::nsns, 0.0f);
@@ -761,7 +789,9 @@ namespace SourceExtractor {
                 int half_light_area = 0;
                 extractSourceAndNoise(
                     flag, source, noise, nx, ny, array, weight, sigmap, xp, yp, sig,
-                    imax, jmax, peak, half_light_flux, half_light_area);
+                    imax, jmax, peak, half_light_flux, half_light_area,
+                    {ImageProcessing::SourceAnchor::Projected, xp - (xp_idx + 1), yp - (yp_idx + 1),
+                     LensingConfig::ext_source_tolerance, tau > 0. ? projectedCheckSigma(plane, factor, tau) : 0.});
                 if (flag < 0) continue;
 
                 source_collect.insert(source_collect.end(), source.begin(), source.end());
@@ -896,132 +926,60 @@ namespace SourceExtractor {
     }
 
     // ==========================================
-    // Function: Select an unbiased local-noise stamp for a detected source
-    // Method: Apply fixed geometry, runtime amplifier, mask, local-sigma, MAD, and positive-tail
-    //         gates; shuffle candidates with the existing rank-local ran1 stream and accept the
-    //         first candidate that passes complete post-flatten quality control.
+    // Function: Draw a physical blank at the target's local noise amplitude
+    // Method: Randomize the same-amplifier candidates. Use sky outside
+    //         both cutouts for amplitude matching. The empirical blank MAD
+    //         remains a quality check and never sets the transfer factor.
     // ==========================================
-    void findNoise(int& flag, std::vector<float>& stamps, int nx, int ny, const std::vector<float>& array,
-                   const std::vector<int>& weight, const std::vector<float>& sigmap,
-                   double xp, double yp, double sourceSig, int& imax, int& jmax) {
-        flag = 0;
-        // The legacy interface carries these outputs, but checkSource owns their final values.
-        (void)imax;
-        (void)jmax;
-
+    double findNoise(std::vector<float>& stamps, int nx, int ny, const std::vector<float>& array,
+                     const std::vector<int>& weight, const StampNoise& sigmap,
+                     double xp, double yp, double sourceSig) {
         const std::size_t expectedSize = static_cast<std::size_t>(nx) * static_cast<std::size_t>(ny);
-        if (nx <= 0 || ny <= 0 || sigmap.size() != expectedSize
-            || !std::isfinite(sourceSig) || sourceSig <= 0.0) {
-            flag = -1;
-            return;
+        if (nx <= 0 || ny <= 0 || sigmap.plane.size() != expectedSize || array.size() != expectedSize
+            || weight.size() != expectedSize || stamps.size() < LensingConfig::nsns
+            || !std::isfinite(sourceSig) || sourceSig <= 0.0
+            || !(xp >= 1 && xp <= nx && yp >= 1 && yp <= ny)) {
+            return 0.;
         }
 
         struct NoiseCandidate {
-            int x0 = 0;
-            int y0 = 0;
-            double sigma = 0.0;
+            int x0, y0;
+            double sigma;
         };
 
-        const int cx_0 = static_cast<int>(xp + 0.5) - 1;
-        const int cy_0 = static_cast<int>(yp + 0.5) - 1;
-        const int x1_0 = cx_0 - LensingConfig::nl_2 - 1;
-        const int y1_0 = cy_0 - LensingConfig::nl_2 - 1;
-        const int nxc = nx / 2;
-        const int ccdSplit = RuntimeConfigStore::get().lensing.ccd_split;
-        const int sourceAmp = (cx_0 < nxc) ? 0 : 1;
-        const int offset_xy = LensingConfig::nl_2 - LensingConfig::ns_2;
+        const int cx = static_cast<int>(xp + 0.5) - 1;
+        const int cy = static_cast<int>(yp + 0.5) - 1;
+        const bool split = RuntimeConfigStore::get().lensing.ccd_split == 2;
+        const int left = split && cx >= nx / 2 ? nx / 2 : 0;
+        const int right = split && cx < nx / 2 ? nx / 2 : nx;
+        const double targetSigma = sigmap.local.adjust(cx, cy, cy, sourceSig);
+        constexpr int side = LensingConfig::nl;
+        constexpr int offset_xy = LensingConfig::nl_2 - LensingConfig::ns_2;
+        constexpr int margin = LensingConfig::chip_edge_margin;
 
-        std::vector<NoiseCandidate> candidates;
-        candidates.reserve(16U);
-
-        constexpr int nsteph = 5;
-        for (int i = 0; i < nsteph; ++i) {
-            for (int j = 0; j < nsteph; ++j) {
-                if (i != 0 && i != nsteph - 1 && j != 0 && j != nsteph - 1) {
-                    continue;
-                }
-
-                const int ix1_0 = x1_0 + LensingConfig::nl * (i - 2);
-                const int iy1_0 = y1_0 + LensingConfig::nl * (j - 2);
-                const int ix2_0 = ix1_0 + LensingConfig::nl - 1;
-                const int iy2_0 = iy1_0 + LensingConfig::nl - 1;
-
-                if (ix1_0 < LensingConfig::chip_edge_margin - 1
-                    || ix2_0 > nx - 1 - LensingConfig::chip_edge_margin
-                    || iy1_0 < LensingConfig::chip_edge_margin - 1
-                    || iy2_0 > ny - 1 - LensingConfig::chip_edge_margin) {
-                    continue;
-                }
-
-                if (ccdSplit == 2) {
-                    int candidateAmp = -1;
-                    if (ix1_0 >= 0 && ix2_0 < nxc) {
-                        candidateAmp = 0;
-                    } else if (ix1_0 >= nxc && ix2_0 < nx) {
-                        candidateAmp = 1;
-                    }
-                    if (candidateAmp < 0 || candidateAmp != sourceAmp) {
-                        continue;
-                    }
-                }
-
-                int nbad = 0;
-                for (int y = iy1_0; y <= iy2_0; ++y) {
-                    for (int x = ix1_0; x <= ix2_0; ++x) {
-                        if (weight[static_cast<std::size_t>(y) * nx + x] == 0) {
-                            ++nbad;
-                        }
-                    }
-                }
-                if (nbad > LensingConfig::nl) {
-                    continue;
-                }
-
-                int nsourceCentral = 0;
-                for (int y = 0; y < LensingConfig::ns; ++y) {
-                    for (int x = 0; x < LensingConfig::ns; ++x) {
-                        const int sourceX = ix1_0 + offset_xy + x;
-                        const int sourceY = iy1_0 + offset_xy + y;
-                        if (weight[static_cast<std::size_t>(sourceY) * nx + sourceX] > 1) {
-                            ++nsourceCentral;
-                        }
-                    }
-                }
-                if (nsourceCentral > 0) {
-                    continue;
-                }
-
-                const int candidateCx = (ix1_0 + ix2_0) / 2;
-                const int candidateCy = (iy1_0 + iy2_0) / 2;
-                const double noiseSig = sigmap[
-                    static_cast<std::size_t>(candidateCy) * nx + candidateCx];
-                if (!std::isfinite(noiseSig) || noiseSig <= 0.0) {
-                    continue;
-                }
-
-                const double sigmaRatio = noiseSig / sourceSig;
-                if (sigmaRatio <= LensingConfig::noise_sigma_ratio_min
-                    || sigmaRatio >= LensingConfig::noise_sigma_ratio_max) {
-                    continue;
-                }
-
-                candidates.push_back({ix1_0, iy1_0, noiseSig});
+        // ==========================================
+        // Function: Screen a blank without ranking its observed fluctuations
+        // Method: Stop at the first central source pixel or excessive masked area.
+        // ==========================================
+        const auto usable = [&](const NoiseCandidate& candidate) {
+            int bad = 0;
+            for (int y = 0; y < side; ++y) {
+                const int* row = weight.data() + (candidate.y0 + y) * nx + candidate.x0;
+                if (y >= offset_xy && y < side - offset_xy
+                    && std::any_of(row + offset_xy, row + side - offset_xy,
+                                   [](int value) { return value > 1; })) return false;
+                bad += static_cast<int>(std::count(row, row + side, 0));
+                if (bad > side) return false;
             }
-        }
+            return true;
+        };
 
-        if (candidates.empty()) {
-            flag = -1;
-            return;
-        }
-
-        for (int i = static_cast<int>(candidates.size()) - 1; i > 0; --i) {
-            const double u = NumericalRecipes::ran1();
-            const int j = static_cast<int>(u * static_cast<double>(i + 1));
-            std::swap(candidates[static_cast<std::size_t>(i)],
-                      candidates[static_cast<std::size_t>(j)]);
-        }
-
-        for (const NoiseCandidate& candidate : candidates) {
+        // ==========================================
+        // Function: Check and extract a candidate that passed geometry cuts
+        // Method: Apply the same plane, MAD, tail and mask gates on both rings.
+        // ==========================================
+        const auto extract = [&](const NoiseCandidate& candidate) {
+            if (!usable(candidate)) return false;
             std::vector<float> stampl(LensingConfig::nl * LensingConfig::nl, 0.0f);
             std::vector<int> weightl(LensingConfig::nl * LensingConfig::nl, 0);
 
@@ -1039,7 +997,7 @@ namespace SourceExtractor {
             ImageProcessing::flattenStamp2D(
                 LensingConfig::ns, LensingConfig::nl, stampl, weightl, candidateFlag);
             if (candidateFlag < 0) {
-                continue;
+                return false;
             }
 
             std::vector<double> validPixels;
@@ -1053,7 +1011,7 @@ namespace SourceExtractor {
                 }
             }
             if (validPixels.empty()) {
-                continue;
+                return false;
             }
 
             const double median = sampleMedian(validPixels);
@@ -1064,13 +1022,13 @@ namespace SourceExtractor {
             }
             const double sigmaMad = 1.4826 * sampleMedian(std::move(deviations));
             if (!std::isfinite(sigmaMad) || sigmaMad <= 0.0) {
-                continue;
+                return false;
             }
 
             const double madRatio = sigmaMad / candidate.sigma;
             if (madRatio <= LensingConfig::noise_mad_ratio_min
                 || madRatio >= LensingConfig::noise_mad_ratio_max) {
-                continue;
+                return false;
             }
 
             int positiveTailCount = 0;
@@ -1083,7 +1041,7 @@ namespace SourceExtractor {
             const double tailFraction = static_cast<double>(positiveTailCount)
                                       / static_cast<double>(validPixels.size());
             if (tailFraction >= LensingConfig::noise_max_tail_fraction) {
-                continue;
+                return false;
             }
 
             ImageProcessing::markNoise(
@@ -1102,43 +1060,74 @@ namespace SourceExtractor {
             const double maskFraction = static_cast<double>(maskedCentral)
                                       / static_cast<double>(LensingConfig::nsns);
             if (maskFraction > LensingConfig::noise_max_mask_fraction) {
-                continue;
+                return false;
             }
 
+            const double amplitude = targetSigma / candidate.sigma;
             std::vector<int> weights(LensingConfig::nsns, 0);
             for (int y = 0; y < LensingConfig::ns; ++y) {
                 for (int x = 0; x < LensingConfig::ns; ++x) {
                     const int outputIndex = y * LensingConfig::ns + x;
                     const int inputIndex = (y + offset_xy) * LensingConfig::nl + x + offset_xy;
-                    stamps[outputIndex] = stampl[inputIndex];
+                    stamps[outputIndex] = static_cast<float>(stampl[inputIndex] * amplitude);
                     weights[outputIndex] = weightl[inputIndex];
                 }
             }
 
             ImageProcessing::decorateStamp(
-                LensingConfig::ns, candidate.sigma, weights, stamps);
-            return;
+                LensingConfig::ns, targetSigma, weights, stamps);
+            return true;
+        };
+
+        // The second ring is a fallback for crowded or partly masked fields.
+        // A candidate is never shared with the target's own expanded stamp.
+        constexpr int last_ring = LocalBlankNoise::last_ring;
+        std::array<NoiseCandidate, 8 * last_ring> candidates;
+        for (int ring = LocalBlankNoise::first_ring; ring <= last_ring; ++ring) {
+            int count = 0;
+            for (int i = -ring; i <= ring; ++i) {
+                for (int j = -ring; j <= ring; ++j) {
+                    if (std::max(std::abs(i), std::abs(j)) != ring) continue;
+                    const int x = cx + i * side, y = cy + j * side;
+                    const int x0 = x - side / 2, y0 = y - side / 2;
+                    if (x0 < std::max(left, margin) || x0 + side > std::min(right, nx - margin)
+                        || y0 < margin || y0 + side > ny - margin) continue;
+                    const double model = sigmap.plane[static_cast<std::size_t>(y) * nx + x];
+                    const double sigma = sigmap.local.adjust(x, y, cy, model);
+                    const double ratio = sigma / targetSigma;
+                    if (!(ratio > LensingConfig::noise_sigma_ratio_min
+                          && ratio < LensingConfig::noise_sigma_ratio_max)) continue;
+                    candidates[count++] = {x0, y0, sigma};
+                }
+            }
+            while (count > 0) {
+                const int selected = static_cast<int>(NumericalRecipes::ran1() * count);
+                if (extract(candidates[selected])) return targetSigma;
+                candidates[selected] = candidates[--count];
+            }
         }
 
-        flag = -1;
+        return 0.;
     }
 
     // ==========================================
     // Function: Extract and validate a source stamp
-    // Method: Mirror F77 check_source defect counting and stamp decoration.
+    // Method: Revalidate blind peaks on their original island. Keep
+    //         forced positions independent of the blind detection catalog.
     // ==========================================
     void checkSource(int& flag, std::vector<float>& stamps, int nx, int ny, const std::vector<float>& array,
                      const std::vector<int>& weight, double xp, double yp, double sig, int& imax, int& jmax,
-                     double& peak, double& half_light_flux, int& half_light_area) {
+                     double& peak, double& half_light_flux, int& half_light_area,
+                     ImageProcessing::SourceAnchor anchor, double fillSigma) {
         flag = 0;
 
         int cx_0 = static_cast<int>(xp + 0.5) - 1;
         int cy_0 = static_cast<int>(yp + 0.5) - 1;
 
-        if (cx_0 - LensingConfig::nl_2 < LensingConfig::chip_edge_margin - 1 ||
-            cx_0 + LensingConfig::nl_2 > nx - LensingConfig::chip_edge_margin - 1 ||
-            cy_0 - LensingConfig::nl_2 < LensingConfig::chip_edge_margin - 1 ||
-            cy_0 + LensingConfig::nl_2 > ny - LensingConfig::chip_edge_margin - 1) {
+        if (cx_0 - LensingConfig::nl_2 < LensingConfig::chip_edge_margin ||
+            cx_0 + LensingConfig::nl_2 > nx - LensingConfig::chip_edge_margin ||
+            cy_0 - LensingConfig::nl_2 < LensingConfig::chip_edge_margin ||
+            cy_0 + LensingConfig::nl_2 > ny - LensingConfig::chip_edge_margin) {
             flag = -1;
             return;
         }
@@ -1171,7 +1160,7 @@ namespace SourceExtractor {
 
         ImageProcessing::markSource(LensingConfig::nl, stampl, weightl, sig, LensingConfig::source_thresh, LensingConfig::core_thresh,
                                     boundx, boundy, total_flux, total_area, peak, half_light_flux, half_light_area, flag,
-                                    radius, xcenter, ycenter);
+                                    radius, xcenter, ycenter, anchor);
 
         if (flag < 0) return;
 
@@ -1234,30 +1223,32 @@ namespace SourceExtractor {
             }
         }
 
-        ImageProcessing::decorateStamp(LensingConfig::ns, sig, weights, stamps);
+        // Only projected thresholds can differ from catalogue S/N. Repairs use the blank model.
+        ImageProcessing::decorateStamp(
+            LensingConfig::ns, fillSigma > 0. ? fillSigma : sig, weights, stamps);
     }
 
     // ==========================================
     // Function: Produce the current QC/random blank-noise and source-stamp pair
-    // Method: Preserve the modern branch's rejection and RNG order by finding
-    //         noise before checking the source.
+    // Method: Use the same local amplitude to fill missing pixels in both
+    //         cutouts. Start blank transfer from the uncorrected plane.
     // ==========================================
     void BlankSrcStamp(
         int& flag, std::vector<float>& sourceStamp, std::vector<float>& noiseStamp,
         int nx, int ny, const std::vector<float>& array,
-        const std::vector<int>& weight, const std::vector<float>& sigmap,
-        double xp, double yp, double sig, int& imax, int& jmax,
-        double& peak, double& half_light_flux, int& half_light_area) {
-        flag = 0;
-        findNoise(flag, noiseStamp, nx, ny, array, weight, sigmap,
-                  xp, yp, sig, imax, jmax);
-        if (flag < 0) {
+        const std::vector<int>& weight, const StampNoise& sigmap,
+        double xp, double yp, SourceSigma sigma, int& imax, int& jmax,
+        double& peak, double& half_light_flux, int& half_light_area,
+        ImageProcessing::SourceAnchor anchor) {
+        const double fillSigma = findNoise(noiseStamp, nx, ny, array, weight, sigmap, xp, yp, sigma.plane);
+        if (!(fillSigma > 0.)) {
+            flag = -1;
             return;
         }
 
         checkSource(flag, sourceStamp, nx, ny, array, weight,
-                    xp, yp, sig, imax, jmax,
-                    peak, half_light_flux, half_light_area);
+                    xp, yp, sigma.detection, imax, jmax,
+                    peak, half_light_flux, half_light_area, anchor, fillSigma);
     }
 
     // ==========================================
@@ -1268,43 +1259,53 @@ namespace SourceExtractor {
     void F77BlankSrcStamp(
         int& flag, std::vector<float>& sourceStamp, std::vector<float>& noiseStamp,
         int nx, int ny, const std::vector<float>& array,
-        const std::vector<int>& weight, double xp, double yp, double sig,
+        const std::vector<int>& weight, double xp, double yp, SourceSigma sigma,
         int& imax, int& jmax, double& peak, double& half_light_flux,
         int& half_light_area) {
         flag = 0;
         findNoiseF77(
             flag, noiseStamp, nx, ny, array, weight,
-            xp, yp, sig, imax, jmax);
+            xp, yp, sigma.plane, imax, jmax);
         if (flag < 0) return;
         checkSource(
             flag, sourceStamp, nx, ny, array, weight,
-            xp, yp, sig, imax, jmax,
-            peak, half_light_flux, half_light_area);
+            xp, yp, sigma.detection, imax, jmax,
+            peak, half_light_flux, half_light_area, {}, sigma.plane);
     }
 
     // ==========================================
     // Function: Dispatch Stage-3 source and noise-product construction
-    // Method: Select F77 blank, QC/random blank, or covariance-power production.
+    // Method: The catalogue supplies the detection width for both projected
+    //         and blind targets. Undo only its interpolated factor to recover
+    //         the original plane (island mean for blind targets) for noise QC.
     // ==========================================
     void extractSourceAndNoise(
         int& flag, std::vector<float>& sourceProduct, std::vector<float>& noiseProduct,
         int nx, int ny, const std::vector<float>& array,
-        const std::vector<int>& weight, const std::vector<float>& sigmap,
+        const std::vector<int>& weight, const StampNoise& sigmap,
         double xp, double yp, double sig, int& imax, int& jmax,
-        double& peak, double& half_light_flux, int& half_light_area) {
+        double& peak, double& half_light_flux, int& half_light_area,
+        ImageProcessing::SourceAnchor anchor) {
+        if (!(xp >= 1. && xp <= nx && yp >= 1. && yp <= ny && sig > 0.) || !std::isfinite(sig)) {
+            flag = -1;
+            return;
+        }
+        const int x = static_cast<int>(xp + .5) - 1;
+        const int y = static_cast<int>(yp + .5) - 1;
+        const SourceSigma sigma{sig, sig / sigmap.local.detectionFactor(x, y)};
         if constexpr (LensingConfig::NstampType == 1) {
             F77BlankSrcStamp(
                 flag, sourceProduct, noiseProduct, nx, ny, array, weight,
-                xp, yp, sig, imax, jmax, peak, half_light_flux,
+                xp, yp, sigma, imax, jmax, peak, half_light_flux,
                 half_light_area);
         } else if constexpr (LensingConfig::NstampType == 2) {
             BlankSrcStamp(
                 flag, sourceProduct, noiseProduct, nx, ny, array, weight, sigmap,
-                xp, yp, sig, imax, jmax, peak, half_light_flux, half_light_area);
+                xp, yp, sigma, imax, jmax, peak, half_light_flux, half_light_area, anchor);
         } else {
             CovarSrcStamp(
                 flag, sourceProduct, noiseProduct, nx, ny, array, weight,
-                xp, yp, sig, imax, jmax, peak, half_light_flux, half_light_area);
+                xp, yp, sigma, imax, jmax, peak, half_light_flux, half_light_area, anchor);
         }
     }
 
@@ -1317,9 +1318,11 @@ namespace SourceExtractor {
     void CovarSrcStamp(
         int& flag, std::vector<float>& sourceStamp, std::vector<float>& noisePower,
         int nx, int ny, const std::vector<float>& array, const std::vector<int>& weight,
-        double xp, double yp, double sig, int& imax, int& jmax,
-        double& peak, double& half_light_flux, int& half_light_area) {
+        double xp, double yp, SourceSigma sigma, int& imax, int& jmax,
+        double& peak, double& half_light_flux, int& half_light_area,
+        ImageProcessing::SourceAnchor anchor) {
         flag = 0;
+        const double sig = sigma.detection;
         const std::size_t chipElements = static_cast<std::size_t>(nx)
                                        * static_cast<std::size_t>(ny);
         if (nx <= 0 || ny <= 0 || array.size() != chipElements
@@ -1418,7 +1421,7 @@ namespace SourceExtractor {
             LensingConfig::source_thresh, LensingConfig::core_thresh,
             boundx, boundy, total_flux, total_area, peak,
             half_light_flux, half_light_area, flag, radius,
-            sourceCenterX, sourceCenterY);
+            sourceCenterX, sourceCenterY, anchor);
         if (flag < 0) {
             return;
         }
@@ -1543,7 +1546,7 @@ namespace SourceExtractor {
             flag = -1;
             return;
         }
-        const double sigmaRatio = std::sqrt(zeroLagCovariance) / sig;
+        const double sigmaRatio = std::sqrt(zeroLagCovariance) / sigma.plane;
         if (!std::isfinite(sigmaRatio)
             || sigmaRatio <= LensingConfig::noise_cov_sigma_ratio_min
             || sigmaRatio >= LensingConfig::noise_cov_sigma_ratio_max) {
@@ -1729,7 +1732,7 @@ namespace SourceExtractor {
     // ==========================================
     void genStarCandidateDirect(const std::string& dirOutput, const std::string& prefix, int nx, int ny, const std::vector<float>& array,
                                 const std::vector<int>& weight,
-                                const std::vector<float>& sigmap,
+                                const StampNoise& sigmap,
                                 int& nstar, int& procError) {
         nstar = 0;
 
@@ -1764,7 +1767,8 @@ namespace SourceExtractor {
                 int imax = 0, jmax = 0;
                 extractSourceAndNoise(
                     flag, source, noise, nx, ny, array, weight, sigmap, xp, yp, sig,
-                    imax, jmax, peak, half_light_flux, half_light_area);
+                    imax, jmax, peak, half_light_flux, half_light_area,
+                    {ImageProcessing::SourceAnchor::BlindPeak});
                 if (flag < 0) continue;
 
                 temp = half_light_area;

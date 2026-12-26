@@ -16,8 +16,8 @@
 #include <string>
 #include <cmath>
 #include <algorithm>
-#include <iomanip>
-#include <sstream>
+#include <array>
+#include <limits>
 
 // Global/extern variables representing exposure filenames list (defined in main.cpp)
 
@@ -62,48 +62,301 @@ namespace PreProcess {
 
         // ==========================================
         // Function: Compute a deterministic median of a finite sample
-        // Method: Sort in ascending order and average the two central values for an even count.
+        // Method: Partition once and average the two central values for an even count.
         // ==========================================
         double medianValue(std::vector<double>& values) {
-            std::sort(values.begin(), values.end());
-            const size_t n = values.size();
-            if ((n & 1U) == 0U) return 0.5 * (values[n / 2 - 1] + values[n / 2]);
-            return values[n / 2];
+            const auto middle = values.begin() + values.size() / 2;
+            std::nth_element(values.begin(), middle, values.end());
+            if (values.size() % 2 != 0) return *middle;
+            return 0.5 * (*middle + *std::max_element(values.begin(), middle));
         }
 
         // ==========================================
-        // Function: Estimate stripe median and width from valid blocks
-        // Method: Preserve the F77 1000-sample robust estimator while drawing only from
-        //         blocks that contain at least one usable pixel.
+        // Function: Place a regular bin edge at the nearest pixel boundary
+        // Method: Round the fractional position once so a remainder does
+        //         not systematically shift sky and noise samples to one side.
         // ==========================================
-        void getStripeSigMed(const std::vector<float>& map,
-                             const std::vector<unsigned char>& valid,
-                             float& sig, float& med) {
+        int binEdge(int i, int length, int bins) {
+            return static_cast<int>((static_cast<long long>(i) * length + bins / 2) / bins);
+        }
+
+        // ==========================================
+        // Function: Re-estimate block sky levels around a preliminary smooth surface
+        // Method: Clip both tails after subtracting a smooth pilot. Grow the
+        //         exclusion across cell boundaries within this amplifier only.
+        //         Evaluate the surface at each surviving pixel centroid. The
+        //         private exclusion never propagates into the science mask.
+        // ==========================================
+        std::vector<Point3D> refineSkyBlocks(
+            int x_start, int x_end, int y_start, int y_end, int nx, int nbx, int nby,
+            const std::vector<float>& image, const std::vector<int>& weight,
+            const std::vector<double>& xs, const std::vector<double>& ys,
+            int nct, int ncx, const std::vector<double>& pilot, double& noise) {
+            const UniversalUtils::PolynomialGridBasis basis(xs, ys, nct, ncx);
+            std::vector<Point3D> points;
+            const int width = x_end - x_start, height = y_end - y_start;
+            constexpr int radius = LensingConfig::bg_refine_radius;
+            std::vector<float> residuals(static_cast<std::size_t>(width) * height);
+            std::vector<unsigned char> excluded(residuals.size());
+            std::vector<double> sample, widths, limits(nbx * nby, -1.);
+            for (int by = 0; by < nby; ++by) {
+                const int y0 = binEdge(by, height, nby), y1 = binEdge(by + 1, height, nby);
+                for (int bx = 0; bx < nbx; ++bx) {
+                    const int x0 = binEdge(bx, width, nbx), x1 = binEdge(bx + 1, width, nbx);
+                    const int area = (x1 - x0) * (y1 - y0);
+                    sample.clear();
+                    for (int y = y0; y < y1; ++y) {
+                        for (int x = x0; x < x1; ++x) {
+                            const int index = (y_start + y) * nx + x_start + x;
+                            const int local = y * width + x;
+                            if (weight[index] <= 0 || !std::isfinite(image[index])) {
+                                excluded[local] = 1;
+                                continue;
+                            }
+                            residuals[local] = static_cast<float>(image[index] - basis.evaluate(x, y, pilot));
+                            sample.push_back(residuals[local]);
+                        }
+                    }
+                    if (sample.size() < LensingConfig::bg_min_block_pixels
+                        || sample.size() < area * LensingConfig::bg_min_valid_frac) continue;
+                    const double center = medianValue(sample);
+                    for (double& value : sample) value = std::abs(value - center);
+                    const double limit = LensingConfig::bg_refine_sigma * 1.4826 * medianValue(sample);
+                    if (!std::isfinite(limit)) continue;
+                    limits[by * nbx + bx] = limit;
+                    for (int y = y0; y < y1; ++y) {
+                        for (int x = x0; x < x1; ++x) {
+                            const int local = y * width + x;
+                            // A neighboring seed can already be in a grown
+                            // mask. It must still grow its own full footprint.
+                            if ((excluded[local] & 1) != 0
+                                || std::abs(residuals[local] - center) <= limit) continue;
+                            for (int yy = std::max(0, y - radius); yy <= std::min(height - 1, y + radius); ++yy) {
+                                for (int xx = std::max(0, x - radius); xx <= std::min(width - 1, x + radius); ++xx) {
+                                    excluded[yy * width + xx] |= 2;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for (int by = 0; by < nby; ++by) {
+                const int y0 = binEdge(by, height, nby), y1 = binEdge(by + 1, height, nby);
+                for (int bx = 0; bx < nbx; ++bx) {
+                    const double limit = limits[by * nbx + bx];
+                    if (limit < 0.) continue;
+                    const int x0 = binEdge(bx, width, nbx), x1 = binEdge(bx + 1, width, nbx);
+                    const int area = (x1 - x0) * (y1 - y0);
+                    int count = 0;
+                    double sx = 0.0, sy = 0.0, sum = 0.0;
+                    for (int y = y0; y < y1; ++y) {
+                        for (int x = x0; x < x1; ++x) {
+                            const int local = y * width + x;
+                            if (excluded[local]) continue;
+                            sx += xs[x];
+                            sy += ys[y];
+                            sum += residuals[local];
+                            ++count;
+                        }
+                    }
+                    if (count < LensingConfig::bg_min_clipped_pixels
+                        || count < area * LensingConfig::bg_min_valid_frac) continue;
+                    const double x = sx / count, y = sy / count;
+                    const double sky = UniversalUtils::funcVal(x, y, nct, ncx, pilot) + sum / count;
+                    if (std::isfinite(sky)) {
+                        points.push_back({x, y, sky});
+                        widths.push_back(limit / LensingConfig::bg_refine_sigma);
+                    }
+                }
+            }
+            noise = widths.empty() ? 0.0 : medianValue(widths);
+            return points;
+        }
+
+        // ==========================================
+        // Function: Measure coherent sky structure beyond the polynomial
+        // Method: Compare source-excluded cell means along each amplifier axis.
+        //         Require a significant median over a majority of cells and a
+        //         confirming neighbour. Omit isolated excursions, severe defects
+        //         and bins with inadequate coverage.
+        // ==========================================
+        void appendSkyProfiles(const std::vector<Point3D>& cells, double noise,
+                               int width, int height, int nct, int ncx,
+                               const std::vector<double>& coeffs, SkyProfiles& profiles) {
+            const int cols = profiles.bins(width), rows = profiles.bins(height);
+            const auto offset = profiles.values.size();
+            profiles.values.resize(offset + cols + rows, 0.0);
+            if (noise <= 0.0 || cols < 6 || rows < 6 || cells.empty()) return;
+            std::vector<std::vector<double>> samples(cols + rows);
+            for (const auto& cell : cells) {
+                const int x = std::clamp(static_cast<int>((cell.x + 1.0) * cols / 2.0), 0, cols - 1);
+                const int y = std::clamp(static_cast<int>((cell.y + 1.0) * rows / 2.0), 0, rows - 1);
+                const double residual = cell.z - UniversalUtils::funcVal(cell.x, cell.y, nct, ncx, coeffs);
+                samples[x].push_back(residual);
+                samples[cols + y].push_back(residual);
+            }
+            // The two axes share an offset. Subtract it only once.
+            std::vector<double> column_levels;
+            for (int i = 0; i < cols; ++i) {
+                if (2 * samples[i].size() > static_cast<std::size_t>(rows)) {
+                    column_levels.push_back(medianValue(samples[i]));
+                }
+            }
+            if (column_levels.size() * 2 <= static_cast<std::size_t>(cols)) return;
+            const double center = medianValue(column_levels);
+            std::vector<double> level(cols + rows, 0.0);
+            for (int i = 0; i < cols + rows; ++i) {
+                auto& sample = samples[i];
+                const auto count = sample.size();
+                const int extent = i < cols ? rows : cols;
+                if (count < 6 || 2 * count <= static_cast<std::size_t>(extent)) continue;
+                const double value = medianValue(sample);
+                for (double& v : sample) v = std::abs(v - value);
+                const double scatter = std::max(1.4826 * medianValue(sample), noise / profiles.spacing);
+                const double error = 1.2533 * scatter / std::sqrt(static_cast<double>(count));
+                const double correction = value - (i < cols ? center : 0.0);
+                if (std::abs(correction) > 3.0 * error && std::abs(correction) < 2.0 * noise) {
+                    level[i] = correction;
+                }
+            }
+            for (int i = 0; i < cols + rows; ++i) {
+                const double previous = i == 0 || i == cols ? 0.0 : level[i - 1];
+                const double next = i + 1 == cols || i + 1 == cols + rows ? 0.0 : level[i + 1];
+                if (std::max(previous * level[i], next * level[i]) > 0.25 * level[i] * level[i]) {
+                    profiles.values[offset + i] = level[i];
+                }
+            }
+        }
+
+        // ==========================================
+        // Function: Partition detector rows and columns symmetrically
+        // Method: Spread the remainder over the full dimension. An odd number
+        //         of pixels needs one central bin containing the middle pixel.
+        // ==========================================
+        std::vector<int> stripeEdges(int length, int target) {
+            int bins = 1 + (length - 1) / target;
+            if (length % 2 && bins % 2 == 0) ++bins;
+            std::vector<int> edges(bins + 1);
+            for (int i = 0; i <= bins / 2; ++i) {
+                edges[i] = binEdge(i, length, bins);
+                edges[bins - i] = length - edges[i];
+            }
+            return edges;
+        }
+
+        // ==========================================
+        // Function: Recognize a narrow bright track within a source mask
+        // Method: Require at least twelve pixels with usable sky on both
+        //         sides and at least twice the square root of the length.
+        // ==========================================
+        bool brightTrack(int count, int length) {
+            return count >= 12 && static_cast<long long>(count) * count >= 4LL * length;
+        }
+
+        // ==========================================
+        // Function: Test whether a line segment stands out across the detector
+        // Method: Compare against parallel segments at offsets 3 through 8
+        //         on both sides. Use the median so an isolated adjacent bad
+        //         row or column cannot shift the reference significantly.
+        // ==========================================
+        float parallelMedian(const std::vector<float>& map, int stride, int i, float fallback) {
+            std::array<float, 12> values{};
+            int count = 0;
+            for (int step = 3; step <= 8; ++step) {
+                for (const int j : {i - step * stride, i + step * stride}) {
+                    if (j >= 0 && j < static_cast<int>(map.size()) && std::isfinite(map[j])) {
+                        values[count++] = map[j];
+                    }
+                }
+            }
+            if (count < 4) return fallback;
+            std::sort(values.begin(), values.begin() + count);
+            return 0.5f * (values[(count - 1) / 2] + values[count / 2]);
+        }
+
+        // ==========================================
+        // Function: Confirm a marginal isolated positive line away from source wings
+        // Method: Recompute the clipped projection on the original sky weights,
+        //         omitting only a two-pixel rim around protected footprints. This
+        //         check is never used for DQ, negative or continuous tracks.
+        // ==========================================
+        bool supportedBySky(int nx, int ny, const std::vector<float>& normap,
+                            const std::vector<int>& weight, int first, int last,
+                            int fixed, bool row, double minimum) {
+            constexpr int rim = 2;
+            double sum = 0.0;
+            int count = 0;
+            for (int i = first; i < last; ++i) {
+                const int x = row ? i : fixed, y = row ? fixed : i;
+                const int index = y * nx + x;
+                if (weight[index] != 1) continue;
+                bool near = false;
+                for (int v = std::max(0, y - rim); !near && v <= std::min(ny - 1, y + rim); ++v) {
+                    for (int u = std::max(0, x - rim); u <= std::min(nx - 1, x + rim); ++u) {
+                        if (weight[v * nx + u] == 2) {
+                            near = true;
+                            break;
+                        }
+                    }
+                }
+                if (near) continue;
+                sum += std::clamp(normap[index], -3.5f, 3.5f);
+                ++count;
+            }
+            return count > 0 && sum >= minimum * std::sqrt(count);
+        }
+
+        // ==========================================
+        // Function: Identify isolated and continuous row or column defects
+        // Method: Require both a global excess and transverse contrast. A
+        //         weaker segment needs a same-sign neighbour on the same
+        //         line. All scores are frozen before any weight is changed.
+        // ==========================================
+        template<class CheckSky>
+        void rejectStripes(const std::vector<float>& map, int stride,
+                           std::vector<unsigned char>& flagged, CheckSky checkSky) {
+            constexpr float isolated = 4.0f;
+            constexpr float minimum = 2.5f;
+            // Two segments with independent sky noise have a sum of width sqrt(2).
+            constexpr float combined = 5.0f * 1.41421356f;
             std::vector<float> values;
             values.reserve(map.size());
-            for (size_t i = 0; i < map.size(); ++i) {
-                if (valid[i] != 0U) values.push_back(map[i]);
+            for (float value : map) {
+                if (std::isfinite(value)) values.push_back(value);
             }
-
-            if (values.empty()) {
-                sig = -1.0f;
-                med = 0.0f;
-                return;
+            const auto n = values.size();
+            std::vector<float> scores(map.size());
+            float minimumSky = 0.0f;
+            if (n > 0) {
+                std::sort(values.begin(), values.end());
+                const float sigma = 0.5f * (values[5 * n / 6] - values[n / 6]);
+                const float median = values[n / 2];
+                if (sigma > 0.0f) {
+                    minimumSky = median + isolated * sigma;
+                    for (int i = 0; i < static_cast<int>(map.size()); ++i) {
+                        const float excess = map[i] - median;
+                        if (!(std::abs(excess) >= minimum * sigma)) continue;
+                        const float local = parallelMedian(map, stride, i, median);
+                        const float contrast = map[i] - local;
+                        if (excess * contrast > 0.0f) {
+                            scores[i] = std::copysign(std::min(std::abs(excess), std::abs(contrast)) / sigma, excess);
+                        }
+                    }
+                }
             }
-
-            constexpr int sample_count = 1000;
-            std::vector<float> samples(sample_count);
-            for (int i = 0; i < sample_count; ++i) {
-                size_t index = static_cast<size_t>(
-                    NumericalRecipes::ran1() * static_cast<double>(values.size()));
-                if (index >= values.size()) index = values.size() - 1;
-                samples[static_cast<size_t>(i)] = values[index];
+            for (std::size_t i = 0; i < map.size(); ++i) {
+                const float z = scores[i];
+                const int k = i % stride;
+                const auto agrees = [z](float other) {
+                    return z * other > 0.0f && std::abs(other) >= minimum &&
+                           std::abs(z + other) >= combined;
+                };
+                if (flagged[i]) continue;
+                const bool paired = std::abs(z) >= minimum &&
+                    ((k > 0 && agrees(scores[i - 1])) || (k + 1 < stride && agrees(scores[i + 1])));
+                flagged[i] = paired || z <= -isolated || z >= 6.0f ||
+                             (z >= isolated && checkSky(static_cast<int>(i), minimumSky));
             }
-
-            std::sort(samples.begin(), samples.end());
-            sig = 0.5f * (samples[5 * sample_count / 6 - 1]
-                          - samples[sample_count / 6 - 1]);
-            med = samples[sample_count / 2 - 1];
         }
 
         // ==========================================
@@ -154,24 +407,14 @@ namespace PreProcess {
         // ==========================================
         bool buildSigPrivateMask(int x_start, int x_end, int y_start, int y_end, int nx,
                                  const std::vector<float>& image, const std::vector<int>& weight,
-                                 double center, double sigma0, bool use_local,
+                                 double center, double sigma0, double sig_scale, bool use_local,
                                  const SigPlane& plane, std::vector<unsigned char>& src,
                                  long& nmask) {
             std::fill(src.begin(), src.end(), static_cast<unsigned char>(0));
-            double plane_center = 1.0;
-            if (use_local) {
-                const double xmid = 0.5 * static_cast<double>(x_start + 1 + x_end);
-                const double ymid = 0.5 * static_cast<double>(y_start + 1 + y_end);
-                plane_center = plane.a + plane.b * xmid + plane.c * ymid;
-                if (!std::isfinite(plane_center) || plane_center <= LensingConfig::sig_plane_min) {
-                    std::cerr << "Error / set_sig invalid local mask plane" << std::endl;
-                    return false;
-                }
-            }
 
             long nbase = 0;
-            for (int i = x_start; i < x_end; ++i) {
-                for (int j = y_start; j < y_end; ++j) {
+            for (int j = y_start; j < y_end; ++j) {
+                for (int i = x_start; i < x_end; ++i) {
                     const size_t idx = static_cast<size_t>(j) * nx + i;
                     if (weight[idx] <= 0) continue;
                     ++nbase;
@@ -189,7 +432,10 @@ namespace PreProcess {
                             std::cerr << "Error / set_sig invalid local mask value" << std::endl;
                             return false;
                         }
-                        sigma_local *= std::sqrt(local_plane / plane_center);
+                        // The global lower-half width underestimates the width in
+                        // steep gradients. The fitted plane already has units of
+                        // twice the local variance after clipping calibration.
+                        sigma_local = std::sqrt(0.5 * sig_scale * local_plane);
                     }
                     if (std::abs(value - center) <= LensingConfig::sig_clip_k * sigma_local) continue;
 
@@ -210,8 +456,8 @@ namespace PreProcess {
             }
 
             nmask = 0;
-            for (int i = x_start; i < x_end; ++i) {
-                for (int j = y_start; j < y_end; ++j) {
+            for (int j = y_start; j < y_end; ++j) {
+                for (int i = x_start; i < x_end; ++i) {
                     const size_t idx = static_cast<size_t>(j) * nx + i;
                     if (weight[idx] > 0 && src[idx] != 0) ++nmask;
                 }
@@ -275,13 +521,127 @@ namespace PreProcess {
         }
 
         // ==========================================
+        // Function: Measure local widths after rejecting sources and bad pixels
+        // Method: Check a marginal plane against pixel MADs on its accepted sky.
+        //         Use the centroid of surviving pixels in each block. Blocks
+        //         that lose support cannot vote for a slope adjustment.
+        // ==========================================
+        std::vector<Point3D> measureSkyWidths(int x0, int x1, int y0, int y1, int nx,
+                                             const std::vector<float>& image,
+                                             const std::vector<int>& weight,
+                                             const std::vector<unsigned char>& excluded) {
+            constexpr int side = LensingConfig::sig_blocksize;
+            const int cols = (x1 - x0 + side - 1) / side, rows = (y1 - y0 + side - 1) / side;
+            std::vector<Point3D> blocks;
+            std::vector<double> sample;
+            sample.reserve(LensingConfig::sig_block_max);
+            for (int by = 0; by < rows; ++by) {
+                const int start = y0 + binEdge(by, y1 - y0, rows);
+                const int end = y0 + binEdge(by + 1, y1 - y0, rows);
+                for (int bx = 0; bx < cols; ++bx) {
+                    const int left = x0 + binEdge(bx, x1 - x0, cols);
+                    const int right = x0 + binEdge(bx + 1, x1 - x0, cols);
+                    double sx = 0.0, sy = 0.0;
+                    sample.clear();
+                    for (int y = start; y < end; ++y) {
+                        for (int x = left; x < right; ++x) {
+                            const auto i = static_cast<std::size_t>(y) * nx + x;
+                            if (weight[i] <= 0 || excluded[i]) continue;
+                            sx += x + 1;
+                            sy += y + 1;
+                            sample.push_back(image[i]);
+                        }
+                    }
+                    if (sample.size() < LensingConfig::sig_min_block_pixels ||
+                        sample.size() < LensingConfig::sig_min_fit_frac * (right-left) * (end-start)) continue;
+                    const double center = medianValue(sample);
+                    for (auto& v : sample) v = std::abs(v - center);
+                    const double sigma = 1.482602218505602 * medianValue(sample);
+                    if (sigma > 0.0) blocks.push_back({sx / sample.size(), sy / sample.size(), sigma});
+                }
+            }
+            return blocks;
+        }
+
+        // ==========================================
+        // Function: Constrain a marginally steep variance gradient
+        // Method: Limit the slope at fixed direction. Anchor the level to the
+        //         robust block widths and require broad spatial agreement before
+        //         accepting a small adjustment to a positive plane.
+        // ==========================================
+        void constrainSigGradient(int x0, int x1, int y0, int y1, int nx,
+                                  const std::vector<float>& image, const std::vector<int>& weight,
+                                  const std::vector<unsigned char>& excluded, std::size_t valid_blocks,
+                                  double sig_scale, SigPlane& plane) {
+            const SubRegionFrame frame(x0, x1, y0, y1);
+            constexpr double ratio = LensingConfig::sig_max_plane_ratio;
+            const double level = plane.a + plane.b * frame.x_mid + plane.c * frame.y_mid;
+            const double span = std::abs(plane.b) / frame.x_half_inv
+                              + std::abs(plane.c) / frame.y_half_inv;
+            if (level <= span || span <= 0.0 || valid_blocks < 16) return;
+            const double allowed = level * (ratio - 1.0) / (ratio + 1.0);
+            if (span <= allowed) return;
+            // Leave room for single-precision serialization at both corners.
+            const double shrink = 0.99999 * allowed / span;
+            if (shrink < 1.0 - LensingConfig::sig_gradient_max_shrink) return;
+            const auto blocks = measureSkyWidths(x0, x1, y0, y1, nx, image, weight, excluded);
+            if (blocks.size() < 16 || 10 * blocks.size() < 9 * valid_blocks) return;
+            SigPlane fitted{0.0, plane.b * shrink, plane.c * shrink};
+            fitted.a = level - fitted.b * frame.x_mid - fitted.c * frame.y_mid;
+            std::vector<double> ratios;
+            ratios.reserve(blocks.size());
+            for (const auto& block : blocks) {
+                const double predicted = fitted.a + fitted.b * block.x + fitted.c * block.y;
+                ratios.push_back(2.0 * block.z * block.z / (sig_scale * predicted));
+            }
+            const double scale = medianValue(ratios);
+            if (!std::isfinite(scale) || std::abs(scale - 1.0) >
+                LensingConfig::sig_gradient_max_shrink) return;
+            fitted.a *= scale;
+            fitted.b *= scale;
+            fitted.c *= scale;
+            std::size_t supported = 0;
+            bool quadrants[2][2] = {};
+            for (const auto& block : blocks) {
+                const double sigma = std::sqrt(0.5 * sig_scale *
+                    (fitted.a + fitted.b * block.x + fitted.c * block.y));
+                if (std::abs(sigma / block.z - 1.0) <= LensingConfig::sig_gradient_block_tolerance) {
+                    ++supported;
+                    quadrants[block.x >= frame.x_mid][block.y >= frame.y_mid] = true;
+                }
+            }
+            const auto required = std::max(valid_blocks, blocks.size());
+            if (10 * supported < 9 * required || !quadrants[0][0] || !quadrants[0][1]
+                || !quadrants[1][0] || !quadrants[1][1]) return;
+            plane = fitted;
+            std::cout << "setSig gradient_scale=" << shrink << " supported_blocks="
+                      << supported << "/" << required << '\n';
+        }
+
+        // ==========================================
+        // Function: Measure twice the local variance without a preferred corner
+        // Method: Pair opposite corners of a square and average both squared
+        //         differences. For independent Gaussian pixels the statistic
+        //         divided by sigma^2 has a chi-squared distribution with two
+        //         degrees of freedom, median 2 log(2) and expectation 2.
+        // ==========================================
+        double diagonalVariance(const std::vector<float>& image, size_t first, size_t opposite) {
+            constexpr int lag = LensingConfig::sig_difference_lag;
+            const double a = static_cast<double>(image[first]) - image[opposite];
+            const double b = static_cast<double>(image[first + lag]) - image[opposite - lag];
+            return 0.5 * (a * a + b * b);
+        }
+
+        // ==========================================
         // Function: Fit the raw F6 2*sigma^2 plane from private-mask survivors
-        // Method: Accumulate every eligible triple in double precision, Jacobi-scale the normal
-        //         equations, solve by checked Cholesky, and validate the raw plane.
+        // Method: Use both diagonals to reduce short-range covariance bias,
+        //         solve the scaled three-coefficient system, then check the
+        //         gradient against the robust block measurements.
         // ==========================================
         bool fitSigMaskedPlane(int x_start, int x_end, int y_start, int y_end, int nx,
                                const std::vector<float>& image, const std::vector<int>& weight,
-                               const std::vector<unsigned char>& src, SigPlane& plane,
+                               const std::vector<unsigned char>& src, std::size_t valid_blocks,
+                               double sig_scale, SigPlane& plane,
                                long& npossible, long& nuse) {
             const SubRegionFrame frame(x_start, x_end, y_start, y_end);
             Eigen::Matrix3d matrix = Eigen::Matrix3d::Zero();
@@ -289,24 +649,23 @@ namespace PreProcess {
             npossible = 0;
             nuse = 0;
 
-            for (int i = x_start; i < x_end - 1; ++i) {
-                for (int j = y_start; j < y_end - 1; ++j) {
+            constexpr int lag = LensingConfig::sig_difference_lag;
+            for (int j = y_start; j < y_end - lag; ++j) {
+                for (int i = x_start; i < x_end - lag; ++i) {
                     const size_t idx = static_cast<size_t>(j) * nx + i;
-                    const size_t idx_x = idx + 1;
-                    const size_t idx_y = idx + nx;
-                    if (weight[idx] <= 0 || weight[idx_x] <= 0 || weight[idx_y] <= 0) continue;
+                    const size_t opposite = idx + lag * (nx + 1);
+                    if (weight[idx] <= 0 || weight[opposite] <= 0 ||
+                        weight[idx + lag] <= 0 || weight[opposite - lag] <= 0) continue;
                     ++npossible;
-                    if (src[idx] != 0 || src[idx_x] != 0 || src[idx_y] != 0) continue;
+                    if (src[idx] || src[opposite] || src[idx + lag] || src[opposite - lag]) continue;
 
-                    const double value = image[idx];
-                    const double dx = value - image[idx_x];
-                    const double dy = value - image[idx_y];
-                    const double pix = 0.5 * (dx * dx + dy * dy);
+                    const double pix = diagonalVariance(image, idx, opposite);
                     if (!std::isfinite(pix)) {
                         std::cerr << "Error / set_sig nonfinite final pix" << std::endl;
                         return false;
                     }
-                    const Eigen::Vector3d basis(1.0, frame.normX(i), frame.normY(j));
+                    const Eigen::Vector3d basis(1.0, frame.normX(i) + 0.5 * lag * frame.x_half_inv,
+                                                frame.normY(j) + 0.5 * lag * frame.y_half_inv);
                     matrix.noalias() += basis * basis.transpose();
                     rhs.noalias() += pix * basis;
                     ++nuse;
@@ -315,7 +674,7 @@ namespace PreProcess {
 
             if (npossible < LensingConfig::sig_min_fit_triples
                 || nuse < LensingConfig::sig_min_fit_triples) {
-                std::cerr << "Error / set_sig too few final triples " << nuse << std::endl;
+                std::cerr << "Error / set_sig too few final squares " << nuse << std::endl;
                 return false;
             }
             if (static_cast<double>(nuse) / static_cast<double>(npossible)
@@ -352,6 +711,8 @@ namespace PreProcess {
                 std::cerr << "Error / set_sig nonfinite raw coefficients" << std::endl;
                 return false;
             }
+            constrainSigGradient(x_start, x_end, y_start, y_end, nx, image, weight, src,
+                                 valid_blocks, sig_scale, plane);
             double plane_min = 0.0;
             double plane_max = 0.0;
             return validateSigPlane(x_start, x_end, y_start, y_end, plane,
@@ -364,8 +725,8 @@ namespace PreProcess {
         // ==========================================
         void applySigPlane(int x_start, int x_end, int y_start, int y_end, int nx,
                            std::vector<float>& image, const SigPlane& plane) {
-            for (int i = x_start; i < x_end; ++i) {
-                for (int j = y_start; j < y_end; ++j) {
+            for (int j = y_start; j < y_end; ++j) {
+                for (int i = x_start; i < x_end; ++i) {
                     const size_t idx = static_cast<size_t>(j) * nx + i;
                     const double value = plane.a + plane.b * static_cast<double>(i + 1)
                                                + plane.c * static_cast<double>(j + 1);
@@ -378,12 +739,10 @@ namespace PreProcess {
 
     // ==========================================
     // Function: Run Stage 1 preprocessing for one exposure
-    // Method: Resolve each optional calibration path from the physical CCDNUM encoded in the
-    //         canonical science filename, while chip-local products reuse that filename prefix.
+    // Method: Preserve the science filename for products and resolve detector
+    //         calibrations after reading each image header.
     // ==========================================
     void preProcess(int iexpo) {
-        const LensingRuntimeConfig& lensing =
-            RuntimeConfigStore::get().lensing;
         if (iexpo <= 0 || iexpo > static_cast<int>(ProcessMain::state.exposure_files.size())) {
             std::cerr << "Error: invalid iexpo index: " << iexpo << std::endl;
             return;
@@ -394,24 +753,14 @@ namespace PreProcess {
         UniversalUtils::getImageList(expo_file_path, image_files, dir_output);
         
         for (const auto& image_file : image_files) {
-            std::string flat_file;
-            const bool needs_flat_file = lensing.include_flat == 1
-                || lensing.include_mask == 1 || lensing.include_mask == 3;
-            if (needs_flat_file) {
-                const int ccdnum = UniversalUtils::getChipId(image_file);
-                std::ostringstream oss;
-                oss << std::setw(2) << std::setfill('0') << ccdnum;
-                flat_file = lensing.flat_path + "/flat_" + oss.str()
-                          + "_weight.fits";
-            }
-
-            chipPreProcess(image_file, dir_output, flat_file);
+            chipPreProcess(image_file, dir_output);
         }
     }
 
     // ==========================================
-    // Function: Individual chip preprocessing
-    // Method: Match the Fortran Stage 1 flow while keeping diagnostics side-effect free.
+    // Function: Calibrate one detector and publish its normalization and validity map
+    // Method: Verify the detector before using its DQ map. Exclude nonfinite
+    //         pixels, bad flats and saturation from both sky and variance fits.
     // ==========================================
     void chipPreProcess(const std::string& imageFile, const std::string& dirOutput,
                         const std::string& flatFile) {
@@ -424,8 +773,9 @@ namespace PreProcess {
         std::string prefix = UniversalUtils::getPrefix(imageFile);
 
         std::string sip_error;
+        int science_ccd = 0;
         const bool image_read_ok = FitsIO::readImagePara(imageFile, nx, ny, array, wcs,
-            lensing.astrometry_use_sip == 1 ? &sip_error : nullptr);
+            lensing.astrometry_use_sip == 1 ? &sip_error : nullptr, &science_ccd);
         if (!sip_error.empty()) {
             const auto separator = prefix.rfind('_');
             const std::string ccd = separator == std::string::npos ? "unknown" : prefix.substr(separator + 1);
@@ -433,8 +783,9 @@ namespace PreProcess {
                       << " CCD=" << ccd << " image=" << imageFile
                       << " (" << sip_error << "); using the original WCS path\n";
         }
-        const bool source_image_unreadable =
-            !image_read_ok || (!array.empty() && array[0] < -99990.0f);
+        // A valid CCD can start with a large negative DQ fill value. The
+        // FITS reader reports actual I/O failures separately from the pixels.
+        const bool source_image_unreadable = !image_read_ok;
         if (source_image_unreadable) {
             std::cerr << "Error reading image parameters of: " << imageFile << std::endl;
             proc_error = 1;
@@ -447,11 +798,30 @@ namespace PreProcess {
         if (proc_error == 0
             && (lensing.include_mask == 2 || lensing.include_mask == 3)) {
             const std::string prefix_e = UniversalUtils::getPrefixExpo(imageFile);
-            const std::string local_mask_file = dirOutput + "/dqmask/" + prefix_e + "/"
-                                              + prefix + ".fits";
+            const std::string directory = dirOutput + "/dqmask/" + prefix_e + "/";
+            const std::string local_mask_file = directory + prefix + ".fits";
+            const int suffix = UniversalUtils::getChipId(imageFile);
+            const bool remap = science_ccd > 0 && science_ccd != suffix;
             int dnx = 0, dny = 0;
-            if (!FitsIO::readImage(local_mask_file, dnx, dny, dqmask)) {
-                std::cerr << "Error / cant find mask file: " << local_mask_file << std::endl;
+            bool matched = false;
+            if (remap) {
+                // Some split archives number science files by HDU position
+                // but DQ files by physical detector, with missing CCDs.
+                const std::string physical = directory + prefix_e + "_"
+                                           + std::to_string(science_ccd) + ".fits";
+                matched = FitsIO::readCalibration(physical, dnx, dny, dqmask, science_ccd, true);
+                if (matched) {
+                    std::cerr << "Stage 1 DQ remap image=" << imageFile << " CCDNUM="
+                              << science_ccd << " mask=" << physical << '\n';
+                }
+            }
+            if (!matched && science_ccd >= 0) {
+                matched = FitsIO::readCalibration(local_mask_file, dnx, dny, dqmask,
+                                                  science_ccd > 0 ? science_ccd : suffix, remap);
+            }
+            if (!matched) {
+                std::cerr << "Error / no matching DQ for " << imageFile
+                          << " CCDNUM=" << science_ccd << std::endl;
                 proc_error = 1;
             } else if (dnx != nx || dny != ny) {
                 std::cerr << "Error / wrong size of DQ file!" << std::endl;
@@ -460,10 +830,13 @@ namespace PreProcess {
         }
 
         std::vector<float> flat;
-        if (proc_error == 0 && lensing.include_flat == 1) {
+        const bool mask_flat = lensing.include_mask == 1 || lensing.include_mask == 3;
+        if (proc_error == 0 && (lensing.include_flat == 1 || mask_flat)) {
             int fnx = 0, fny = 0;
-            if (!FitsIO::readImage(flatFile, fnx, fny, flat)) {
-                std::cerr << "Error reading flat file: " << flatFile << std::endl;
+            if (!FitsIO::readFlatField(lensing.flat_path, UniversalUtils::getChipId(imageFile),
+                                       science_ccd, fnx, fny, flat, flatFile)) {
+                std::cerr << "Error reading super-flat for " << imageFile
+                          << " CCDNUM=" << science_ccd << std::endl;
                 proc_error = 1;
             } else if (fnx != nx || fny != ny) {
                 std::cerr << "Error: flat file dimensions do not match image!" << std::endl;
@@ -477,28 +850,35 @@ namespace PreProcess {
         for (int y = 0; y < ny; ++y) {
             for (int x = 0; x < nx; ++x) {
                 int idx = y * nx + x;
-                if (lensing.include_flat == 1 && proc_error == 0) {
-                    if (flat[idx] < 0.5f) {
+                if (!flat.empty() && proc_error == 0) {
+                    if (!std::isfinite(flat[idx]) || (mask_flat && flat[idx] < -900.0f)
+                        || (lensing.include_flat == 1 && flat[idx] < 0.5f)) {
                         weight[idx] = 0;
-                    } else {
+                    } else if (lensing.include_flat == 1) {
                         array[idx] *= flat[idx];
                     }
                 }
-                if (array[idx] > LensingConfig::saturation_thresh) {
+                if (!std::isfinite(array[idx])) {
+                    weight[idx] = 0;
+                    array[idx] = 0.0f;
+                } else if (array[idx] > LensingConfig::saturation_thresh) {
                     weight[idx] = 0;
                 }
-                if ((lensing.include_mask == 2 || lensing.include_mask == 3)
-                    && proc_error == 0
-                    && std::abs(dqmask[static_cast<size_t>(idx)]) > 1e-7f) {
+                if (!dqmask.empty() && proc_error == 0
+                    && (!std::isfinite(dqmask[idx]) || std::abs(dqmask[idx]) > 1e-7f)) {
                     weight[idx] = 0;
                 }
-                normap[idx] = array[idx];
+                // Invalid samples have no weight in the sky fit. Starting
+                // them at zero leaves the negative fitted sky after subtraction.
+                normap[idx] = (LensingConfig::PreprocsType == 2 && !weight[idx]) ? 0.0f : array[idx];
             }
         }
 
         std::vector<double> bg_coeffs;
         std::vector<double> amplifier_bg_coeffs;
         std::vector<double> sig_coeffs;
+        SkyProfiles profiles;
+        if (LensingConfig::PreprocsType == 2) profiles.spacing = LensingConfig::bg_profile_spacing;
         int nxc = nx / 2;
         double aa = 0.0, bb = 0.0, cc = 0.0;
 
@@ -514,7 +894,7 @@ namespace PreProcess {
             } else {
                 setBackground(x_start, x_end, 0, ny, nx, ny, normap, weight,
                               LensingConfig::blocksize, LensingConfig::nct,
-                              LensingConfig::ncx, amplifier_bg_coeffs, proc_error);
+                              LensingConfig::ncx, amplifier_bg_coeffs, proc_error, &profiles);
             }
             if (proc_error == 0) {
                 bg_coeffs.insert(bg_coeffs.end(), amplifier_bg_coeffs.begin(),
@@ -544,11 +924,30 @@ namespace PreProcess {
         if (lensing.ccd_split == 2) {
             collectBackground(0, nxc);
             collectBackground(nxc, nx);
-
+        } else {
+            collectBackground(0, nx);
+        }
+        if (proc_error != 0 || std::all_of(profiles.values.begin(), profiles.values.end(),
+                                          [](double value) { return value == 0.0; })) profiles = {};
+        if (!profiles.subtract(nx, ny, lensing.ccd_split, normap)) {
+            std::cerr << "Error / invalid residual sky geometry for " << imageFile << '\n';
+            proc_error = 1;
+        }
+        if (LensingConfig::PreprocsType == 2 && proc_error == 0) {
+            // Smoothing, entropy and halo detection use neighbouring pixels.
+            // Give masked locations their fitted sky and zero residual while
+            // preserving the veto for every fit and the final mask.
+            for (std::size_t i = 0; i < weight.size(); ++i) {
+                if (weight[i] == 0) {
+                    array[i] = -normap[i];
+                    normap[i] = 0.0f;
+                }
+            }
+        }
+        if (lensing.ccd_split == 2) {
             collectSigma(0, nxc);
             collectSigma(nxc, nx);
         } else {
-            collectBackground(0, nx);
             collectSigma(0, nx);
         }
 
@@ -578,28 +977,11 @@ namespace PreProcess {
                 catfiles, nx, ny, normap, weight, wcs, astroFilename, proc_error);
         }
 
-        locateDefects(nx, ny, array, normap, weight, LensingConfig::area_max, LensingConfig::area_thresh, proc_error);
+        locateDefects(nx, ny, array, normap, weight, LensingConfig::area_max,
+                      LensingConfig::area_thresh, proc_error, lensing.ccd_split);
         mergeDefects(nx, ny, weight, normap, LensingConfig::area_max, LensingConfig::source_thresh, LensingConfig::area_thresh, proc_error);
 
         if (proc_error == 0) {
-            if (lensing.include_mask == 1 || lensing.include_mask == 3) {
-                int nxx = 0, nyy = 0;
-                std::vector<float> flat_weight;
-                if (!FitsIO::readImage(flatFile, nxx, nyy, flat_weight)) {
-                    std::cerr << "Error reading mask file: " << flatFile << std::endl;
-                    proc_error = 1;
-                    flat_weight.assign(nx * ny, -99999.0f);
-                } else if (nxx != nx || nyy != ny) {
-                     std::cerr << "Error / wrong size of flat file!" << std::endl;
-                    proc_error = 1;
-                    flat_weight.assign(nx * ny, -99999.0f);
-                }
-                for (int i = 0; i < nx * ny; ++i) {
-                    if (flat_weight[i] < -900.0f) {
-                        weight[i] = 0;
-                    }
-                }
-            } 
             // Serialize the final combined saturation, DQ, superflat, and detected-defect mask.
             for (int i = 0; i < nx * ny; ++i) {
                 if (weight[static_cast<size_t>(i)] == 0) {
@@ -622,7 +1004,8 @@ namespace PreProcess {
             : FitsIO::writeNormHDU(imageFile, normFilename, nx, ny, normap,
                                    bg_coeffs, sig_coeffs, lensing.ccd_split,
                                    LensingConfig::nct, wcs.sip.has_value()
-                                       && lensing.astrometry_trivial == 0 && proc_error == 0);
+                                       && lensing.astrometry_trivial == 0 && proc_error == 0,
+                                   profiles);
         if (!norm_write_ok) {
             std::cerr << "Error writing normalized image: " << normFilename << std::endl;
             proc_error = 1;
@@ -637,15 +1020,14 @@ namespace PreProcess {
 
     // ==========================================
     // Function: Estimate and subtract one amplifier's global background model
-    // Method: Use a deterministic rough bilinear predictor, full weight-valid block residuals,
-    //         and iterative MAD rejection against the final 12-term polynomial before one
-    //         validated image subtraction. Axis powers are prepared locally
-    //         for the rough and final models over this amplifier region.
+    // Method: Use the clipped block surface as a pilot for symmetric
+    //         source-excluded sky measurements. Require coverage before
+    //         iterative MAD rejection and one validated subtraction.
     // ==========================================
     void setBackground(int x_start, int x_end, int y_start, int y_end, int nx, int ny,
                        std::vector<float>& image, const std::vector<int>& weight,
                        int blocksize, int nct, int ncx, std::vector<double>& bg_coeffs,
-                       int& ierror) {
+                       int& ierror, SkyProfiles* profiles) {
         bg_coeffs.clear();
         if (ierror != 0) return;
 
@@ -658,21 +1040,6 @@ namespace PreProcess {
             ierror = 1;
             return;
         }
-
-        // ==========================================
-        // Function: Compute a median without sorting the full sample
-        // Method: Use nth_element for the upper middle and the maximum lower-half value.
-        // ==========================================
-        const auto medianNthElement = [](std::vector<double>& values) -> double {
-            if (values.empty()) return 0.0;
-            const size_t middle_index = values.size() / 2;
-            auto middle = values.begin() + static_cast<std::ptrdiff_t>(middle_index);
-            std::nth_element(values.begin(), middle, values.end());
-            const double upper = *middle;
-            if ((values.size() & 1U) != 0U) return upper;
-            const double lower = *std::max_element(values.begin(), middle);
-            return 0.5 * (lower + upper);
-        };
 
         constexpr double fit_zero_epsilon = 1.0e-14;
         constexpr double mad_epsilon = 1.0e-12;
@@ -777,11 +1144,11 @@ namespace PreProcess {
         clipped_values.reserve(max_block_pixels);
 
         for (int ib = 0; ib < nbx; ++ib) {
-            const int xmin = x_start + ib * width / nbx;
-            const int xmax = x_start + (ib + 1) * width / nbx;
+            const int xmin = x_start + binEdge(ib, width, nbx);
+            const int xmax = x_start + binEdge(ib + 1, width, nbx);
             for (int jb = 0; jb < nby; ++jb) {
-                const int ymin = y_start + jb * height / nby;
-                const int ymax = y_start + (jb + 1) * height / nby;
+                const int ymin = y_start + binEdge(jb, height, nby);
+                const int ymax = y_start + binEdge(jb + 1, height, nby);
                 const size_t total_pixels = static_cast<size_t>(xmax - xmin)
                                           * static_cast<size_t>(ymax - ymin);
 
@@ -805,12 +1172,12 @@ namespace PreProcess {
                     continue;
                 }
 
-                const double residual_median = medianNthElement(residual_values);
+                const double residual_median = medianValue(residual_values);
                 deviations.resize(residual_values.size());
                 for (size_t i = 0; i < residual_values.size(); ++i) {
                     deviations[i] = std::abs(residual_values[i] - residual_median);
                 }
-                const double sigma_mad = 1.4826 * medianNthElement(deviations);
+                const double sigma_mad = 1.4826 * medianValue(deviations);
 
                 if (!std::isfinite(sigma_mad)) continue;
                 double block_residual = 0.0;
@@ -868,6 +1235,20 @@ namespace PreProcess {
             return;
         }
 
+        const bool use_profiles = profiles && profiles->spacing > 0;
+        double cell_noise = 0.0;
+        std::vector<double> pilot;
+        UniversalUtils::fit2D(block_points, nct, ncx, pilot);
+        if (!fitFailed(pilot, nct)) {
+            auto refined = refineSkyBlocks(x_start, x_end, y_start, y_end, nx,
+                                           use_profiles ? profiles->bins(width) : nbx,
+                                           use_profiles ? profiles->bins(height) : nby,
+                                           image, weight, x_coordinates, y_coordinates,
+                                           nct, ncx, pilot, cell_noise);
+            if (refined.size() >= static_cast<size_t>(min_fit_blocks)
+                && hasQuadrantCoverage(refined)) block_points.swap(refined);
+            else cell_noise = 0.0;
+        }
         std::vector<Point3D> fit_points = block_points;
         std::vector<double> final_coeffs;
         std::vector<double> fit_residuals;
@@ -895,12 +1276,12 @@ namespace PreProcess {
                 fit_residuals.push_back(residual);
             }
             std::vector<double> median_residuals = fit_residuals;
-            final_residual_median = medianNthElement(median_residuals);
+            final_residual_median = medianValue(median_residuals);
             deviations.resize(fit_residuals.size());
             for (size_t i = 0; i < fit_residuals.size(); ++i) {
                 deviations[i] = std::abs(fit_residuals[i] - final_residual_median);
             }
-            final_sigma_mad = 1.4826 * medianNthElement(deviations);
+            final_sigma_mad = 1.4826 * medianValue(deviations);
             if (!std::isfinite(final_sigma_mad)) {
                 std::cerr << "Error / setBackground nonfinite final MAD" << std::endl;
                 ierror = 1;
@@ -958,13 +1339,17 @@ namespace PreProcess {
                 - UniversalUtils::funcVal(point.x, point.y, nct, ncx, final_coeffs));
         }
         std::vector<double> median_residuals = fit_residuals;
-        final_residual_median = medianNthElement(median_residuals);
+        final_residual_median = medianValue(median_residuals);
         deviations.resize(fit_residuals.size());
         for (size_t i = 0; i < fit_residuals.size(); ++i) {
             deviations[i] = std::abs(fit_residuals[i] - final_residual_median);
         }
-        final_sigma_mad = 1.4826 * medianNthElement(deviations);
+        final_sigma_mad = 1.4826 * medianValue(deviations);
         bg_coeffs = final_coeffs;
+        if (use_profiles) {
+            appendSkyProfiles(block_points, cell_noise, width, height, nct, ncx,
+                              final_coeffs, *profiles);
+        }
 
         std::cout << "setBackground blocks=" << initial_block_count
                   << " valid=" << block_points.size()
@@ -1046,8 +1431,8 @@ namespace PreProcess {
 
     // ==========================================
     // Function: Estimate, validate, and apply one amplifier's noise-sigma plane
-    // Method: Match the F77 mode-bar estimator, use a private symmetric clip mask, fit every
-    //         surviving base-valid triple, and mutate the amplifier only after final validation.
+    // Method: Use a lower-side width seed and a private symmetric clip mask.
+    //         Fit squared differences on both diagonals of each valid square.
     // ==========================================
     void setSig(int x_start, int x_end, int y_start, int y_end, int nx, int ny,
                 std::vector<float>& image, const std::vector<int>& weight,
@@ -1098,15 +1483,15 @@ namespace PreProcess {
         block_values.reserve(LensingConfig::sig_block_max);
 
         for (int ib = 0; ib < nbx; ++ib) {
-            const int xmin = x_start + ib * width / nbx;
-            const int xmax = x_start + (ib + 1) * width / nbx;
+            const int xmin = x_start + binEdge(ib, width, nbx);
+            const int xmax = x_start + binEdge(ib + 1, width, nbx);
             for (int jb = 0; jb < nby; ++jb) {
-                const int ymin = y_start + jb * height / nby;
-                const int ymax = y_start + (jb + 1) * height / nby;
+                const int ymin = y_start + binEdge(jb, height, nby);
+                const int ymax = y_start + binEdge(jb + 1, height, nby);
 
                 block_values.clear();
-                for (int i = xmin; i < xmax; ++i) {
-                    for (int j = ymin; j < ymax; ++j) {
+                for (int j = ymin; j < ymax; ++j) {
+                    for (int i = xmin; i < xmax; ++i) {
                         const size_t idx = static_cast<size_t>(j) * nx + i;
                         if (weight[idx] <= 0) continue;
                         const double value = image[idx];
@@ -1119,10 +1504,7 @@ namespace PreProcess {
                     }
                 }
                 if (block_values.size() < static_cast<size_t>(LensingConfig::sig_min_block_pixels)) {
-                    std::cerr << "Error / set_sig too few block pixels " << block_values.size()
-                              << std::endl;
-                    ierror = 1;
-                    return;
+                    continue;
                 }
                 if (block_values.size() > static_cast<size_t>(LensingConfig::sig_block_max)) {
                     std::cerr << "Error / set_sig block buffer overflow" << std::endl;
@@ -1132,16 +1514,14 @@ namespace PreProcess {
                 const double block_median = medianValue(block_values);
 
                 block_values.clear();
-                for (int i = xmin; i < xmax - 1; ++i) {
-                    for (int j = ymin; j < ymax - 1; ++j) {
+                constexpr int lag = LensingConfig::sig_difference_lag;
+                for (int j = ymin; j < ymax - lag; ++j) {
+                    for (int i = xmin; i < xmax - lag; ++i) {
                         const size_t idx = static_cast<size_t>(j) * nx + i;
-                        const size_t idx_x = idx + 1;
-                        const size_t idx_y = idx + nx;
-                        if (weight[idx] <= 0 || weight[idx_x] <= 0 || weight[idx_y] <= 0) continue;
-                        const double value = image[idx];
-                        const double dx = value - image[idx_x];
-                        const double dy = value - image[idx_y];
-                        const double pix = 0.5 * (dx * dx + dy * dy);
+                        const size_t opposite = idx + lag * (nx + 1);
+                        if (weight[idx] <= 0 || weight[opposite] <= 0 ||
+                            weight[idx + lag] <= 0 || weight[opposite - lag] <= 0) continue;
+                        const double pix = diagonalVariance(image, idx, opposite);
                         if (!std::isfinite(pix)) {
                             std::cerr << "Error / set_sig nonfinite block pix" << std::endl;
                             ierror = 1;
@@ -1151,28 +1531,24 @@ namespace PreProcess {
                     }
                 }
                 if (block_values.size() < static_cast<size_t>(LensingConfig::sig_min_block_triples)) {
-                    std::cerr << "Error / set_sig too few block triples " << block_values.size()
-                              << std::endl;
-                    ierror = 1;
-                    return;
+                    continue;
                 }
                 if (block_values.size() > static_cast<size_t>(LensingConfig::sig_block_max)) {
-                    std::cerr << "Error / set_sig triple buffer overflow" << std::endl;
+                    std::cerr << "Error / set_sig square buffer overflow" << std::endl;
                     ierror = 1;
                     return;
                 }
                 const double pix_median = medianValue(block_values);
                 if (!std::isfinite(pix_median) || pix_median <= LensingConfig::sig_plane_min) {
-                    std::cerr << "Error / set_sig invalid block median" << std::endl;
-                    ierror = 1;
-                    return;
+                    continue;
                 }
                 block_medians.push_back(block_median);
                 block_sigmas.push_back(std::sqrt(pix_median / LensingConfig::sig_median_ratio));
             }
         }
 
-        if (block_medians.size() < static_cast<size_t>(LensingConfig::sig_min_blocks)) {
+        if (block_medians.size() < static_cast<size_t>(LensingConfig::sig_min_blocks)
+            || block_medians.size() < LensingConfig::sig_min_fit_frac * nbx * nby) {
             std::cerr << "Error / set_sig too few valid blocks " << block_medians.size() << std::endl;
             ierror = 1;
             return;
@@ -1196,8 +1572,8 @@ namespace PreProcess {
         }
 
         long nhist = 0;
-        for (int i = x_start; i < x_end; ++i) {
-            for (int j = y_start; j < y_end; ++j) {
+        for (int j = y_start; j < y_end; ++j) {
+            for (int i = x_start; i < x_end; ++i) {
                 const size_t idx = static_cast<size_t>(j) * nx + i;
                 if (weight[idx] <= 0) continue;
                 const double value = image[idx];
@@ -1254,8 +1630,8 @@ namespace PreProcess {
         hist_lo = center - LensingConfig::sig_hist_range * sigma_seed;
         hist_hi = center + LensingConfig::sig_hist_range * sigma_seed;
         hist_step = (hist_hi - hist_lo) / LensingConfig::sig_hist_nbin;
-        for (int i = x_start; i < x_end; ++i) {
-            for (int j = y_start; j < y_end; ++j) {
+        for (int j = y_start; j < y_end; ++j) {
+            for (int i = x_start; i < x_end; ++i) {
                 const size_t idx = static_cast<size_t>(j) * nx + i;
                 if (weight[idx] <= 0) continue;
                 const double value = image[idx];
@@ -1303,7 +1679,7 @@ namespace PreProcess {
         for (int iter = 0; iter < LensingConfig::sig_clip_niter; ++iter) {
             long nmask = 0;
             if (!buildSigPrivateMask(x_start, x_end, y_start, y_end, nx, image, weight,
-                                    center, sigma0, iter > 0, raw_plane, src, nmask)) {
+                                     center, sigma0, sig_scale, iter > 0, raw_plane, src, nmask)) {
                 std::cerr << "F6_DIAG mask " << x_start + 1 << " " << x_end << " " << iter + 1
                           << " " << center << " " << sigma0 << " " << nmask << std::endl;
                 ierror = 1;
@@ -1312,7 +1688,7 @@ namespace PreProcess {
             long npossible = 0;
             long nuse = 0;
             if (!fitSigMaskedPlane(x_start, x_end, y_start, y_end, nx, image, weight, src,
-                                   raw_plane, npossible, nuse)) {
+                                   block_sigmas.size(), sig_scale, raw_plane, npossible, nuse)) {
                 std::cerr << "F6_DIAG fit " << x_start + 1 << " " << x_end << " " << iter + 1
                           << " " << center << " " << sigma0 << " " << nmask << " " << nuse
                           << " " << npossible << std::endl;
@@ -1359,10 +1735,12 @@ namespace PreProcess {
 
     // ==========================================
     // Function: Locate detector defects in one preprocessed CCD
-    // Method: Stop before margin indexing whenever an earlier Stage-1 error is active.
+    // Method: Reserve edges and only a real amplifier seam. Protect detected
+    //         footprints during the entropy test before expanding true defects.
     // ==========================================
     void locateDefects(int nx, int ny, const std::vector<float>& array, std::vector<float>& normap,
-                       std::vector<int>& weight, int area_max, int area_thresh, int& ierror) {
+                       std::vector<int>& weight, int area_max, int area_thresh, int& ierror,
+                       int ccd_split) {
         if (ierror != 0) return;
 
         constexpr int margin = 10;
@@ -1370,35 +1748,28 @@ namespace PreProcess {
         constexpr int y_smooth = 200;
         constexpr int x_smooth = 100;
 
+        if (nx <= 2 * margin || ny <= 2 * margin) {
+            ierror = 1;
+            return;
+        }
         for (int y = 0; y < ny; ++y) {
-            int mid_start = nx / 2 - margin - 1;
-            int mid_end = nx / 2 + margin;
-            for (int x = mid_start; x < mid_end; ++x) {
-                if (x >= 0 && x < nx) {
-                    weight[y * nx + x] = 0;
-                }
+            const auto row = weight.begin() + y * nx;
+            if (y < margin || y >= ny - margin) {
+                std::fill_n(row, nx, 0);
+                continue;
             }
-            for (int x = 0; x < margin; ++x) {
-                weight[y * nx + x] = 0;
-            }
-            for (int x = nx - margin; x < nx; ++x) {
-                weight[y * nx + x] = 0;
-            }
-        }
-        for (int x = 0; x < nx; ++x) {
-            for (int y = 0; y < margin; ++y) {
-                weight[y * nx + x] = 0;
-            }
-            for (int y = ny - margin; y < ny; ++y) {
-                weight[y * nx + x] = 0;
+            std::fill_n(row, margin, 0);
+            std::fill_n(row + nx - margin, margin, 0);
+            if (ccd_split == 2) {
+                std::fill(row + nx / 2 - margin, row + nx / 2 + margin, 0);
             }
         }
 
-       std::vector<float> map(nx * ny);
+        std::vector<float> map(nx * ny);
 
-       for (int i = 0; i < nx * ny; ++i) {
-           map[i] = UniversalUtils::loga(array[i], 1);
-       }
+        for (int i = 0; i < nx * ny; ++i) {
+            map[i] = UniversalUtils::loga(array[i], 1);
+        }
 
         ImageProcessing::removeContinuous(
             nx, ny, nx, map, UniversalUtils::iden, 4);
@@ -1414,110 +1785,92 @@ namespace PreProcess {
             }
         }
 
-       float sigx = 0.0f, medx = 0.0f;
-       ImageProcessing::getSigMed(nx, ny, diffx, sigx, medx);
-       for (int i = 0; i < nx * ny; ++i) {
-           if (std::abs(diffx[i]) > 8.0f * sigx) {
-               weight[i] = 0;
-           }
-       }
+        float sigx = 0.0f, medx = 0.0f, sigy = 0.0f, medy = 0.0f;
+        // Gradients live on edges. Exclude the periodic wrap sample, then
+        // reject the larger high-pass excursion at either end of a sharp edge.
+        ImageProcessing::getSigMed(nx - 1, ny, diffx, sigx, medx, nx);
+        ImageProcessing::getSigMed(nx, ny - 1, diffy, sigy, medy);
+        for (int y = margin - 1; y < ny - margin; ++y) {
+            for (int x = margin - 1; x < nx - margin; ++x) {
+                const int i = y * nx + x;
+                if (sigx > 0 && std::abs(diffx[i] - medx) > 8.0f * sigx) {
+                    const float a = std::abs(map[i]), b = std::abs(map[i + 1]);
+                    if (a >= b) weight[i] = 0;
+                    if (b >= a) weight[i + 1] = 0;
+                }
+                if (sigy > 0 && std::abs(diffy[i] - medy) > 8.0f * sigy) {
+                    const float a = std::abs(map[i]), b = std::abs(map[i + nx]);
+                    if (a >= b) weight[i] = 0;
+                    if (b >= a) weight[i + nx] = 0;
+                }
+            }
+        }
 
-       float sigy = 0.0f, medy = 0.0f;
-       ImageProcessing::getSigMed(nx, ny, diffy, sigy, medy);
-       for (int i = 0; i < nx * ny; ++i) {
-           if (std::abs(diffy[i]) > 8.0f * sigy) {
-               weight[i] = 0;
-           }
-       }
+        maskSourceRegions(nx, ny, weight, normap, area_max, defect_halo_thresh * 2.0, area_thresh);
+        detectStripes(nx, ny, normap, weight, x_smooth, y_smooth);
+        detectArtificialStripes(nx, ny, weight, diffx, diffy, sigx, sigy, medx, medy);
+        for (int i = 0; i < nx * ny; ++i) {
+            if (weight[i] > 1) weight[i] = 1;
+        }
+        detectStellarHalo(nx, ny, normap, weight, area_max, defect_halo_thresh);
+        detectDent(nx, ny, normap, weight, area_max, defect_halo_thresh);
+    }
 
-       maskSourceRegions(nx, ny, weight, normap, area_max, defect_halo_thresh * 2.0, area_thresh);
-
-       detectStripes(nx, ny, normap, weight, x_smooth, y_smooth);
-
-       detectArtificialStripes(nx, ny, weight, diffx, diffy, sigx, sigy, medx, medy);
-
-       for (int i = 0; i < nx * ny; ++i) {
-           if (weight[i] > 1) {
-               weight[i] = 1;
-           }
-       }
-
-       detectStellarHalo(nx, ny, normap, weight, area_max, defect_halo_thresh);
-
-       detectDent(nx, ny, normap, weight, area_max, defect_halo_thresh);
+    // ==========================================
+    // Function: Classify each eight-connected island exactly once
+    // Method: Clear the discovery bit when queued and defer the decision
+    //         until the full area and any contact with a defect are known.
+    //         The byte map and queue are reused for every island in a pass.
+    // ==========================================
+    template<class IsMember>
+    static void labelRegions(int nx, int ny, std::vector<int>& weight, IsMember member,
+                             int minimum, int label, bool merge_touching = false) {
+        std::vector<unsigned char> pending(static_cast<std::size_t>(nx) * ny);
+        for (std::size_t i = 0; i < pending.size(); ++i) pending[i] = member(i);
+        std::vector<int> component;
+        for (int start = 0; start < nx * ny; ++start) {
+            if (!pending[start]) continue;
+            component.clear();
+            component.push_back(start);
+            pending[start] = 0;
+            bool touches = false;
+            for (std::size_t head = 0; head < component.size(); ++head) {
+                const int x = component[head] % nx, y = component[head] / nx;
+                for (int yy = std::max(0, y - 1); yy <= std::min(ny - 1, y + 1); ++yy) {
+                    for (int xx = std::max(0, x - 1); xx <= std::min(nx - 1, x + 1); ++xx) {
+                        const int next = yy * nx + xx;
+                        if (merge_touching && weight[next] == 0) touches = true;
+                        if (!pending[next]) continue;
+                        pending[next] = 0;
+                        component.push_back(next);
+                    }
+                }
+            }
+            if (touches || static_cast<int>(component.size()) >= minimum) {
+                for (const int pixel : component) weight[pixel] = label;
+            }
+        }
     }
 
     // ==========================================
     // Function: Merge defect-connected source regions
-    // Method: Traverse connected components in F77 x-major/u-major order and mask oversized regions.
+    // Method: Discard the entire super-threshold component if it contacts a
+    //         masked pixel or reaches the configured stamp-area limit.
     // ==========================================
-   void mergeDefects(int nx, int ny, std::vector<int>& weight, const std::vector<float>& normap,
-                     int area_max, double source_thresh, int area_thresh, int& ierror) {
-       if (ierror == 1) return;
+    void mergeDefects(int nx, int ny, std::vector<int>& weight, const std::vector<float>& normap,
+                      int area_max, double source_thresh, int /*area_thresh*/, int& ierror) {
+        if (ierror != 0) return;
+        labelRegions(nx, ny, weight, [&](std::size_t i) {
+            return weight[i] == 1 && normap[i] >= source_thresh;
+        }, area_max, 0, true);
+    }
 
-       std::vector<int> mark(nx * ny, 0);
-        for (int i = 0; i < nx * ny; ++i) {
-            if (normap[i] >= source_thresh && weight[i] == 1) {
-                mark[i] = 1;
-            }
-        }
-
-        for (int x = 0; x < nx; ++x) {
-            for (int y = 0; y < ny; ++y) {
-                int idx = y * nx + x;
-                if (mark[idx] == 1) {
-                    std::vector<int> component;
-                    component.push_back(idx);
-                    mark[idx] = -1;
-
-                    bool toobig = false;
-                    size_t head = 0;
-                    while (head < component.size()) {
-                        int curr = component[head++];
-                        int cx = curr % nx;
-                        int cy = curr / nx;
-
-                        for (int dx = -1; dx <= 1; ++dx) {
-                            int nx_val = cx + dx;
-                            if (nx_val < 0 || nx_val >= nx) continue;
-                            for (int dy = -1; dy <= 1; ++dy) {
-                                int ny_val = cy + dy;
-                                if (ny_val < 0 || ny_val >= ny) continue;
-
-                                int nidx = ny_val * nx + nx_val;
-                                if (mark[nidx] == 1) {
-                                    component.push_back(nidx);
-                                    mark[nidx] = -1;
-                                    if (component.size() == static_cast<size_t>(area_max)) {
-                                        toobig = true;
-                                        break;
-                                    }
-                                } else if (mark[nidx] > 1 || (mark[nidx] == 0 && weight[nidx] == 0)) {
-                                    toobig = true;
-                                    break;
-                                }
-                            }
-                            if (toobig) break;
-                        }
-                        if (toobig) break;
-                    }
-
-                    if (toobig) {
-                        for (int p : component) {
-                            mark[p] = area_max;
-                            weight[p] = 0;
-                        }
-                    } else {
-                        int nb = static_cast<int>(component.size());
-                        for (int p : component) {
-                            mark[p] = nb;
-                        }
-                    }
-               }
-           }
-       }
-   }
-
+    // ==========================================
+    // Function: Reject low-entropy artifacts without erasing isolated source rims
+    // Method: Require anomalous entropy on the two edges bracketing a pixel
+    //         in either direction. Check the full component against the
+    //         protected source rim before applying the mask.
+    // ==========================================
     void detectArtificialStripes(int nx, int ny, std::vector<int>& weight,
                                  const std::vector<float>& diffx, const std::vector<float>& diffy,
                                  float sigx, float sigy, float medx, float medy) {
@@ -1525,18 +1878,26 @@ namespace PreProcess {
         std::vector<unsigned char> candidate(pixelCount, 0);
         {
             std::vector<float> entropy;
-            const auto markOutliers = [&](const std::vector<float>& diff, float sigma, float median) {
+            const auto markOutliers = [&](const std::vector<float>& diff, float sigma, float median,
+                                          bool horizontal) {
                 ImageProcessing::getEntropy(nx, ny, diff, sigma, median, 2, entropy);
                 float entropySigma = 0.0f, entropyMedian = 0.0f;
-                ImageProcessing::getSigMed(nx, ny, entropy, entropySigma, entropyMedian);
-                for (int i = 0; i < pixelCount; ++i) {
-                    if (weight[i] == 1 && std::abs(entropy[i] - entropyMedian) > 10.0f * entropySigma) {
-                        candidate[i] = 1;
+                ImageProcessing::getSigMed(horizontal ? nx - 1 : nx, horizontal ? ny : ny - 1, entropy,
+                                           entropySigma, entropyMedian, nx);
+                const int step = horizontal ? 1 : nx;
+                const float limit = 10.0f * entropySigma;
+                for (int y = 1; y < ny - 1; ++y) {
+                    for (int x = 1; x < nx - 1; ++x) {
+                        const int i = y * nx + x;
+                        if (weight[i] == 1 && std::abs(entropy[i] - entropyMedian) > limit &&
+                            std::abs(entropy[i - step] - entropyMedian) > limit) {
+                            candidate[i] = 1;
+                        }
                     }
                 }
             };
-            markOutliers(diffx, sigx, medx);
-            markOutliers(diffy, sigy, medy);
+            markOutliers(diffx, sigx, medx, true);
+            markOutliers(diffy, sigy, medy, false);
         }
 
         // mergeDefects rejects an entire source for one adjacent bad pixel.
@@ -1572,306 +1933,109 @@ namespace PreProcess {
     }
 
     // ==========================================
-    // Function: Mark bright source regions before stripe and halo detection
-    // Method: Match F77 mask_source_regions connected-component traversal and area_max handling.
+    // Function: Protect the full footprints of significant source islands
+    // Method: Apply the area threshold to complete eight-connected islands.
     // ==========================================
     void maskSourceRegions(int nx, int ny, std::vector<int>& weight, const std::vector<float>& normap,
                            int area_max, double source_thresh, int area_thresh) {
-        std::vector<int> mark(nx * ny, 0);
-        for (int i = 0; i < nx * ny; ++i) {
-            if (normap[i] >= source_thresh && weight[i] == 1) {
-                mark[i] = 1;
-            }
-        }
-
-        for (int x = 0; x < nx; ++x) {
-            for (int y = 0; y < ny; ++y) {
-                int idx = y * nx + x;
-                if (mark[idx] == 1) {
-                    std::vector<int> component;
-                    component.push_back(idx);
-                    mark[idx] = -1;
-
-                    bool toobig = false;
-                    size_t head = 0;
-                    while (head < component.size()) {
-                        int curr = component[head++];
-                        int cx = curr % nx;
-                        int cy = curr / nx;
-
-                        for (int dx = -1; dx <= 1; ++dx) {
-                            int nx_val = cx + dx;
-                            if (nx_val < 0 || nx_val >= nx) continue;
-                            for (int dy = -1; dy <= 1; ++dy) {
-                                int ny_val = cy + dy;
-                                if (ny_val < 0 || ny_val >= ny) continue;
-
-                                int nidx = ny_val * nx + nx_val;
-                                if (mark[nidx] == 1) {
-                                    component.push_back(nidx);
-                                    mark[nidx] = -1;
-                                    if (component.size() == static_cast<size_t>(area_max)) {
-                                        toobig = true;
-                                        break;
-                                    }
-                                } else if (mark[nidx] > 1) {
-                                    toobig = true;
-                                    break;
-                                }
-                            }
-                            if (toobig) break;
-                        }
-                        if (toobig) break;
-                    }
-
-                    if (toobig) {
-                        for (int p : component) {
-                            mark[p] = area_max;
-                            weight[p] = 2;
-                        }
-                    } else {
-                        int nb = static_cast<int>(component.size());
-                        if (nb >= area_thresh) {
-                            for (int p : component) {
-                                mark[p] = nb;
-                                weight[p] = 2;
-                            }
-                        } else {
-                            for (int p : component) {
-                                mark[p] = nb;
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        labelRegions(nx, ny, weight, [&](std::size_t i) {
+            return weight[i] == 1 && normap[i] >= source_thresh;
+        }, std::min(area_max, area_thresh), 2);
     }
 
     // ==========================================
-    // Function: Detect stripe outliers including partial edge blocks
-    // Method: Use ceiling block counts and sum/sqrt(nvalid), so full, partial, and DQ-masked
-    //         blocks share one noise scale.
+    // Function: Measure both directions of a line defect before changing the mask
+    // Method: Limit individual sky excursions and omit source footprints.
+    //         A bright track may itself form an island. Count its narrow
+    //         pixels only when both transverse neighbours are usable sky.
     // ==========================================
     void detectStripes(int nx, int ny, const std::vector<float>& normap,
                        std::vector<int>& weight, int x_smooth, int y_smooth) {
-        int numy = (ny + y_smooth - 1) / y_smooth;
-        std::vector<float> ymap(nx * numy, 0.0f);
-        std::vector<unsigned char> yvalid(nx * numy, 0U);
-        for (int x = 0; x < nx; ++x) {
-            for (int y_block = 0; y_block < numy; ++y_block) {
-                int starty = y_block * y_smooth;
-                int endy = std::min(starty + y_smooth, ny);
-                float sum = 0.0f;
-                int nvalid = 0;
-                for (int y = starty; y < endy; ++y) {
-                    if (weight[y * nx + x] == 1) {
-                        sum += normap[y * nx + x];
-                        ++nvalid;
+        if (nx <= 0 || ny <= 0 || x_smooth <= 0 || y_smooth <= 0) return;
+        const auto xs = stripeEdges(nx, x_smooth), ys = stripeEdges(ny, y_smooth);
+        const int cols = static_cast<int>(xs.size()) - 1, rows = static_cast<int>(ys.size()) - 1;
+        const float empty = std::numeric_limits<float>::quiet_NaN();
+        std::vector<float> xmap(cols * ny, empty), ymap(rows * nx, empty);
+        std::vector<unsigned char> xflag(xmap.size()), yflag(ymap.size());
+        std::vector<double> colSum(nx);
+        std::vector<int> colCount(nx), brightColumn(nx);
+        for (int by = 0; by < rows; ++by) {
+            std::fill(colSum.begin(), colSum.end(), 0.0);
+            std::fill(colCount.begin(), colCount.end(), 0);
+            std::fill(brightColumn.begin(), brightColumn.end(), 0);
+            for (int y = ys[by]; y < ys[by + 1]; ++y) {
+                for (int bx = 0; bx < cols; ++bx) {
+                    double sum = 0.0;
+                    int count = 0, brightRow = 0;
+                    for (int x = xs[bx]; x < xs[bx + 1]; ++x) {
+                        const int i = y * nx + x;
+                        if (weight[i] == 1) {
+                            const float value = std::clamp(normap[i], -3.5f, 3.5f);
+                            sum += value;
+                            ++count;
+                            colSum[x] += value;
+                            ++colCount[x];
+                        } else if (weight[i] == 2 && normap[i] >= LensingConfig::source_thresh) {
+                            if (y > 0 && y + 1 < ny && weight[i - nx] == 1 && weight[i + nx] == 1) ++brightRow;
+                            if (x > 0 && x + 1 < nx && weight[i - 1] == 1 && weight[i + 1] == 1) ++brightColumn[x];
+                        }
                     }
+                    const int index = y * cols + bx;
+                    if (count) xmap[index] = static_cast<float>(sum / std::sqrt(count));
+                    xflag[index] = brightTrack(brightRow, xs[bx + 1] - xs[bx]);
                 }
-                if (nvalid > 0) {
-                    size_t index = static_cast<size_t>(y_block * nx + x);
-                    ymap[index] = sum / std::sqrt(static_cast<float>(nvalid));
-                    yvalid[index] = 1U;
-                }
+            }
+            for (int x = 0; x < nx; ++x) {
+                const int index = x * rows + by;
+                if (colCount[x]) ymap[index] = static_cast<float>(colSum[x] / std::sqrt(colCount[x]));
+                yflag[index] = brightTrack(brightColumn[x], ys[by + 1] - ys[by]);
             }
         }
-
-        float sig_y = 0.0f, med_y = 0.0f;
-        getStripeSigMed(ymap, yvalid, sig_y, med_y);
-        for (int x = 0; x < nx; ++x) {
-            for (int y_block = 0; y_block < numy; ++y_block) {
-                size_t index = static_cast<size_t>(y_block * nx + x);
-                if (yvalid[index] != 0U && sig_y > 0.0f
-                    && std::abs(ymap[index] - med_y) > sig_y * 4.0f) {
-                    int starty = y_block * y_smooth;
-                    int endy = std::min(starty + y_smooth, ny);
-                    for (int y = starty; y < endy; ++y) {
-                        weight[y * nx + x] = 0;
-                    }
-                }
-            }
+        // Decide both directions before applying either mask. The second
+        // projection must see the same unmodified source footprints as the first.
+        rejectStripes(xmap, cols, xflag, [&](int i, double minimum) {
+            const int bx = i % cols;
+            return supportedBySky(nx, ny, normap, weight, xs[bx], xs[bx + 1], i / cols, true, minimum);
+        });
+        rejectStripes(ymap, rows, yflag, [&](int i, double minimum) {
+            const int by = i % rows;
+            return supportedBySky(nx, ny, normap, weight, ys[by], ys[by + 1], i / rows, false, minimum);
+        });
+        for (int i = 0; i < static_cast<int>(xflag.size()); ++i) {
+            if (!xflag[i]) continue;
+            const int y = i / cols, bx = i % cols;
+            const auto row = weight.begin() + y * nx;
+            std::fill(row + xs[bx], row + xs[bx + 1], 0);
         }
-
-        int numx = (nx + x_smooth - 1) / x_smooth;
-        std::vector<float> xmap(numx * ny, 0.0f);
-        std::vector<unsigned char> xvalid(numx * ny, 0U);
-        for (int y = 0; y < ny; ++y) {
-            for (int x_block = 0; x_block < numx; ++x_block) {
-                int startx = x_block * x_smooth;
-                int endx = std::min(startx + x_smooth, nx);
-                float sum = 0.0f;
-                int nvalid = 0;
-                for (int x = startx; x < endx; ++x) {
-                    if (weight[y * nx + x] == 1) {
-                        sum += normap[y * nx + x];
-                        ++nvalid;
-                    }
-                }
-                if (nvalid > 0) {
-                    size_t index = static_cast<size_t>(y * numx + x_block);
-                    xmap[index] = sum / std::sqrt(static_cast<float>(nvalid));
-                    xvalid[index] = 1U;
-                }
-            }
-        }
-
-        float sig_x = 0.0f, med_x = 0.0f;
-        getStripeSigMed(xmap, xvalid, sig_x, med_x);
-        for (int y = 0; y < ny; ++y) {
-            for (int x_block = 0; x_block < numx; ++x_block) {
-                size_t index = static_cast<size_t>(y * numx + x_block);
-                if (xvalid[index] != 0U && sig_x > 0.0f
-                    && std::abs(xmap[index] - med_x) > sig_x * 4.0f) {
-                    int startx = x_block * x_smooth;
-                    int endx = std::min(startx + x_smooth, nx);
-                    for (int x = startx; x < endx; ++x) {
-                        weight[y * nx + x] = 0;
-                    }
-                }
-            }
+        for (int i = 0; i < static_cast<int>(yflag.size()); ++i) {
+            if (!yflag[i]) continue;
+            const int x = i / rows, by = i % rows;
+            for (int y = ys[by]; y < ys[by + 1]; ++y) weight[y * nx + x] = 0;
         }
     }
 
     // ==========================================
-    // Function: Detect stellar halo affected regions
-    // Method: Match F77 detect_stellar_halo by smoothing the full normalized map before threshold-connected component masking.
+    // Function: Mask large positive halos in the smoothed signal-to-noise map
+    // Method: Apply the area threshold to complete eight-connected islands.
     // ==========================================
     void detectStellarHalo(int nx, int ny, const std::vector<float>& normap, std::vector<int>& weight,
                            int npmax, double defect_halo_thresh) {
         std::vector<float> smoothed = normap;
         ImageProcessing::smoothImage55(nx, ny, smoothed, 1);
-
-        std::vector<int> dmark(nx * ny, 0);
-        for (int i = 0; i < nx * ny; ++i) {
-            if (smoothed[i] >= defect_halo_thresh) {
-                dmark[i] = 1;
-            }
-        }
-
-        for (int x = 0; x < nx; ++x) {
-            for (int y = 0; y < ny; ++y) {
-                int idx = y * nx + x;
-                if (dmark[idx] == 1) {
-                    std::vector<int> component;
-                    component.push_back(idx);
-                    dmark[idx] = -1;
-
-                    bool toobig = false;
-                    size_t head = 0;
-                    while (head < component.size()) {
-                        int curr = component[head++];
-                        int cx = curr % nx;
-                        int cy = curr / nx;
-
-                        for (int dx = -1; dx <= 1; ++dx) {
-                            int nx_val = cx + dx;
-                            if (nx_val < 0 || nx_val >= nx) continue;
-                            for (int dy = -1; dy <= 1; ++dy) {
-                                int ny_val = cy + dy;
-                                if (ny_val < 0 || ny_val >= ny) continue;
-
-                                int nidx = ny_val * nx + nx_val;
-                                if (dmark[nidx] == 1) {
-                                    component.push_back(nidx);
-                                    dmark[nidx] = -1;
-                                    if (component.size() == static_cast<size_t>(npmax)) {
-                                        toobig = true;
-                                        break;
-                                    }
-                                } else if (dmark[nidx] > 1) {
-                                    toobig = true;
-                                    break;
-                                }
-                            }
-                            if (toobig) break;
-                        }
-                        if (toobig) break;
-                    }
-
-                    if (toobig) {
-                        for (int p : component) {
-                            dmark[p] = npmax;
-                            weight[p] = 0;
-                        }
-                    } else {
-                        int nb = static_cast<int>(component.size());
-                        for (int p : component) {
-                            dmark[p] = nb;
-                        }
-                    }
-                }
-            }
-        }
+        labelRegions(nx, ny, weight, [&](std::size_t i) {
+            return smoothed[i] >= defect_halo_thresh;
+        }, npmax, 0);
     }
 
     // ==========================================
-    // Function: Detect large negative dent regions
-    // Method: Match F77 detect_dent connected-component traversal and area_max masking.
+    // Function: Mask extended negative excursions
+    // Method: Apply the area threshold to complete eight-connected islands.
     // ==========================================
     void detectDent(int nx, int ny, const std::vector<float>& normap, std::vector<int>& weight,
                     int npmax, double defect_halo_thresh) {
-        std::vector<int> dmark(nx * ny, 0);
-        for (int i = 0; i < nx * ny; ++i) {
-            if (normap[i] <= -defect_halo_thresh) {
-                dmark[i] = 1;
-            }
-        }
-
-        for (int x = 0; x < nx; ++x) {
-            for (int y = 0; y < ny; ++y) {
-                int idx = y * nx + x;
-                if (dmark[idx] == 1) {
-                    std::vector<int> component;
-                    component.push_back(idx);
-                    dmark[idx] = -1;
-
-                    bool toobig = false;
-                    size_t head = 0;
-                    while (head < component.size()) {
-                        int curr = component[head++];
-                        int cx = curr % nx;
-                        int cy = curr / nx;
-
-                        for (int dx = -1; dx <= 1; ++dx) {
-                            int nx_val = cx + dx;
-                            if (nx_val < 0 || nx_val >= nx) continue;
-                            for (int dy = -1; dy <= 1; ++dy) {
-                                int ny_val = cy + dy;
-                                if (ny_val < 0 || ny_val >= ny) continue;
-
-                                int nidx = ny_val * nx + nx_val;
-                                if (dmark[nidx] == 1) {
-                                    component.push_back(nidx);
-                                    dmark[nidx] = -1;
-                                    if (component.size() == static_cast<size_t>(npmax)) {
-                                        toobig = true;
-                                        break;
-                                    }
-                                } else if (dmark[nidx] > 1) {
-                                    toobig = true;
-                                    break;
-                                }
-                            }
-                            if (toobig) break;
-                        }
-                        if (toobig) break;
-                    }
-
-                    if (toobig) {
-                        for (int p : component) {
-                            dmark[p] = npmax;
-                            weight[p] = 0;
-                        }
-                    } else {
-                        int nb = static_cast<int>(component.size());
-                        for (int p : component) {
-                            dmark[p] = nb;
-                        }
-                    }
-                }
-            }
-        }
+        labelRegions(nx, ny, weight, [&](std::size_t i) {
+            return normap[i] <= -defect_halo_thresh;
+        }, npmax, 0);
     }
 
 }

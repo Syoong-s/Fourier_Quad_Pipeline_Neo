@@ -63,3 +63,17 @@ stage1-test: $(filter-out main.o,$(OBJS))
 	    done
 
 .PHONY: stage1-test
+
+# Exercise the science-mask, sky metadata and source/noise contracts together.
+main-science-test: $(filter-out main.o,$(OBJS))
+	@set -eu; test_dir=$$(mktemp -d /tmp/fq-main-science-XXXXXX); \
+	    trap 'rm -rf "$$test_dir"' EXIT; \
+	    $(AR) rcs "$$test_dir/pipeline.a" $^; \
+	    $(CXX) $(CPPFLAGS) $(filter-out -MMD -MP,$(CXXFLAGS)) $(LDFLAGS) \
+	        tests/MainProcessScienceTest.cpp "$$test_dir/pipeline.a" $(LDLIBS) -o "$$test_dir/science"; \
+	    "$$test_dir/science" "$$test_dir"; \
+	    $(CXX) $(CPPFLAGS) $(filter-out -MMD -MP,$(CXXFLAGS)) $(LDFLAGS) \
+	        tests/RuntimeConfigTest.cpp "$$test_dir/pipeline.a" $(LDLIBS) -o "$$test_dir/config"; \
+	    "$$test_dir/config" pipeline.example.ini
+
+.PHONY: main-science-test

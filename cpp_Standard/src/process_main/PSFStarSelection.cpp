@@ -1668,6 +1668,26 @@ void updateTopK(
 }
 
 // ==========================================
+// Function: Estimate a Type 4 upper limit for the nearest power distance
+// Method: Each locus candidate contributes once. The separation between the
+//         median and the Gaussian one-sigma lower quantile measures scatter
+//         without using the upper tail or a peak from a few near-equal pairs.
+// ==========================================
+double type4MinChiCut(std::vector<double> minima, double multiplier) {
+    constexpr double lower_quantile = 0.15865525393145707;
+    constexpr std::size_t min_samples = 30;
+    minima.erase(std::remove_if(minima.begin(), minima.end(),
+        [](double x) { return !std::isfinite(x) || x < 0.0; }), minima.end());
+    if (minima.size() < min_samples || !std::isfinite(multiplier) || multiplier <= 0.0) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    std::sort(minima.begin(), minima.end());
+    const double center = sortedQuantile(minima, 0.5);
+    const double width = center - sortedQuantile(minima, lower_quantile);
+    return width > 0.0 ? center + multiplier * width : std::numeric_limits<double>::quiet_NaN();
+}
+
+// ==========================================
 // Function: Select capped exposure-wide large-size minChi references
 // Method: Sort the top fraction by size/chip/star, then apply a per-chip cap
 //         without filling from candidates below the exposure-wide pool.

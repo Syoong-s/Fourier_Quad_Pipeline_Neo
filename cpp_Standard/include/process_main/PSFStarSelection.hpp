@@ -13,6 +13,13 @@ namespace Internal {
 inline constexpr int PSFCountHistogramBinWidth = 2;
 
 // ==========================================
+// Function: Estimate a stable Type 4 threshold from one nearest distance per star
+// Method: Use a median and lower-side quantile. Return NaN when there is
+//         insufficient support for the caller to replace its reference cut.
+// ==========================================
+double type4MinChiCut(std::vector<double> minima, double multiplier);
+
+// ==========================================
 // Structure: Describe the inclusive central Fourier window used by PSF chi
 // Method: Derive one shared bound pair from the square stamp side length.
 // ==========================================

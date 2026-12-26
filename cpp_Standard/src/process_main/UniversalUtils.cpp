@@ -209,10 +209,14 @@ namespace UniversalUtils {
         const std::size_t x_offset = static_cast<std::size_t>(x) * x_terms_;
         const std::size_t y_offset = static_cast<std::size_t>(y) * y_terms_;
         double value = 0.0;
-        for (int term = 0; term < term_count_; ++term) {
-            const double basis = x_powers_[x_offset + term % x_terms_]
-                               * y_powers_[y_offset + term / x_terms_];
-            value += basis * coefficients[term];
+        int term = 0;
+        for (int py = 0; py < y_terms_; ++py) {
+            const double y_power = y_powers_[y_offset + py];
+            const int terms = std::min(x_terms_, term_count_ - term);
+            for (int px = 0; px < terms; ++px, ++term) {
+                const double basis = x_powers_[x_offset + px] * y_power;
+                value += basis * coefficients[term];
+            }
         }
         return value;
     }

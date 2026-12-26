@@ -239,10 +239,30 @@ namespace FitsIO {
     }
 
     // ==========================================
-    // Function: Read image pixels
-    // Method: Return one compact failure sentinel for every FITS read error.
+    // Function: Read an optional positive integer identity or profile spacing
+    // Method: Preserve the distinction between absent (0) and invalid (-1).
+    //         CFITSIO's TINT conversion alone can silently truncate a real.
     // ==========================================
-    bool readImage(const std::string& filename, int& nx, int& ny, std::vector<float>& data) {
+    static int optionalPositiveInteger(fitsfile* file, const char* key) {
+        int status = 0, number = 0;
+        char value[FLEN_VALUE] = {}, type = 0;
+        fits_write_errmark();
+        fits_read_keyword(file, key, value, nullptr, &status);
+        if (status == 0) fits_get_keytype(value, &type, &status);
+        if (status == 0 && type == 'I') {
+            fits_read_key(file, TINT, key, &number, nullptr, &status);
+        }
+        fits_clear_errmark();
+        if (status == KEY_NO_EXIST) return 0;
+        return status == 0 && number > 0 ? number : -1;
+    }
+
+    // ==========================================
+    // Function: Read image pixels and optional physical detector identity
+    // Method: Read metadata from the same handle and map undefined pixels to NaN.
+    // ==========================================
+    bool readImage(const std::string& filename, int& nx, int& ny, std::vector<float>& data,
+                   int* ccd) {
         fitsfile* fptr = nullptr;
         int status = 0;
         fits_open_file(&fptr, filename.c_str(), READONLY, &status);
@@ -252,10 +272,12 @@ namespace FitsIO {
             markReadFailure(nx, ny, data);
             return false;
         }
+        if (ccd) *ccd = optionalPositiveInteger(fptr, InitConfig::CCDNUM_KEYWORD);
         long naxes[2] = {0, 0};
         int nfound = 0;
         fits_read_keys_lng(fptr, "NAXIS", 1, 2, naxes, &nfound, &status);
-        if (status != 0 || nfound != 2) {
+        if (status != 0 || nfound != 2 || naxes[0] <= 0 || naxes[1] <= 0
+            || naxes[0] > std::numeric_limits<int>::max() / naxes[1]) {
             std::cerr << "Failed to read NAXIS keywords of: " << filename << std::endl;
             markReadFailure(nx, ny, data);
             closeAfterFailure(fptr);
@@ -266,7 +288,7 @@ namespace FitsIO {
 
         data.resize(nx * ny);
         long fpixel[2] = {1, 1};
-        float nullval = 0.0f;
+        float nullval = std::numeric_limits<float>::quiet_NaN();
         int anynull = 0;
         fits_read_pix(fptr, TFLOAT, fpixel, nx * ny, &nullval, data.data(), &anynull, &status);
         if (status != 0) {
@@ -285,16 +307,51 @@ namespace FitsIO {
     }
 
     // ==========================================
+    // Function: Match a calibration image to a physical detector
+    // Method: Preserve headerless same-name maps. A remap requires direct
+    //         evidence from both headers, even if all axes are identical.
+    // ==========================================
+    bool readCalibration(const std::string& filename, int& nx, int& ny, std::vector<float>& data,
+                         int expected_ccd, bool require_ccd) {
+        int actual = 0;
+        if (!readImage(filename, nx, ny, data, &actual)) return false;
+        if (expected_ccd > 0 && (actual == expected_ccd || (!require_ccd && actual == 0))) {
+            return true;
+        }
+        std::cerr << "Calibration identity mismatch for " << filename
+                  << " expected CCDNUM=" << expected_ccd << " found=" << actual << '\n';
+        markReadFailure(nx, ny, data);
+        return false;
+    }
+
+    // ==========================================
+    // Function: Read the detector-specific flat for both preprocessing and extraction
+    // Method: Prefer physical CCDNUM when present. Keep explicit input paths
+    //         available to single-chip callers and validate their identity too.
+    // ==========================================
+    bool readFlatField(const std::string& directory, int suffix, int science_ccd,
+                       int& nx, int& ny, std::vector<float>& data, const std::string& override_path) {
+        if (science_ccd < 0 || suffix <= 0) return false;
+        const int detector = science_ccd > 0 ? science_ccd : suffix;
+        std::ostringstream name;
+        name << directory << "/flat_" << std::setw(2) << std::setfill('0')
+             << detector << "_weight.fits";
+        return readCalibration(override_path.empty() ? name.str() : override_path,
+                               nx, ny, data, detector, detector != suffix);
+    }
+
+    // ==========================================
     // Function: Read normalized pixels and Stage-1 coefficient metadata
-    // Method: Keep one READONLY FITS handle open while reading dimensions, image pixels, and the
-    //         exact long-string coefficient contract for every configured amplifier.
+    // Method: Check both the legacy amplifier polynomials and the optional
+    //         residual sky profile. Reject any partial coefficient family.
     // ==========================================
     bool readNormHDU(const std::string& filename, int& nx, int& ny, std::vector<float>& data,
                      std::vector<double>& bg_coeffs, std::vector<double>& sig_coeffs,
-                     int ccd_split, int nbg) {
+                     int ccd_split, int nbg, SkyProfiles* profiles) {
         data.clear();
         bg_coeffs.clear();
         sig_coeffs.clear();
+        if (profiles) *profiles = {};
 
         if ((ccd_split != 1 && ccd_split != 2) || nbg <= 0) {
             std::cerr << "Invalid norm FITS coefficient configuration: " << filename << std::endl;
@@ -347,7 +404,7 @@ namespace FitsIO {
         }
         data.assign(pixel_count, 0.0f);
         long fpixel[2] = {1, 1};
-        float nullval = 0.0f;
+        float nullval = std::numeric_limits<float>::quiet_NaN();
         int anynull = 0;
         fits_read_pix(fptr, TFLOAT, fpixel, static_cast<long>(pixel_count), &nullval,
                       data.data(), &anynull, &status);
@@ -382,6 +439,26 @@ namespace FitsIO {
             sig_coeffs.insert(sig_coeffs.end(), amplifier_sig2.begin(), amplifier_sig2.end());
         }
 
+        // Old products lack both keys. Refuse a partial new header to avoid
+        // using different backgrounds for detection and stamp measurement.
+        SkyProfiles sky;
+        sky.spacing = optionalPositiveInteger(fptr, "FQSKYBIN");
+        if (sky.spacing == 0) {
+            char card[FLEN_CARD] = {};
+            fits_write_errmark();
+            fits_read_card(fptr, "FQSKY", card, &status);
+            fits_clear_errmark();
+            if (status != KEY_NO_EXIST) {
+                std::cerr << "Missing residual sky spacing: " << filename << std::endl;
+                return failRead();
+            }
+            status = 0;
+        } else if (sky.spacing < 0
+                   || !readCoefficientKeyword(fptr, "FQSKY", sky.count(nx, ny, ccd_split), sky.values)) {
+            std::cerr << "Invalid residual sky profile: " << filename << std::endl;
+            return failRead();
+        }
+
         int close_status = 0;
         fits_close_file(fptr, &close_status);
         if (close_status != 0) {
@@ -391,6 +468,7 @@ namespace FitsIO {
             sig_coeffs.clear();
             return false;
         }
+        if (profiles) *profiles = std::move(sky);
         return true;
     }
 
@@ -554,11 +632,13 @@ namespace FitsIO {
 
     // ==========================================
     // Function: Read image and WCS parameters
-    // Method: Preserve F77 readimage_para sentinel semantics on read failure.
+    // Method: Preserve the read-failure sentinel and optionally report the
+    //         detector identity so Stage 1 can check its DQ association.
     // ==========================================
     bool readImagePara(const std::string& filename, int& nx, int& ny, std::vector<float>& data,
-                       WCSParams& wcs, std::string* sip_error) {
+                       WCSParams& wcs, std::string* sip_error, int* ccd) {
         wcs.sip.reset();
+        if (ccd) *ccd = 0;
         if (sip_error) sip_error->clear();
         fitsfile* fptr = nullptr;
         int status = 0;
@@ -573,7 +653,8 @@ namespace FitsIO {
         int nfound = 0;
         long naxes[2] = {0, 0};
         fits_read_keys_lng(fptr, "NAXIS", 1, 2, naxes, &nfound, &status);
-        if (status != 0 || nfound != 2) {
+        if (status != 0 || nfound != 2 || naxes[0] <= 0 || naxes[1] <= 0
+            || naxes[0] > std::numeric_limits<int>::max() / naxes[1]) {
             std::cerr << "Failed to read NAXIS keywords of: " << filename << std::endl;
             markReadFailure(nx, ny, data);
             closeAfterFailure(fptr);
@@ -614,10 +695,11 @@ namespace FitsIO {
             return false;
         }
 
+        if (ccd) *ccd = optionalPositiveInteger(fptr, InitConfig::CCDNUM_KEYWORD);
         if (sip_error) *sip_error = readSipHeader(fptr, wcs.sip);
         data.resize(nx * ny);
         long fpixel[2] = {1, 1};
-        float nullval = 0.0f;
+        float nullval = std::numeric_limits<float>::quiet_NaN();
         int anynull = 0;
         fits_read_pix(fptr, TFLOAT, fpixel, nx * ny, &nullval, data.data(), &anynull, &status);
         if (status != 0) {
@@ -731,15 +813,14 @@ namespace FitsIO {
 
     // ==========================================
     // Function: Write normalized pixels and Stage-1 coefficient metadata
-    // Method: Copy the template primary HDU, write one CFITSIO long-string keyword per amplifier
-    //         and coefficient family, then write the normalized image. A non-valid norm sentinel
-    //         may be serialized without metadata so existing invalid-chip filtering is preserved;
-    //         every valid norm image requires the complete coefficient contract.
+    // Method: Preserve the template WCS, discard the science storage scaling
+    //         and write a new floating image with all fitted coefficient families.
+    //         Only a failure sentinel may omit the model.
     // ==========================================
     bool writeNormHDU(const std::string& templateFile, const std::string& filename, int nx, int ny,
                       const std::vector<float>& data, const std::vector<double>& bg_coeffs,
                       const std::vector<double>& sig_coeffs, int ccd_split, int nbg,
-                      bool used_input_sip) {
+                      bool used_input_sip, const SkyProfiles& profiles) {
         if (nx <= 0 || ny <= 0 || (ccd_split != 1 && ccd_split != 2) || nbg <= 0) {
             std::cerr << "Invalid norm FITS output configuration: " << filename << std::endl;
             return false;
@@ -760,6 +841,13 @@ namespace FitsIO {
 
         const bool metadata_ready = bg_coeffs.size() == bg_count
                                  && sig_coeffs.size() == sig_count;
+        if (metadata_ready && (profiles.spacing < 0 ||
+            profiles.values.size() != profiles.count(nx, ny, ccd_split) ||
+            !std::all_of(profiles.values.begin(), profiles.values.end(),
+                         [](double v) { return std::isfinite(v); }))) {
+            std::cerr << "Invalid residual sky profile geometry: " << filename << std::endl;
+            return false;
+        }
         const bool invalid_norm_marker = data[0] >= 0.0f || data[0] < -99990.0f;
         if (!metadata_ready && !invalid_norm_marker) {
             std::cerr << "Missing norm FITS coefficient metadata: " << filename << std::endl;
@@ -784,28 +872,38 @@ namespace FitsIO {
             failFitsOutput("create FITS output", filename, status);
         }
 
-        fits_copy_hdu(infptr, outfptr, 0, &status);
-        if (status != 0) {
-            failFitsOutput("copy FITS template HDU", filename, status);
+        fits_copy_header(infptr, outfptr, &status);
+        if (status != 0) failFitsOutput("copy FITS template header", filename, status);
+
+        // An integer BLANK, scaling, old checksums and the previous sky model
+        // refer to the input pixels. No science data need to be copied.
+        for (const char* key : {"BLANK", "BSCALE", "BZERO", "CHECKSUM", "DATASUM",
+                                "BGCO", "SIGCO", "BG1CO", "BG2CO", "SIG1CO", "SIG2CO",
+                                "FQSKYBIN", "FQSKY", "FQSIPUSE"}) {
+            fits_write_errmark();
+            fits_delete_key(outfptr, key, &status);
+            fits_clear_errmark();
+            if (status == KEY_NO_EXIST) status = 0;
+            if (status != 0) failFitsOutput("clear inherited FITS metadata", filename, status);
         }
+        long axes[2] = {nx, ny};
+        fits_resize_img(outfptr, FLOAT_IMG, 2, axes, &status);
+        fits_set_bscale(outfptr, 1., 0., &status);
+        if (status != 0) failFitsOutput("set norm FITS geometry", filename, status);
 
         if (used_input_sip) {
             int used = 1;
             fits_update_key(outfptr, TLOGICAL, "FQSIPUSE", &used,
                             "Stage 1 used input SIP WCS for Gaia projection", &status);
-        } else {
-            // An input derived from an earlier norm may carry a stale flag.
-            fits_write_errmark();
-            fits_delete_key(outfptr, "FQSIPUSE", &status);
-            fits_clear_errmark();
-            if (status == KEY_NO_EXIST) status = 0;
         }
         if (status != 0) failFitsOutput("write SIP usage flag", filename, status);
 
-        int bitpix = -32;
-        fits_update_key(outfptr, TINT, "BITPIX", &bitpix, nullptr, &status);
-        if (status != 0) {
-            failFitsOutput("write FITS header", filename, status);
+        if (metadata_ready && profiles.spacing > 0) {
+            int spacing = profiles.spacing;
+            const auto payload = serializeCoefficients(profiles.values, 0, profiles.values.size());
+            fits_write_key(outfptr, TINT, "FQSKYBIN", &spacing, "Minimum residual sky bin size in pixels", &status);
+            fits_write_key_longstr(outfptr, "FQSKY", payload.c_str(), "Residual sky X Y by amp", &status);
+            if (status != 0) failFitsOutput("write residual sky profile", filename, status);
         }
 
         if (metadata_ready) {

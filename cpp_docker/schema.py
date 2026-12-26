@@ -1,7 +1,7 @@
 """INI key catalogue; shared by template generation and configuration checks."""
 from collections import OrderedDict
 
-# kind: path, relative_path, bool, int, positive, nonnegative, float,
+# kind: path, relative_path, bool, int, positive, nonnegative, float, nonnegative_float,
 #       text, tokens, datasets, columns, or a | separated set of strings.
 COMMON = OrderedDict([
     ('process', OrderedDict([
@@ -64,6 +64,8 @@ LENSING_COMMON = OrderedDict([
     ('astrometry_cat', ('path', 'Gaia tile directory read by the main phase.')),
     ('source_cat', ('path', 'Source tiles: aliases extcat.output_directory.')),
     ('ccd_split', ('int', 'CCD partition: 1 for the whole CCD, 2 for amplifier halves.')),
+    ('detection_sigma_type', ('int', 'Stage 3 detection in both catalogue modes. 1 uses the fitted plane (default), 2 uses a local sky correction.')),
+    ('projected_sigma_tau', ('nonnegative_float', 'Shrink only the projected check for ext_cat=1, detection_sigma_type=2 and NstampType=2 or 3. 0 disables shrinkage (default), 0.01 means 1%.')),
     ('gal_smooth', ('nonnegative', 'Galaxy-stamp smoothing selector; non-negative.')),
     ('star_smooth', ('nonnegative', 'Star-stamp smoothing selector; non-negative.')),
     ('pixel_size', ('float', 'Pixel scale in arcsec/pixel; positive.')),

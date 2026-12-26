@@ -8,11 +8,26 @@
 #include <cstddef>
 
 namespace ImageProcessing {
+    // ==========================================
+    // Function: Specify the source to associate with the current stamp
+    // Method: Measure subpixel offsets from its centre pixel and keep the
+    //         original policy for legacy and fixed-centre photometry callers.
+    // ==========================================
+    struct SourceAnchor {
+        enum Mode { NearestCore, BlindPeak, Projected } mode = NearestCore;
+        double dx = 0.0, dy = 0.0;
+        double tolerance = 0.0;
+        // Optional width for projected association thresholds in science units.
+        // Zero uses the catalogue width. Photometry always uses the catalogue width.
+        double projectedSigma = 0.0;
+    };
+
     // Source detection & masking
     void markSource(int n, const std::vector<float>& stamp, std::vector<int>& weight, double sig, 
                     double source_thresh, double core_thresh, int boundx[2], int boundy[2], 
                     double& total_flux, int& total_area, double& peak, double& half_light_flux, 
-                    int& half_light_area, int& flag, double& radius, int& xp, int& yp);
+                    int& half_light_area, int& flag, double& radius, int& xp, int& yp,
+                    SourceAnchor anchor = {});
 
     void markNoise(int n, const std::vector<float>& stamp, std::vector<int>& weight, double sig,
                    double source_thresh, double core_thresh);
@@ -122,7 +137,7 @@ namespace ImageProcessing {
     void getPowerShape(int nx, int ny, const std::vector<float>& power, double& e, double thresh_ratio);
 
     // Background statistics
-    void getSigMed(int nx, int ny, const std::vector<float>& image, float& sig, float& med);
+    void getSigMed(int nx, int ny, const std::vector<float>& image, float& sig, float& med, int stride = 0);
     void getEntropy(int nx, int ny, const std::vector<float>& image, double sig, double med, int r, std::vector<float>& entropy);
 
     // Background continuous removal

@@ -268,6 +268,10 @@ bool applyIniValue(const std::string& section,const std::string& key,const std::
         if (key=="astrometry_cat") { std::string v; if (!decodeString(raw,v,reason)) return false; config.lensing.astrometry_cat=v; return true; }
         if (key=="source_cat") { std::string v; if (!decodeString(raw,v,reason)) return false; config.extcat.output_directory=v; return true; }
         if (key=="ccd_split") return parseSignedInteger(raw,config.lensing.ccd_split,false, false) || (reason="expected int integer",false);
+        if (key=="detection_sigma_type" || key=="detectionsigmatype")
+            return parseSignedInteger(raw,config.lensing.detection_sigma_type,false,false) || (reason="expected 1 or 2",false);
+        if (key=="projected_sigma_tau" || key=="projectedsigmatau")
+            return parseDouble(raw,config.lensing.projected_sigma_tau) || (reason="expected a finite nonnegative number",false);
         if (key=="gal_smooth") return parseSignedInteger(raw,config.lensing.gal_smooth,false, true) || (reason="expected nonnegative integer",false);
         if (key=="star_smooth") return parseSignedInteger(raw,config.lensing.star_smooth,false, true) || (reason="expected nonnegative integer",false);
         if (key=="pixel_size") return parseDouble(raw,config.lensing.pixel_size) || (reason="expected finite number",false);
@@ -350,6 +354,8 @@ RuntimeConfig makeDefaultRuntimeConfig() {
     config.lensing.pofk_mask_radius = LensingConfig::pofk_mask_radius;
     config.lensing.astrometry_cat = LensingConfig::ASTROMETRY_CAT;
     config.lensing.ccd_split = LensingConfig::CCD_split;
+    config.lensing.detection_sigma_type = LensingConfig::DetectionSigmaType;
+    config.lensing.projected_sigma_tau = LensingConfig::ProjectedSigmaTau;
     config.lensing.gal_smooth = LensingConfig::gal_smooth;
     config.lensing.star_smooth = LensingConfig::star_smooth;
     config.lensing.pixel_size = LensingConfig::pixel_size;
@@ -467,6 +473,9 @@ bool validateRuntimeConfig(const RuntimeConfig& config,std::string& error) {
     else if (!valueInSet(lensing.psf_type,{1,2})) error="invalid lensing.psf_type";
     else if (!valueInSet(lensing.psf_ms,{0,1})) error="invalid lensing.psf_ms";
     else if (!valueInSet(lensing.ccd_split,{1,2})) error="lensing.ccd_split must be 1 or 2";
+    else if (!valueInSet(lensing.detection_sigma_type,{1,2})) error="lensing.detection_sigma_type must be 1 or 2";
+    else if (!std::isfinite(lensing.projected_sigma_tau) || lensing.projected_sigma_tau<0.)
+        error="lensing.projected_sigma_tau must be finite and nonnegative";
     else if (!valueInSet(lensing.pofk_mask_radius,{1,2})) error="lensing.pofk_mask_radius must be 1 or 2";
     else if (lensing.process_stage<=0) error="lensing.process_stage must be positive";
     else if (lensing.process_stage % LensingConfig::CATALOG_COMBINE_STAGE_PRIME == 0

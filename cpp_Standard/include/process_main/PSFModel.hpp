@@ -8,6 +8,20 @@
 #include "process_main/LinearSolve.hpp"
 
 namespace PSFModel {
+    namespace Internal {
+        // ==========================================
+        // Function: Fit a polynomial and a constant to a common set of stars
+        // Method: Use one optional positive weight per star and return the
+        //         leverage of that same design for analytic deletion tests.
+        // ==========================================
+        LinearSolve::SolveStatus fitPSFCoefficients(
+            int nsam, const std::vector<float>& image,
+            const std::vector<std::array<double, 2>>& posi,
+            int ns, int npp, int nx, int ny, bool normalize_positions,
+            std::vector<double>& coefficients, LinearSolve::SolveDiagnostics* diagnostics,
+            std::vector<double>* leverage, const std::vector<double>& weights = {});
+    }
+
     struct PcaCacheState {
         std::vector<double> components;
         std::vector<double> mean_psf;

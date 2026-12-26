@@ -381,13 +381,92 @@ namespace ImageProcessing {
     }
 
     // ==========================================
+    // Function: Grow and mask all unrelated islands on a stamp
+    // Method: Expand bright cores and initial bad pixels once, then add
+    //         their two-pixel rim. A collision with the target fails the
+    //         stamp before the caller's weights change.
+    // ==========================================
+    static bool maskNeighbours(int n, const std::vector<float>& stamp, double threshold,
+                               std::vector<int>& mark, std::vector<int>& weight,
+                               std::vector<int>& pending) {
+        for (int i = 0; i < n * n; ++i) {
+            if (mark[i] == 1) pending.push_back(i);
+        }
+        for (std::size_t head = 0; head < pending.size(); ++head) {
+            const int x = pending[head] % n, y = pending[head] / n;
+            for (int yy = std::max(y - 1, 0); yy <= std::min(y + 1, n - 1); ++yy) {
+                for (int xx = std::max(x - 1, 0); xx <= std::min(x + 1, n - 1); ++xx) {
+                    const int i = yy * n + xx;
+                    if (mark[i] == 0 && stamp[i] >= threshold) {
+                        mark[i] = 1;
+                        pending.push_back(i);
+                    }
+                }
+            }
+        }
+        if (pending.empty()) return true;
+        for (const int index : pending) {
+            const int x = index % n, y = index / n;
+            for (int yy = std::max(y - 2, 0); yy <= std::min(y + 2, n - 1); ++yy) {
+                for (int xx = std::max(x - 2, 0); xx <= std::min(x + 2, n - 1); ++xx) {
+                    const int i = yy * n + xx;
+                    if (mark[i] == 2) return false;
+                    mark[i] = 1;
+                }
+            }
+        }
+        for (int i = 0; i < n * n; ++i) {
+            if (mark[i] == 1) weight[i] = 0;
+        }
+        return true;
+    }
+
+    // ==========================================
+    // Function: Confirm faint emission at an external catalogue position
+    // Method: A detached core at most one pixel beyond the footprint limit
+    //         needs an intact, centred aperture with independent spatial
+    //         support. Measure on the plane-subtracted, undecorated stamp.
+    // ==========================================
+    static bool hasProjectedSignal(int n, const std::vector<float>& stamp,
+                                   const std::vector<int>& weight, double sig,
+                                   SourceAnchor anchor, double peakDistance2) {
+        constexpr double radius = 3.5, width = 1.75;
+        const double maxDistance = std::min(3.0, anchor.tolerance + 1.0);
+        if (n < 9 || anchor.tolerance <= 0.0 || peakDistance2 > maxDistance * maxDistance) {
+            return false;
+        }
+        const int cc = n / 2;
+        double flux = 0.0, power = 0.0, mx = 0.0, my = 0.0;
+        for (int y = cc - 4; y <= cc + 4; ++y) {
+            for (int x = cc - 4; x <= cc + 4; ++x) {
+                const double dx = x - cc - anchor.dx, dy = y - cc - anchor.dy;
+                const double r2 = dx * dx + dy * dy;
+                if (r2 > radius * radius) continue;
+                const auto i = stampIndex(x, y, n);
+                if (weight[i] <= 0) return false;
+                const double w = std::exp(-r2 / (2.0 * width * width));
+                const double value = w * stamp[i];
+                flux += value;
+                power += w * w;
+                mx += value * dx;
+                my += value * dy;
+            }
+        }
+        // Use an S/N proxy and require the weighted centroid within one pixel.
+        return flux >= 5.0 * sig * std::sqrt(power) && mx * mx + my * my <= flux * flux;
+    }
+
+    // ==========================================
     // Function: Detect and mask the primary source on a stamp
-    // Method: Mirror F77 mark_source with x as first stamp dimension and y as second dimension.
+    // Method: Grow from the blind detection or the nearest projected core.
+    //         Require the island itself to reach the requested position,
+    //         allowing an offset peak for resolved or asymmetric objects.
     // ==========================================
     void markSource(int n, const std::vector<float>& stamp, std::vector<int>& weight, double sig, 
                     double source_thresh, double core_thresh, int boundx[2], int boundy[2], 
                     double& total_flux, int& total_area, double& peak, double& half_light_flux, 
-                    int& half_light_area, int& flag, double& radius, int& xp, int& yp) {
+                    int& half_light_area, int& flag, double& radius, int& xp, int& yp,
+                    SourceAnchor anchor) {
         
         int cc = n / 2;
         double r2min = n * n * 2.0;
@@ -395,8 +474,21 @@ namespace ImageProcessing {
         int iy = -1;
         double r2_thresh = std::pow(n / 8.0, 2);
 
-        double thresh1 = core_thresh * sig;
-        double thresh2 = source_thresh * sig;
+        // Keep both target and neighbour decisions on one width. The original
+        // sig still normalizes peak and flux and sets the physical saturation cut.
+        const double checkSigma = anchor.mode == SourceAnchor::Projected && anchor.projectedSigma > 0.
+                                ? anchor.projectedSigma : sig;
+        const double thresh1 = core_thresh * checkSigma;
+        const double thresh2 = source_thresh * checkSigma;
+        const auto center = stampIndex(cc, cc, n);
+        if (anchor.mode != SourceAnchor::NearestCore && weight[center] <= 0) {
+            flag = -2;
+            return;
+        }
+        const auto separation2 = [&](int x, int y) {
+            const double dx = x - cc - anchor.dx, dy = y - cc - anchor.dy;
+            return dx * dx + dy * dy;
+        };
 
         std::vector<int> mark(n * n, 0);
 
@@ -405,7 +497,7 @@ namespace ImageProcessing {
                 std::size_t idx = stampIndex(i, j, n);
                 if (stamp[idx] >= thresh1 && weight[idx] > 0) {
                     mark[idx] = 1;
-                    double r2 = std::pow(i - cc, 2) + std::pow(j - cc, 2);
+                    const double r2 = separation2(i, j);
                     if (r2 < r2min) {
                         r2min = r2;
                         ix = i;
@@ -422,6 +514,13 @@ namespace ImageProcessing {
         if (r2min > r2_thresh) {
             flag = -2;
             return;
+        }
+        if (anchor.mode == SourceAnchor::BlindPeak) {
+            if (!(stamp[center] >= thresh2)) {
+                flag = -2;
+                return;
+            }
+            ix = iy = cc;
         }
 
         mark[stampIndex(ix, iy, n)] = 2;
@@ -470,15 +569,24 @@ namespace ImageProcessing {
             }
         }
 
+        if (anchor.mode != SourceAnchor::NearestCore && peak < thresh1) {
+            flag = -2;
+            return;
+        }
+
         half_light_flux = 0.0;
         half_light_area = 0;
         double thresh = peak * 0.5;
         double r2max = 0.0;
+        double closest = r2min;
 
         for (int i = 0; i < n; ++i) {
             for (int j = 0; j < n; ++j) {
                 std::size_t idx = stampIndex(i, j, n);
                 if (mark[idx] == 2) {
+                    if (anchor.mode == SourceAnchor::Projected) {
+                        closest = std::min(closest, separation2(i, j));
+                    }
                     double r_2 = std::pow(i - xp, 2) + std::pow(j - yp, 2);
                     r2max = std::max(r2max, r_2);
                     if (stamp[idx] >= thresh) {
@@ -489,6 +597,15 @@ namespace ImageProcessing {
             }
         }
 
+        // The centre pixel contains the projected position, including a
+        // fractional offset. Zero tolerance therefore tests membership of
+        // that pixel, without requiring the projection to be an integer.
+        if (anchor.mode == SourceAnchor::Projected && closest > anchor.tolerance * anchor.tolerance
+            && mark[center] != 2
+            && !hasProjectedSignal(n, stamp, weight, checkSigma, anchor, separation2(xp, yp))) {
+            flag = -2;
+            return;
+        }
         radius = std::sqrt(r2max);
         total_flux /= sig;
         half_light_flux /= sig;
@@ -499,151 +616,53 @@ namespace ImageProcessing {
         boundy[0] = ymin;
         boundy[1] = ymax;
 
-        changed = 1;
-        while (changed == 1) {
-            changed = 0;
-            for (int i = 0; i < n; ++i) {
-                for (int j = 0; j < n; ++j) {
-                    std::size_t idx = stampIndex(i, j, n);
-                    if (mark[idx] != 1) continue;
-                    mark[idx] = -1;
-                    for (int u = std::max(i - 1, 0); u <= std::min(i + 1, n - 1); ++u) {
-                        for (int v = std::max(j - 1, 0); v <= std::min(j + 1, n - 1); ++v) {
-                            std::size_t uidx = stampIndex(u, v, n);
-                            if (mark[uidx] == 0 && stamp[uidx] >= thresh2) {
-                                mark[uidx] = 1;
-                            }
-                        }
-                    }
-                    changed = 1;
-                }
-            }
+        std::vector<int> pending;
+        if (!maskNeighbours(n, stamp, thresh2, mark, weight, pending)) {
+            flag = -1;
+            return;
         }
-
-        for (int i = 0; i < n; ++i) {
-            for (int j = 0; j < n; ++j) {
-                std::size_t idx = stampIndex(i, j, n);
-                if (mark[idx] != -1) continue;
-                mark[idx] = 1;
-                for (int u = std::max(i - 2, 0); u <= std::min(i + 2, n - 1); ++u) {
-                    for (int v = std::max(j - 2, 0); v <= std::min(j + 2, n - 1); ++v) {
-                        std::size_t uidx = stampIndex(u, v, n);
-                        if (mark[uidx] == 0) {
-                            mark[uidx] = 1;
-                        } else if (mark[uidx] == 2) {
-                            flag = -1;
-                            return;
-                        }
-                    }
-                }
-            }
-        }
-
-        for (int i = 0; i < n; ++i) {
-            for (int j = 0; j < n; ++j) {
-                std::size_t idx = stampIndex(i, j, n);
-                if (mark[idx] == 1) {
-                    mark[idx] = 0;
-                    weight[idx] = 0;
-                }
-            }
-        }
-
         flag = 10;
-        int s = 2;
-        while (s <= 10) {
-            for (int i = 0; i < n; ++i) {
-                for (int j = 0; j < n; ++j) {
-                    std::size_t idx = stampIndex(i, j, n);
-                    if (mark[idx] == s) {
-                        for (int u = std::max(i - 1, 0); u <= std::min(i + 1, n - 1); ++u) {
-                            for (int v = std::max(j - 1, 0); v <= std::min(j + 1, n - 1); ++v) {
-                                std::size_t uidx = stampIndex(u, v, n);
-                                if (mark[uidx] == 0) {
-                                    mark[uidx] = s + 1;
-                                    if (weight[uidx] == 0) {
-                                        flag = mark[uidx] - 2;
-                                        return;
-                                    }
-                                }
-                            }
-                        }
+        if (pending.empty()) return;
+        // Multi-source breadth-first distances reproduce the original
+        // eight-connected flag, without nine full scans of the stamp.
+        pending.clear();
+        for (int y = ymin; y <= ymax; ++y) {
+            for (int x = xmin; x <= xmax; ++x) {
+                if (mark[y * n + x] == 2) pending.push_back(y * n + x);
+            }
+        }
+        for (std::size_t head = 0; head < pending.size(); ++head) {
+            const int index = pending[head];
+            const int distance = mark[index] - 1;
+            if (distance >= flag) break;
+            const int x = index % n, y = index / n;
+            for (int yy = std::max(y - 1, 0); yy <= std::min(y + 1, n - 1); ++yy) {
+                for (int xx = std::max(x - 1, 0); xx <= std::min(x + 1, n - 1); ++xx) {
+                    const int i = yy * n + xx;
+                    if (weight[i] == 0) {
+                        flag = distance;
+                        return;
+                    }
+                    if (mark[i] == 0) {
+                        mark[i] = distance + 2;
+                        pending.push_back(i);
                     }
                 }
             }
-            s++;
         }
     }
 
     // ==========================================
     // Function: Mask detected sources in a noise stamp
-    // Method: Mirror F77 mark_noise with x-major loop order and row-major vector storage.
+    // Method: Use the same connected components and rim as the source stamp.
     // ==========================================
     void markNoise(int n, const std::vector<float>& stamp, std::vector<int>& weight, double sig,
                    double source_thresh, double core_thresh) {
-        double thresh1 = core_thresh * sig;
-        double thresh2 = source_thresh * sig;
-
-        std::vector<int> mark(n * n, 0);
-
-        for (int i = 0; i < n; ++i) {
-            for (int j = 0; j < n; ++j) {
-                std::size_t idx = stampIndex(i, j, n);
-                if (stamp[idx] >= thresh1 && weight[idx] > 0) {
-                    mark[idx] = 1;
-                } else if (weight[idx] == 0) {
-                    mark[idx] = 1;
-                } else {
-                    mark[idx] = 0;
-                }
-            }
+        std::vector<int> mark(n * n), pending;
+        for (int i = 0; i < n * n; ++i) {
+            mark[i] = (stamp[i] >= core_thresh * sig && weight[i] > 0) || weight[i] == 0;
         }
-
-        int changed = 1;
-        while (changed == 1) {
-            changed = 0;
-            for (int i = 0; i < n; ++i) {
-                for (int j = 0; j < n; ++j) {
-                    std::size_t idx = stampIndex(i, j, n);
-                    if (mark[idx] != 1) continue;
-                    mark[idx] = -1;
-                    for (int u = std::max(i - 1, 0); u <= std::min(i + 1, n - 1); ++u) {
-                        for (int v = std::max(j - 1, 0); v <= std::min(j + 1, n - 1); ++v) {
-                            std::size_t uidx = stampIndex(u, v, n);
-                            if (mark[uidx] == 0 && stamp[uidx] >= thresh2) {
-                                mark[uidx] = 1;
-                            }
-                        }
-                    }
-                    changed = 1;
-                }
-            }
-        }
-
-        for (int i = 0; i < n; ++i) {
-            for (int j = 0; j < n; ++j) {
-                std::size_t idx = stampIndex(i, j, n);
-                if (mark[idx] != -1) continue;
-                mark[idx] = 1;
-                for (int u = std::max(i - 2, 0); u <= std::min(i + 2, n - 1); ++u) {
-                    for (int v = std::max(j - 2, 0); v <= std::min(j + 2, n - 1); ++v) {
-                        std::size_t uidx = stampIndex(u, v, n);
-                        if (mark[uidx] == 0) {
-                            mark[uidx] = 1;
-                        }
-                    }
-                }
-            }
-        }
-
-        for (int i = 0; i < n; ++i) {
-            for (int j = 0; j < n; ++j) {
-                std::size_t idx = stampIndex(i, j, n);
-                if (mark[idx] == 1) {
-                    weight[idx] = 0;
-                }
-            }
-        }
+        maskNeighbours(n, stamp, source_thresh * sig, mark, weight, pending);
     }
 
     // ==========================================
@@ -660,7 +679,8 @@ namespace ImageProcessing {
         for (int i = 0; i < nl; ++i) {
             for (int j = 0; j < nl; ++j) {
                 std::size_t idx = stampIndex(i, j, nl);
-                if ((i < d1 || i >= nl - d1 || j < d1 || j >= nl - d1) && weight[idx] == 1) {
+                if ((i < d1 || i >= nl - d1 || j < d1 || j >= nl - d1) && weight[idx] == 1
+                    && std::isfinite(stamp[idx])) {
                     points.push_back({static_cast<double>(i + 1), static_cast<double>(j + 1), static_cast<double>(stamp[idx])});
                 }
             }
@@ -675,11 +695,11 @@ namespace ImageProcessing {
         double aa = 0.0, bb = 0.0, cc = 0.0;
         const bool fitted = UniversalUtils::findSlope2D(
             points, aa, bb, cc, plane ? &plane->covariance : nullptr);
+        if (!fitted) {
+            ierror = -1;
+            return;
+        }
         if (plane) {
-            if (!fitted) {
-                ierror = -1;
-                return;
-            }
             plane->coefficients = {aa, bb, cc};
         }
 
@@ -1600,24 +1620,43 @@ namespace ImageProcessing {
     }
 
     // ==========================================
-    // Function: Estimate robust sigma and median from random samples
-    // Method: Match F77 get_sig_med with exactly 1000 sampled values and 1-based percentile indices.
+    // Function: Estimate detector and entropy quantiles reproducibly
+    // Method: Use stratified four-way mirrored samples, omit non-finite
+    //         pixels and take complementary quantiles. The physical row
+    //         stride can exceed the number of valid horizontal gradients.
     // ==========================================
-    void getSigMed(int nx, int ny, const std::vector<float>& image, float& sig, float& med) {
-        const int npp = 1000;
-        const int margin = 2;
-        std::vector<float> pix(npp);
-
-        for (int i = 0; i < npp; ++i) {
-            int ix = static_cast<int>(NumericalRecipes::ran1() * (nx - 2 * margin)) + margin - 1;
-            int iy = static_cast<int>(NumericalRecipes::ran1() * (ny - 2 * margin)) + margin - 1;
-            pix[i] = image[iy * nx + ix];
+    void getSigMed(int nx, int ny, const std::vector<float>& image, float& sig, float& med, int stride) {
+        sig = med = 0.0f;
+        if (!stride) stride = nx;
+        if (nx <= 0 || ny <= 0 || stride < nx ||
+            image.size() < static_cast<std::size_t>(ny - 1) * stride + nx) return;
+        constexpr std::size_t limit = 8192;
+        const int half = (nx + 1) / 2;
+        const auto count = static_cast<std::size_t>(half) * ((ny + 1) / 2);
+        const auto samples = std::min(count, limit);
+        std::vector<float> pixels;
+        pixels.reserve(4 * samples);
+        for (std::size_t i = 0; i < samples; ++i) {
+            const auto begin = i * count / samples;
+            const auto end = (i + 1) * count / samples;
+            const std::uint32_t offset = static_cast<std::uint32_t>(i) * 2654435769U;
+            const auto index = begin + ((std::uint64_t(offset) * (end - begin)) >> 32);
+            const int x = index % half, y = index / half;
+            const int mx = nx - 1 - x, my = ny - 1 - y;
+            const auto add = [&](int xx, int yy) {
+                const float value = image[yy * stride + xx];
+                if (std::isfinite(value)) pixels.push_back(value);
+            };
+            add(x, y);
+            if (x != mx) add(mx, y);
+            if (y != my) add(x, my);
+            if (x != mx && y != my) add(mx, my);
         }
-
-        std::sort(pix.begin(), pix.end());
-
-        sig = 0.5f * (pix[5 * npp / 6 - 1] - pix[npp / 6 - 1]);
-        med = pix[npp / 2 - 1];
+        if (pixels.empty()) return;
+        std::sort(pixels.begin(), pixels.end());
+        const auto n = pixels.size();
+        sig = 0.5f * (pixels[n - 1 - n / 6] - pixels[n / 6]);
+        med = 0.5f * (pixels[n / 2] + pixels[(n - 1) / 2]);
     }
 
     // ==========================================
@@ -1698,8 +1737,8 @@ namespace ImageProcessing {
     void removeContinuous(int nx, int ny, int map_stride, std::vector<float>& map,
                           const std::function<double(double, int)>& func, int ord) {
         std::vector<float> maps(nx * ny, 0.0f);
-        for (int i = 0; i < nx; ++i) {
-            for (int j = 0; j < ny; ++j) {
+        for (int j = 0; j < ny; ++j) {
+            for (int i = 0; i < nx; ++i) {
                 maps[j * nx + i] = static_cast<float>(
                     func(map[j * map_stride + i], 1));
             }
@@ -1713,8 +1752,8 @@ namespace ImageProcessing {
             smoothImage33(nx, ny, maps);
         }
 
-        for (int i = 0; i < nx; ++i) {
-            for (int j = 0; j < ny; ++j) {
+        for (int j = 0; j < ny; ++j) {
+            for (int i = 0; i < nx; ++i) {
                 float val = static_cast<float>(func(maps[j * nx + i], -1));
                 map[j * map_stride + i] -= val;
             }

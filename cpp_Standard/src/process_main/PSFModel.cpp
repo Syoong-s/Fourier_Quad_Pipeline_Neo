@@ -1211,8 +1211,9 @@ namespace PSFModel {
 
     // ==========================================
     // Function: Build exposure-thresholded same-chip minChi survivor lists
-    // Method: Select capped exposure-wide large-size references, compute every
-    //         same-chip locus pair once, and threshold from reference-all pairs.
+    // Method: Compute every same-chip locus pair once. Type 4 calibrates
+    //         the nearest distance on the same statistic used for selection.
+    //         The capped reference-pair cut remains available as a fallback.
     // ==========================================
     static ActiveIndicesByChip buildMinChiActiveIndices(
         int nchip,
@@ -1253,6 +1254,7 @@ namespace PSFModel {
         }
 
         std::vector<float> threshold_pair_chi;
+        std::vector<double> minima;
         for (int chip_index = 0; chip_index < nchip; ++chip_index) {
             ChipPSFState& chip = state.chips[chip_index];
             std::vector<Internal::MinChiCandidateView> candidates;
@@ -1270,6 +1272,11 @@ namespace PSFModel {
                  star_index < state.getNStar(chip_index); ++star_index) {
                 chip.selection[star_index].min_chi =
                     pair_result.min_chi[star_index];
+                if constexpr (LensingConfig::PsfGroupingType == 4) {
+                    if (chip.selection[star_index].in_size_locus) {
+                        minima.push_back(pair_result.min_chi[star_index]);
+                    }
+                }
             }
             threshold_pair_chi.insert(
                 threshold_pair_chi.end(),
@@ -1277,8 +1284,15 @@ namespace PSFModel {
                 pair_result.threshold_pair_chi.end());
         }
 
-        const float min_chi_threshold = estimateUpperTailThreshold(
-            threshold_pair_chi, LensingConfig::psf_minchi_sigma_cut);
+        double min_chi_threshold = std::numeric_limits<double>::quiet_NaN();
+        if constexpr (LensingConfig::PsfGroupingType == 4) {
+            min_chi_threshold = Internal::type4MinChiCut(
+                std::move(minima), LensingConfig::psf_type4_minchi_sigma);
+        }
+        if (!std::isfinite(min_chi_threshold)) {
+            min_chi_threshold = estimateUpperTailThreshold(
+                threshold_pair_chi, LensingConfig::psf_minchi_sigma_cut);
+        }
         std::cout << "PSF_MINCHI exposure locus=" << locus_count
                   << " references=" << references.size()
                   << " threshold_pairs=" << threshold_pair_chi.size()
@@ -1494,14 +1508,23 @@ namespace PSFModel {
                     const double score = result.scores[i][panel];
                     const bool valid = std::isfinite(cut) && cut > 0.0 && std::isfinite(score);
                     const bool high = valid && score > cut;
-                    const char* color = !valid ? "#87929f" : high ?
+                    const bool extent = result.extended[i] || result.compact_outlier[i];
+                    const char* color = extent ? "#b91c1c" : !valid ? "#87929f" : high ?
                         (result.rejected[i] ? "#b91c1c" : "#c47b00") : "#185e93";
-                    const double opacity = valid && !high ? 0.30 + 0.70 * score / cut : 1.0;
+                    const double opacity = valid && !high && !extent ? 0.30 + 0.70 * score / cut : 1.0;
                     out << "<circle cx=\"" << left + star.x * scale << "\" cy=\""
                         << bottom - star.y * scale << "\" r=\"" << (high ? 3.2 : 2.1)
                         << "\" fill=\"" << color << "\" fill-opacity=\"" << opacity
                         << "\"><title>x=" << star.x << ", y=" << star.y
                         << ", " << labels[panel] << "=" << score << ", cut=" << cut
+                        << ", local size ratio=" << result.size_ratios[i][0]
+                        << ", field size ratio=" << result.size_ratios[i][1]
+                        << ", local moment ratio=" << result.moment_ratios[i][0]
+                        << ", field moment ratio=" << result.moment_ratios[i][1]
+                        << ", local moment delta e=" << result.moment_delta_e[i][0]
+                        << ", field moment delta e=" << result.moment_delta_e[i][1]
+                        << ", moment veto=" << (result.compact_outlier[i] ? "yes" : "no")
+                        << ", size veto=" << (result.extended[i] ? "yes" : "no")
                         << ", morphology=" << (result.rejected[i] ? "rejected" : "retained")
                         << "</title></circle>\n";
                 }
@@ -1509,10 +1532,22 @@ namespace PSFModel {
         }
         out << "<text x=\"14\" y=\"417\"><tspan fill=\"#185e93\">Blue: within cut</tspan>"
                " (darker near cut) &#183; <tspan fill=\"#a36100\">Amber: above cut, retained</tspan>"
-               " &#183; <tspan fill=\"#b91c1c\">Red: above cut, rejected</tspan>"
+               " &#183; <tspan fill=\"#b91c1c\">Red: residual or size rejection</tspan>"
                " &#183; <tspan fill=\"#667381\">Gray: unavailable</tspan></text>\n"
                "<text x=\"14\" y=\"441\">Hover over a source for its CCD coordinates, residual, "
                "cut and selection decision.</text>\n</svg>\n";
+    }
+
+    // ==========================================
+    // Function: Expose the same shape measurements to both Type 4 checks
+    // Method: Borrow the normalized window and retain the original unit-DC
+    //         power sum and exp(-1) core area as independent size measures.
+    // ==========================================
+    static Internal::MorphologyCandidate morphologyCandidate(const ChipPSFState& chip, std::size_t i) {
+        const auto& star = chip.stars[i];
+        const auto& selection = chip.selection[i];
+        return {star[1], star[2], star[8], star[9], &selection.chi_window,
+                selection.full_power_sum, star[ChipPSFState::star_area_index]};
     }
 
     // ==========================================
@@ -1526,8 +1561,7 @@ namespace PSFModel {
         std::vector<std::size_t> indices;
         for (std::size_t i = 0; i < proposed.size(); ++i) {
             if (!proposed[i]) continue;
-            const ChipPSFState::StarRow& star = chip.stars[i];
-            candidates.push_back({star[1], star[2], star[8], star[9], &chip.selection[i].chi_window});
+            candidates.push_back(morphologyCandidate(chip, i));
             indices.push_back(i);
         }
         if (candidates.empty()) {
@@ -1545,6 +1579,8 @@ namespace PSFModel {
         writeMorphologyMap(morphologyMapPath(dirOutput, prefix), prefix, nx, ny, candidates, result);
         std::cout << "PSF_MORPHOLOGY chip=" << prefix << " proposed=" << candidates.size()
                   << " rejected=" << std::count(result.rejected.begin(), result.rejected.end(), true)
+                  << " size_veto=" << std::count(result.extended.begin(), result.extended.end(), true)
+                  << " moment_veto=" << std::count(result.compact_outlier.begin(), result.compact_outlier.end(), true)
                   << " status=" << result.status
                   << " local_e_cut=" << result.cuts[0] << " field_e_cut=" << result.cuts[1]
                   << " local_power_cut=" << result.cuts[2] << " field_power_cut=" << result.cuts[3]
@@ -1753,8 +1789,8 @@ namespace PSFModel {
 
     // ==========================================
     // Function: Select minChi survivors with adaptive pair/fraction elbows
-    // Method: Estimate an exposure pair-chi cut, reuse finite distances for
-    //         per-star bad fractions, and return a provisional list on every path.
+    // Method: Reuse finite pair distances for per-star fractions, then check
+    //         rejected candidates against frozen peers before enforcing the CCD minimum.
     // ==========================================
     static ActiveIndicesByChip selectAdaptivePairFractionCandidates(
         int nchip,
@@ -1909,13 +1945,32 @@ namespace PSFModel {
                     state.chips[chip_index]
                         .selection[star_index].bad_pair_fraction;
             }
-            const Internal::PSFType3ChipSelection chip_selection =
+            Internal::PSFType3ChipSelection chip_selection =
                 Internal::selectPSFType3FractionSurvivors(
                     fractions,
                     has_denominator,
                     apply_fraction_cut,
                     fraction_result.cut,
-                    LensingConfig::nstar_min_local);
+                    0);
+            std::size_t recovered = 0;
+            if (apply_fraction_cut && chip_selection.retained_count < active.size()) {
+                std::vector<Internal::MorphologyCandidate> candidates;
+                candidates.reserve(active.size());
+                for (std::size_t j = 0; j < active.size(); ++j) {
+                    candidates.push_back(morphologyCandidate(state.chips[chip_index], active[j]));
+                    if (!has_denominator[j]) fractions[j] = std::numeric_limits<double>::quiet_NaN();
+                }
+                recovered = Internal::recoverType4Peers(
+                    candidates, pair_result.cut, chip_selection.selected, fractions);
+                chip_selection.retained_count += recovered;
+            }
+            // Keep the existing minimum both before field fitting and after
+            // any spatial rejections. Sparse CCDs cannot borrow another CCD.
+            if (chip_selection.retained_count < LensingConfig::nstar_min_local) {
+                chip_selection.rejected_by_minimum = true;
+                chip_selection.retained_count = 0;
+                std::fill(chip_selection.selected.begin(), chip_selection.selected.end(), false);
+            }
             double fraction_sum = 0.0;
             double fraction_maximum = 0.0;
             for (std::size_t index = 0; index < active.size(); ++index) {
@@ -1941,6 +1996,7 @@ namespace PSFModel {
                       << chip_selection.finite_pair_count
                       << " mean=" << fraction_mean
                       << " max=" << fraction_maximum
+                      << " recovered=" << recovered
                       << " selected=" << chip_selection.retained_count
                       << " minimum_reject="
                       << (chip_selection.rejected_by_minimum ? 1 : 0)
@@ -2258,6 +2314,7 @@ namespace PSFModel {
         std::vector<int> star_indices;
         std::vector<std::array<double, 2>> positions;
         std::vector<float> power;
+        std::vector<double> snr;
     };
 
     // ==========================================
@@ -2286,8 +2343,8 @@ namespace PSFModel {
 
     // ==========================================
     // Function: Gather an ordered subset of one chip's fitting samples
-    // Method: Validate each requested original candidate and copy its position
-    //         and full power stamp into a compact fitting buffer.
+    // Method: Keep each position aligned with its untouched full power
+    //         stamp and, for Type 4, its Stage 3 signal-to-noise ratio.
     // ==========================================
     static bool buildChipFitSamples(
         int chip_index,
@@ -2317,6 +2374,9 @@ namespace PSFModel {
             }
             samples.star_indices.push_back(star_index);
             samples.positions.push_back({x, y});
+            if constexpr (LensingConfig::PsfGroupingType == 4) {
+                samples.snr.push_back(state.getStarPara(chip_index, star_index, 3));
+            }
             samples.power.insert(
                 samples.power.end(),
                 all_power.begin() + static_cast<std::ptrdiff_t>(offset),
@@ -2327,8 +2387,8 @@ namespace PSFModel {
 
     // ==========================================
     // Function: Fit one ordered chip sample set and compute leverage
-    // Method: Honor the independent repository's runtime local/hybrid mode
-    //         and geometry while sharing coefficients and hat diagonals.
+    // Method: Use the runtime coordinate convention and the same Type 4
+    //         weight rule in the initial fit and any optional PRESS refit.
     // ==========================================
     static LinearSolve::SolveStatus fitChipSamples(
         const ChipFitSamples& samples,
@@ -2338,18 +2398,16 @@ namespace PSFModel {
         const int sample_count = static_cast<int>(samples.star_indices.size());
         const LensingRuntimeConfig& lensing =
             RuntimeConfigStore::get().lensing;
-        if (lensing.psf_type == 1) {
-            return itpNormPSF(
+        if (lensing.psf_type == 1 || lensing.psf_type == 2) {
+            std::vector<double> weights;
+            if constexpr (LensingConfig::PsfGroupingType == 4) {
+                weights = Internal::type4FitWeights(samples.snr);
+            }
+            return Internal::fitPSFCoefficients(
                 sample_count, samples.power, samples.positions,
                 LensingConfig::ns, LensingConfig::npl,
-                lensing.chipnx, lensing.chipny,
-                coefficients, &diagnostics, &leverage);
-        }
-        if (lensing.psf_type == 2) {
-            return interpolatePSF(
-                sample_count, samples.power, samples.positions,
-                LensingConfig::ns, LensingConfig::npl,
-                coefficients, &diagnostics, &leverage);
+                lensing.chipnx, lensing.chipny, lensing.psf_type == 1,
+                coefficients, &diagnostics, &leverage, weights);
         }
         MPIFailure::abortWorld(
             "fit PRESS PSF model",
@@ -3289,16 +3347,17 @@ namespace PSFModel {
 
     // ==========================================
     // Function: Fit all PSF-frequency pixels with a shared spatial design
-    // Method: Factor the constant and polynomial designs once, then solve
-    //         contiguous Fourier-pixel blocks as double-precision RHS matrices.
+    // Method: Scale both designs and every power pixel by sqrt(weight).
+    //         Factor each design once. Its hat diagonal also gives the
+    //         fixed-weight leave-one-out correction in the original units.
     // ==========================================
-    static LinearSolve::SolveStatus fitPSFCoefficients(
+    LinearSolve::SolveStatus Internal::fitPSFCoefficients(
         int nsam, const std::vector<float>& image,
         const std::vector<std::array<double, 2>>& posi,
         int ns, int npp, int nx, int ny, bool normalize_positions,
         std::vector<double>& PSF_coe,
         LinearSolve::SolveDiagnostics* diagnostics,
-        std::vector<double>* leverage) {
+        std::vector<double>* leverage, const std::vector<double>& weights) {
         const int pixel_count = ns * ns;
         PSF_coe.assign(static_cast<size_t>(pixel_count) * (npp + 1), 0.0);
 
@@ -3319,6 +3378,9 @@ namespace PSFModel {
 
         Eigen::MatrixXd polynomial_design(nsam, npp);
         Eigen::MatrixXd constant_design = Eigen::MatrixXd::Ones(nsam, 1);
+        if (!weights.empty() && weights.size() != static_cast<std::size_t>(nsam)) {
+            return LinearSolve::SolveStatus::FailedSolver;
+        }
         for (int sample = 0; sample < nsam; ++sample) {
             double xx = posi[sample][0];
             double yy = posi[sample][1];
@@ -3329,8 +3391,15 @@ namespace PSFModel {
             if (!std::isfinite(xx) || !std::isfinite(yy)) {
                 return LinearSolve::SolveStatus::FailedSolver;
             }
+            if (!weights.empty()) {
+                if (!(weights[sample] > 0.0) || !std::isfinite(weights[sample])) {
+                    return LinearSolve::SolveStatus::FailedSolver;
+                }
+                constant_design(sample, 0) = std::sqrt(weights[sample]);
+            }
             for (int term = 0; term < npp; ++term) {
-                polynomial_design(sample, term) = UniversalUtils::fitFunc2(xx, yy, term);
+                polynomial_design(sample, term) = constant_design(sample, 0)
+                                                * UniversalUtils::fitFunc2(xx, yy, term);
             }
         }
         if (!polynomial_design.allFinite()) {
@@ -3387,7 +3456,7 @@ namespace PSFModel {
             rhs.resize(nsam, block_size);
             for (int sample = 0; sample < nsam; ++sample)
                 for (int column = 0; column < block_size; ++column)
-                    rhs(sample, column) = image[
+                    rhs(sample, column) = constant_design(sample, 0) * image[
                         static_cast<size_t>(sample) * pixel_count + first_pixel + column];
 
             status = constant_solver.solve(rhs, constant_solution);
@@ -3424,7 +3493,7 @@ namespace PSFModel {
         int ns, int npp, int nx, int ny, std::vector<double>& PSF_coe,
         LinearSolve::SolveDiagnostics* diagnostics,
         std::vector<double>* leverage) {
-        return fitPSFCoefficients(
+        return Internal::fitPSFCoefficients(
             nsam, image, posi, ns, npp, nx, ny, true,
             PSF_coe, diagnostics, leverage);
     }
@@ -3439,7 +3508,7 @@ namespace PSFModel {
         int ns, int npp, std::vector<double>& PSF_coe,
         LinearSolve::SolveDiagnostics* diagnostics,
         std::vector<double>* leverage) {
-        return fitPSFCoefficients(
+        return Internal::fitPSFCoefficients(
             nsam, image, posi, ns, npp, 1, 1, false,
             PSF_coe, diagnostics, leverage);
     }

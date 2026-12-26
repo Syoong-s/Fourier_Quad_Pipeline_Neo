@@ -5,6 +5,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <limits>
 
 namespace LensingConfig {
     // Compiled camera fallbacks copied into RuntimeConfig before file/CLI overrides.
@@ -81,6 +82,16 @@ namespace LensingConfig {
     constexpr double psf_adaptive_elbow_search_height_fraction = 0.10;  // Elbow candidates must lie below this smoothed main-peak fraction.
     constexpr int psf_morphology_neighbors = 15;  // Other candidates in the same CCD used for the local median PSF.
     constexpr double psf_morphology_sigma_cut = 4.0;  // Type 4 residual cut in units of 1.4826 * MAD.
+    constexpr double psf_type4_minchi_sigma = 3.0;  // Lower-side widths above the nearest-distance median.
+    constexpr int psf_type4_min_training = 12;  // Minimum independent peers for a recheck or a held-out plane.
+    constexpr double psf_type4_peer_bad_fraction = 0.10;  // Fallback voters must agree with at least 90% of peers.
+    constexpr double psf_type4_size_ratio = 0.75;  // Joint lower limit for full power and exp(-1) area.
+    constexpr double psf_type4_moment_sigma = 2.0;  // Real-space Gaussian width in pixels for the Fourier moments.
+    constexpr double psf_type4_moment_ratio = 0.96;  // Upper limit on a deficient radial Fourier moment. Zero disables.
+    constexpr double psf_type4_moment_e = 0.03;  // Also require a departure in the weighted ellipticity vector.
+    constexpr double psf_type4_peer_size = 0.14;  // Maximum relative size mismatch for a restored candidate.
+    constexpr double psf_type4_peer_e = 0.06;  // Maximum ellipticity-vector difference on restoration.
+    constexpr double psf_type4_snr_scale = 2.0;  // Weight turnover in units of SNR_PSF. Zero gives equal weights.
     constexpr bool psf_press_rejection_enabled = false;  // Enable optional post-fit PRESS cleanup.
     constexpr double psf_press_sigma_cut = 4.0;  // Standardized PRESS rejection sigma.
     constexpr int psf_press_max_removals = 5;  // Maximum PRESS removals permitted per chip.
@@ -106,6 +117,7 @@ namespace LensingConfig {
     constexpr int chip_edge_margin = chip_margin;  // Alias used by chip-edge checks.
 
     constexpr double dz_thresh = 0.1;  // Redshift tolerance for catalog matching.
+    constexpr double ext_source_tolerance = 2.0;  // Pixels from a projected position to its detected footprint.
 
     // Initial catalog reservation capacities. These values are not hard
     // source or star limits; vectors may grow beyond them as needed.
@@ -126,29 +138,34 @@ namespace LensingConfig {
     constexpr double bg_min_valid_frac = 0.25;  // Minimum valid fraction per background block.
     constexpr double bg_clip_low = 4.0;  // Lower background clipping sigma.
     constexpr double bg_clip_high = 2.5;  // Upper background clipping sigma.
+    constexpr double bg_refine_sigma = 3.5;  // Symmetric exclusion on the pilot-subtracted sky.
+    constexpr int bg_refine_radius = 4;  // Pixel radius for excluding wings in the sky fit only.
+    constexpr int bg_profile_spacing = 64;  // Min. residual sky bin size in pixels. Zero disables profiles.
     constexpr double bg_fit_clip_sigma = 3.0;  // Background-plane fit clipping sigma.
     constexpr int bg_fit_max_iter = 4;  // Maximum background-plane clipping iterations.
     constexpr int bg_min_fit_factor = 3;  // Minimum samples per fitted coefficient factor.
 
     // Thresholds
+    constexpr int DetectionSigmaType = 1;  // Stage 3 detection width: 1 fitted plane, 2 local sky correction.
+    constexpr double ProjectedSigmaTau = 0.0;  // Shrink local corrections only for projected stamp checks. 0 disables, 0.01 means 1%.
     constexpr double source_thresh = 2.0;  // Source-detection SNR threshold.
     constexpr double core_thresh = 4.0;  // Source-core detection threshold.
 
     // ==========================================
     // Configuration: Stage-3 noise-product construction method
-    // Method: Select deterministic F77 blank noise (1), the current QC/random
-    //         physical blank stamp (2), or local covariance noise power (3).
+    // Method: Select deterministic F77 blank noise (1), randomly sampled
+    //         physical blanks matched to local sky (2), or covariance power (3).
     // ==========================================
-    constexpr int NstampType = 2;  // Preserve the pre-migration physical blank-stamp default.
+    constexpr int NstampType = 2;  // Local sky matching with a Stage 1 fallback.
     // ==========================================
-    // Configuration: Stage-3 unbiased noise-stamp quality gates
-    // Method: Accept physically compatible candidates with fixed pass/fail cuts before random
-    //         selection; never rank candidates by peak, MAD, RMS, or mask fraction.
+    // Configuration: Stage-3 Type 2 noise-stamp quality gates
+    // Method: Apply fixed cuts in random order. Predict both amplitudes from
+    //         independent surrounding sky and use the measured MAD for QC.
     // ==========================================
-    constexpr double noise_sigma_ratio_min = 0.80;  // Minimum blank-to-source sigma ratio.
-    constexpr double noise_sigma_ratio_max = 1.25;  // Maximum blank-to-source sigma ratio.
-    constexpr double noise_mad_ratio_min = 0.70;  // Minimum blank-to-source MAD ratio.
-    constexpr double noise_mad_ratio_max = 1.30;  // Maximum blank-to-source MAD ratio.
+    constexpr double noise_sigma_ratio_min = 0.80;  // Lower bound on predicted blank / target sigma.
+    constexpr double noise_sigma_ratio_max = 1.25;  // Upper bound on predicted blank / target sigma.
+    constexpr double noise_mad_ratio_min = 0.70;  // Lower bound on MAD width / predicted blank sigma.
+    constexpr double noise_mad_ratio_max = 1.30;  // Upper bound on MAD width / predicted blank sigma.
     constexpr double noise_tail_sigma = 2.5;  // Tail-count sigma threshold.
     constexpr double noise_max_tail_fraction = 0.05;  // Maximum blank-stamp tail fraction.
     constexpr double noise_max_mask_fraction = 0.02;  // Maximum blank-stamp masked fraction.
@@ -174,15 +191,14 @@ namespace LensingConfig {
 
     // ==========================================
     // Configuration: Function Set_Sig mode-bar noise-plane estimator
-    // Method: Keep these constants identical to f77/sig_para.inc. The estimator obtains robust
-    //         block seeds, finds the sky mode and lower-side width, performs two symmetric clipped
-    //         plane fits, validates the final plane, then normalizes the amplifier immediately.
+    // Method: Use separated differences for robust seeds and the two
+    //         clipped plane fits. Retain the published F77 variance convention.
     // ==========================================
     constexpr int sig_blocksize = 200;  // Noise-estimator block side length.
     constexpr int sig_block_max = sig_blocksize * sig_blocksize;  // Maximum pixels per block.
     constexpr int sig_max_blocks = 2048;  // Maximum sampled noise blocks.
     constexpr int sig_min_block_pixels = 1000;  // Minimum pixels in one block.
-    constexpr int sig_min_block_triples = 1000;  // Minimum valid triples per block.
+    constexpr int sig_min_block_triples = 1000;  // Valid squares per block (legacy parameter name).
     constexpr int sig_min_blocks = 4;  // Minimum blocks for a plane fit.
     constexpr int sig_hist_nbin = 256;  // Mode-finding histogram bins.
     constexpr double sig_hist_range = 6.0;  // Histogram range in sigma units.
@@ -190,13 +206,16 @@ namespace LensingConfig {
     constexpr int sig_min_lower_count = 1000;  // Minimum lower-side samples.
     constexpr double sig_lower_quantile = 0.3173105;  // Lower-side width quantile.
     constexpr double sig_clip_k = 3.0;  // Symmetric clipping sigma.
-    constexpr int sig_rdil = 2;  // Pixel stride used by the estimator.
+    constexpr int sig_rdil = 2;  // Radius of the private noise-fit exclusion mask.
+    constexpr int sig_difference_lag = 4;  // Separate differences beyond immediate pixel correlations.
     constexpr int sig_clip_niter = 2;  // Number of clipping iterations.
-    constexpr int sig_min_fit_triples = 1000;  // Minimum triples for the final fit.
+    constexpr int sig_min_fit_triples = 1000;  // Valid squares for the final fit (legacy parameter name).
     constexpr double sig_min_fit_frac = 0.20;  // Minimum retained fit fraction.
-    constexpr double sig_median_ratio = 1.2678405;  // Median-to-sigma conversion.
+    constexpr double sig_median_ratio = 1.3862943611198906;  // Median of chi-square(2), 2 log(2).
     constexpr double sig_plane_min = 1.0e-8;  // Minimum positive sigma-plane value.
     constexpr double sig_max_plane_ratio = 4.0;  // Maximum plane variation ratio.
+    constexpr double sig_gradient_max_shrink = 0.10;  // Largest admissible slope adjustment.
+    constexpr double sig_gradient_block_tolerance = 0.10;  // Relative sigma agreement with local sky MADs.
     constexpr double sig_pivot_min = 1.0e-8;  // Minimum linear-solve pivot.
 
     // sig_scale converts the fitted plane into the published 2*sigma^2 convention. Stage two is
@@ -270,8 +289,22 @@ namespace LensingConfig {
                   "ASTROMETRY_use_sip must be 0 or 1");
     static_assert(PreprocsType == 1 || PreprocsType == 2,
                   "PreprocsType must be 1 or 2");
+    static_assert(DetectionSigmaType == 1 || DetectionSigmaType == 2,
+                  "DetectionSigmaType must be 1 or 2");
+    static_assert(ProjectedSigmaTau >= 0.0 && ProjectedSigmaTau <= std::numeric_limits<double>::max(),
+                  "ProjectedSigmaTau must be finite and nonnegative");
     static_assert(NstampType == 1 || NstampType == 2 || NstampType == 3,
                   "NstampType must be 1, 2, or 3");
+    static_assert(bg_refine_sigma > 0 && bg_refine_radius >= 0,
+                  "Invalid sky-refinement settings");
+    static_assert(bg_profile_spacing == 0 || bg_profile_spacing >= 32,
+                  "Residual sky profiles require at least 32 pixels per bin");
+    static_assert(ext_source_tolerance >= 0.0, "External-source tolerance must be non-negative");
+    static_assert(sig_difference_lag > 0 && sig_difference_lag < sig_blocksize,
+                  "Noise differencing must fit within a block");
+    static_assert(sig_gradient_max_shrink >= 0.0 && sig_gradient_max_shrink < 1.0 &&
+                  sig_gradient_block_tolerance >= 0.0 && sig_gradient_block_tolerance < 1.0,
+                  "Noise gradient safeguards must be fractions in [0, 1)");
     static_assert(PsfGroupingType == 1 || PsfGroupingType == 2
                       || PsfGroupingType == 3 || PsfGroupingType == 4,
                   "PsfGroupingType must be 1, 2, 3, or 4");
@@ -305,6 +338,21 @@ namespace LensingConfig {
                   "PSF morphology requires an odd neighborhood of at least three peers");
     static_assert(psf_morphology_sigma_cut > 0.0,
                   "PSF morphology residual multiplier must be positive");
+    static_assert(psf_minchi_sigma_cut > 0.0 && psf_type4_minchi_sigma > 0.0
+                      && psf_type4_min_training >= 3,
+                  "Positive minChi multiplier and at least three training stars required");
+    static_assert(psf_type4_snr_scale >= 0.0 && psf_type4_snr_scale <= 2.0
+                      && SNR_PSF > 0.0 && nstar_min_local > 0,
+                  "Type 4 fit weights require a positive SNR_PSF and a scale in [0,2]");
+    static_assert(psf_type4_peer_bad_fraction >= 0.0 && psf_type4_peer_bad_fraction < 0.5,
+                  "Type 4 fallback voters require a strict majority of compatible pairs");
+    static_assert(psf_type4_moment_sigma > 0.0 && psf_type4_moment_ratio >= 0.0
+                      && psf_type4_moment_ratio <= 1.0 && psf_type4_moment_e >= 0.0,
+                  "Invalid Type 4 weighted power moment settings");
+    static_assert(psf_type4_size_ratio > 0.0 && psf_type4_size_ratio < 1.0
+                      && psf_type4_peer_size >= 0.0 && psf_type4_peer_size < 1.0
+                      && psf_type4_peer_e >= 0.0,
+                  "Invalid Type 4 relative size or peer ellipticity cut");
     static_assert(psf_press_max_removals >= 0,
                   "PSF PRESS removal cap must be non-negative");
     static_assert(psf_loo_min_denom > 0.0 && psf_loo_min_denom < 1.0,

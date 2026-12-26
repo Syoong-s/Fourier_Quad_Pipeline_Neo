@@ -74,6 +74,8 @@ struct LensingRuntimeConfig {
     int pofk_mask_radius{};
     std::string astrometry_cat;
     int ccd_split{};
+    int detection_sigma_type{};
+    double projected_sigma_tau{};
     int gal_smooth{};
     int star_smooth{};
     double pixel_size{};

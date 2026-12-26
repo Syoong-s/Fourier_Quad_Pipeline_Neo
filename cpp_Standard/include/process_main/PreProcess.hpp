@@ -10,20 +10,24 @@ namespace PreProcess {
     // Run Stage 1 preprocessing for one exposure.
     void preProcess(int iexpo);
 
-    // Preprocess one canonical science filename and its optional external flat.
+    // ==========================================
+    // Function: Preprocess one science image and its optional flat
+    // Method: Resolve default calibration paths only after reading CCDNUM.
+    // ==========================================
     void chipPreProcess(const std::string& imageFile, const std::string& dirOutput,
-                        const std::string& flatFile);
+                        const std::string& flatFile = {});
 
     // Helper functions for preprocessing
     // ==========================================
     // Function: Estimate and subtract one amplifier's background model
     // Method: Fit the final validated polynomial and return the exact coefficients used for
-    //         subtraction through bg_coeffs.
+    //         subtraction through bg_coeffs. When requested, append residual
+    //         profile knots for the separate whole-chip subtraction.
     // ==========================================
     void setBackground(int x_start, int x_end, int y_start, int y_end, int nx, int ny,
                        std::vector<float>& image, const std::vector<int>& weight,
                        int blocksize, int nct, int ncx, std::vector<double>& bg_coeffs,
-                       int& ierror);
+                       int& ierror, SkyProfiles* profiles = nullptr);
 
     void flattenChip(int x_start, int x_end, int y_start, int y_end, int nx, int ny, std::vector<float>& array,
                      int nct, int ncx, int& ierror);
@@ -37,7 +41,8 @@ namespace PreProcess {
                 double sig_scale);
 
     void locateDefects(int nx, int ny, const std::vector<float>& array, std::vector<float>& normap,
-                       std::vector<int>& weight, int area_max, int area_thresh, int& ierror);
+                       std::vector<int>& weight, int area_max, int area_thresh, int& ierror,
+                       int ccd_split = 2);
 
     void mergeDefects(int nx, int ny, std::vector<int>& weight, const std::vector<float>& normap,
                       int area_max, double source_thresh, int area_thresh, int& ierror);

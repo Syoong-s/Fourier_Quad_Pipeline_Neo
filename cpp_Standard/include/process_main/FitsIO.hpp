@@ -1,6 +1,8 @@
 #ifndef FITSIO_HPP
 #define FITSIO_HPP
 
+#include "process_main/SkyProfiles.hpp"
+
 #include <array>
 #include <optional>
 #include <string>
@@ -63,8 +65,26 @@ namespace FitsIO {
     // Read image dimensions
     bool readPara(const std::string& filename, int& nx, int& ny);
 
-    // Read 2D image data
-    bool readImage(const std::string& filename, int& nx, int& ny, std::vector<float>& data);
+    // ==========================================
+    // Function: Load an image and optionally its physical detector
+    // Method: Report a missing identity as zero and an invalid one as negative.
+    // ==========================================
+    bool readImage(const std::string& filename, int& nx, int& ny, std::vector<float>& data,
+                   int* ccd = nullptr);
+
+    // ==========================================
+    // Function: Load a DQ or flat image for a known detector
+    // Method: Permit an absent identity only when the filename is unambiguous.
+    // ==========================================
+    bool readCalibration(const std::string& filename, int& nx, int& ny, std::vector<float>& data,
+                         int expected_ccd, bool require_ccd);
+
+    // ==========================================
+    // Function: Resolve the same physical super-flat at Stages 1 and 3
+    // Method: Use positive CCDNUM or a canonical suffix when the keyword is absent.
+    // ==========================================
+    bool readFlatField(const std::string& directory, int suffix, int science_ccd,
+                       int& nx, int& ny, std::vector<float>& data, const std::string& override_path = {});
 
     // ==========================================
     // Function: Read normalized pixels and Stage-1 coefficient metadata
@@ -73,7 +93,7 @@ namespace FitsIO {
     // ==========================================
     bool readNormHDU(const std::string& filename, int& nx, int& ny, std::vector<float>& data,
                      std::vector<double>& bg_coeffs, std::vector<double>& sig_coeffs,
-                     int ccd_split, int nbg);
+                     int ccd_split, int nbg, SkyProfiles* profiles = nullptr);
 
     // ==========================================
     // Function: Read the first pixel of one two-dimensional FITS image
@@ -84,7 +104,7 @@ namespace FitsIO {
     // Supplying sip_error enables optional TAN-SIP parsing. An invalid SIP
     // header leaves the linear WCS available and returns its diagnostic there.
     bool readImagePara(const std::string& filename, int& nx, int& ny, std::vector<float>& data,
-                       WCSParams& wcs, std::string* sip_error = nullptr);
+                       WCSParams& wcs, std::string* sip_error = nullptr, int* ccd = nullptr);
 
     // Update WCS keywords in a FITS file
     bool updatePara(const std::string& filename, const WCSParams& wcs);
@@ -100,7 +120,7 @@ namespace FitsIO {
     bool writeNormHDU(const std::string& templateFile, const std::string& filename, int nx, int ny,
                       const std::vector<float>& data, const std::vector<double>& bg_coeffs,
                       const std::vector<double>& sig_coeffs, int ccd_split, int nbg,
-                      bool used_input_sip = false);
+                      bool used_input_sip = false, const SkyProfiles& profiles = {});
 
     // Write a standard 2D float image
     bool writeImage(const std::string& filename, int nx, int ny, const std::vector<float>& data);
