@@ -239,6 +239,19 @@ class LauncherTests(unittest.TestCase):
         self.obj['run_directory'] = 'source code/generated'
         with self.assertRaises(fq.ConfigError): self.load()
 
+    # ==========================================
+    # Function: Exercise a single Docker rank with the public project reader
+    # Method: Verify the launcher count and keep nonpositive values invalid.
+    # ==========================================
+    def test_docker_rank_count_can_be_one(self):
+        self.obj['ranks'] = 1
+        command = fq.docker_command(self.configured(), 'run')
+        self.assertEqual(command[command.index('-np')+1], '1')
+        for count in (0, -1):
+            self.obj['ranks'] = count
+            with self.assertRaises(fq.ConfigError):
+                self.load()
+
     def test_bool_not_accepted_as_rank(self):
         self.obj['ranks'] = True
         with self.assertRaises(fq.ConfigError): self.load()
@@ -273,6 +286,22 @@ class LauncherTests(unittest.TestCase):
         self.assertIn(str(p['source']), '\n'.join(cmd))
         self.assertIn('type=bind,src=%s,dst=/workspace/src_pipe,readonly' % p['source'], cmd)
         self.assertNotIn('FQ_PIPELINE_CONFIG', '\n'.join(cmd))
+
+    # ==========================================
+    # Function: Verify the local Docker MPI launcher default
+    # Method: Check the build, generated cluster environment and an explicit
+    #         override independently of the default container run.
+    # ==========================================
+    def test_docker_run_uses_local_launcher_only_by_default(self):
+        p = self.configured()
+        self.assertIn('OMPI_MCA_plm=isolated', fq.docker_command(p, 'run'))
+        self.assertNotIn('OMPI_MCA_plm=isolated', fq.docker_command(p, 'build'))
+        self.assertNotIn('OMPI_MCA_plm', p['env'])
+        self.assertNotIn('OMPI_MCA_plm', (p['run_dir'] / 'cpppipeline.env').read_text())
+        self.obj['environment'] = {'OMPI_MCA_plm': 'rsh'}
+        command = fq.docker_command(self.load(), 'run')
+        self.assertIn('OMPI_MCA_plm=rsh', command)
+        self.assertNotIn('OMPI_MCA_plm=isolated', command)
 
     def test_build_mount_is_writable(self):
         p = self.configured()
@@ -336,6 +365,30 @@ class LauncherTests(unittest.TestCase):
             fq.validate_ini(p, '[lensing]\nProjectedSigmaTau=0\nprojected_sigma_tau=0.01\n')
         with self.assertRaises(fq.ConfigError):
             fq.validate_ini(p, '[lensing]\npixel_size=0\n')
+
+    # ==========================================
+    # Function: Exercise native archive selectors and optional SIP handling
+    # Method: Check case-insensitive keys, the distinction between names and
+    #         unquoted FITS indices, and the same invalid switches as C++.
+    # ==========================================
+    def test_archive_extensions_and_sip(self):
+        p = {'catalogue': fq.sections(), 'paths': {}}
+        text = ('[init]\nDecomType=1\nInit_Dq=0\nScience_Ext=DET11.SCI\nDq_Ext=3\n'
+                '[lensing]\nastrometry_use_sip=1\n')
+        parsed = fq.validate_ini(p, text)
+        self.assertEqual(parsed['init.science_ext'], 'DET11.SCI')
+        self.assertEqual(parsed['init.dq_ext'], '3')
+        self.assertEqual(parsed['lensing.astrometry_use_sip'], '1')
+        for extension in ('', '0', '+3', '1-1.SCI', 'SCI', '""', '"-2"', '"12345678901"'):
+            with self.subTest(extension=extension):
+                fq.validate_ini(p, '[init]\nScience_Ext=' + extension + '\n')
+        for setting in ('science_ext=-1', 'dq_ext=+', 'dq_ext=1-1', 'dq_ext=2147483648',
+                        'decomtype=0', 'decomtype=3', 'init_dq=2'):
+            with self.subTest(setting=setting), self.assertRaises(fq.ConfigError):
+                fq.validate_ini(p, '[init]\n' + setting + '\n')
+        for value in ('2', '-1', 'true', ''):
+            with self.subTest(value=value), self.assertRaises(fq.ConfigError):
+                fq.validate_ini(p, '[lensing]\nastrometry_use_sip=' + value + '\n')
 
     def test_pofk_mask_radius(self):
         p = {'catalogue': fq.sections(), 'paths': {}}
@@ -469,6 +522,22 @@ class LauncherTests(unittest.TestCase):
         result=json.loads(record.read_text())
         self.assertIn(str(p['source'])+':/workspace/src_pipe:rw',result['argv'])
         self.assertNotIn('APPTAINERENV_OMPI_MCA_ess',result['env'])
+
+    # ==========================================
+    # Function: Check the actual C++ runtime header used in the source archive
+    # Method: Detect the standard tree despite default member initializers.
+    #         A matching field in an unrelated struct must not be accepted.
+    # ==========================================
+    def test_checkout_and_braced_runtime_signatures(self):
+        self.obj['source'] = str(HERE.parent / 'cpp_Standard')
+        self.assertEqual(self.load()['source'], HERE.parent / 'cpp_Standard')
+        self.obj['source'] = 'source code'
+        self.save()
+        header = self.source / 'include/RuntimeConfig.hpp'
+        header.write_text('struct LensingRuntimeConfig { int flag{}; };\n'
+                          'struct Other { std::string flat_path; };\n')
+        with self.assertRaises(fq.ConfigError):
+            fq.load_project(self.cfg)
 
     def test_unsupported_source_signature_is_rejected(self):
         self.save()

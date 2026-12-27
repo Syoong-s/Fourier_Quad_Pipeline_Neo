@@ -27,9 +27,9 @@ public:
     // ==========================================
     // Function: Read one exposure catalog and append accepted sources
     // Method: Use the shared layout for row width/fields and one FD-selected
-    //         magnitude column for both range filtering and star-bar storage.
+    //         magnitude column. Report I/O or capacity failures to the caller.
     // ==========================================
-    static void readExposure(int iexpo, FDData& data,
+    static bool readExposure(int iexpo, FDData& data,
                              const std::vector<std::string>& expo_files,
                              const PipelineCatalog::CatalogLayout& layout,
                              std::size_t magnitude_column,

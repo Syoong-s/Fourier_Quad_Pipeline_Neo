@@ -3,6 +3,7 @@
 #include "LensingConfig.hpp"
 #include "RuntimeConfig.hpp"
 #include "general/NumericalRecipes.hpp"
+#include "general/NumericRow.hpp"
 
 #include <cmath>
 #include <fstream>
@@ -48,7 +49,7 @@ bool ShearCatalogReader::parseCatalogRow(const std::string& line,
 //         retain at most MAX_DUP measurements, then apply the existing FD cuts
 //         and append accepted measurements with their serialized exposure ID.
 // ==========================================
-void ShearCatalogReader::readExposure(int iexpo, FDData& data,
+bool ShearCatalogReader::readExposure(int iexpo, FDData& data,
                                       const std::vector<std::string>& expo_files,
                                       const PipelineCatalog::CatalogLayout& layout,
                                       std::size_t magnitude_column,
@@ -58,14 +59,14 @@ void ShearCatalogReader::readExposure(int iexpo, FDData& data,
     if (iexpo < 1 || iexpo > static_cast<int>(expo_files.size())) {
         if (rank == 0)
             std::cerr << "Invalid exposure index: " << iexpo << std::endl;
-        return;
+        return false;
     }
     if (magnitude_column >= layout.external_columns) {
         if (rank == 0) {
             std::cerr << "Invalid FD magnitude column: "
                       << magnitude_column << std::endl;
         }
-        return;
+        return false;
     }
 
     // ==========================================
@@ -81,12 +82,15 @@ void ShearCatalogReader::readExposure(int iexpo, FDData& data,
     std::ifstream file(filename);
     if (!file.is_open()) {
         std::cerr << filename << " does not exist!!" << std::endl;
-        return;
+        return false;
     }
 
     // Skip header line
     std::string header;
-    std::getline(file, header);
+    if (!std::getline(file, header)) {
+        std::cerr << "Missing FD catalog header: " << filename << '\n';
+        return false;
+    }
 
     using CatalogRow = std::vector<float>;
     std::vector<CatalogRow> dup_buf(
@@ -108,9 +112,12 @@ void ShearCatalogReader::readExposure(int iexpo, FDData& data,
         for (int i = 0; i < count; ++i) {
             const CatalogRow& row = dup_buf[i];
 
-            int ix = static_cast<int>(row[layout.source.pixx]);
-            int iy = static_cast<int>(row[layout.source.pixy]);
-            int ccd_val = static_cast<int>(std::lround(row[layout.ccd]));
+            // Test the truncated detector coordinates before narrowing them.
+            const float ix = std::trunc(row[layout.source.pixx]);
+            const float iy = std::trunc(row[layout.source.pixy]);
+            if (ix < chip_xmin || ix > chip_xmax ||
+                iy < chip_ymin || iy > chip_ymax) continue;
+            const double ccd_val = std::round(static_cast<double>(row[layout.ccd]));
             bool bad_ccd = false;
             for (int j = 0; j < fc::n_bad_ccds; ++j) {
                 if (ccd_val == fc::bad_ccds[j]) {
@@ -119,8 +126,7 @@ void ShearCatalogReader::readExposure(int iexpo, FDData& data,
                 }
             }
             if (bad_ccd) continue;
-            if (ix < chip_xmin || ix > chip_xmax ||
-                iy < chip_ymin || iy > chip_ymax) continue;
+            if (!(row[layout.source.h_area] > 0.0f) || !(row[layout.source.psf] > 0.0f)) continue;
             if (row[layout.source.snr_f] < fc::snrfcut) continue;
 
             float snr = row[layout.source.h_flux]
@@ -161,9 +167,21 @@ void ShearCatalogReader::readExposure(int iexpo, FDData& data,
                 if (source_exposure < 1) continue;
             }
 
+            // The ratio estimator divides by both the original response
+            // and the average reconstructed from the two float components.
+            if constexpr (fc::FD_USE_SWSE_DATA) {
+                const float response = row[layout.source.de];
+                const float h = row[layout.source.h1];
+                const float effective = ((response - h) + (response + h)) * 0.5f;
+                if (response == 0.0f || effective == 0.0f
+                    || !std::isfinite(row[layout.source.g1] / effective)
+                    || !std::isfinite(row[layout.source.g2] / effective)) continue;
+            }
+
             const int idx = data.ng;
-            if (idx >= fc::nmax_per_core) {
-                std::cerr << "nmax_per_core is too small!" << std::endl;
+            if (!data.ensureRow()) {
+                std::cerr << "FD source limit " << fc::nmax_per_core
+                          << " exceeded on rank " << rank << " while reading " << filename << '\n';
                 return false;
             }
 
@@ -174,12 +192,14 @@ void ShearCatalogReader::readExposure(int iexpo, FDData& data,
             data.y2[idx] = row[layout.source.g2];
             data.de2[idx] = row[layout.source.de] + row[layout.source.h1];
 
-            const float de_val = row[layout.source.de];
-            const float y1j = row[layout.source.g1] / de_val;
-            const float y2j = row[layout.source.g2] / de_val;
-            const float gmag = std::sqrt(y1j * y1j + y2j * y2j);
-            const float sign = de_val >= 0.0f ? 1.0f : -1.0f;
-            data.ww[idx] = gmag > 0.0f ? sign / gmag : 0.0f;
+            if constexpr (fc::FD_USE_SWSE_DATA) {
+                const float de_val = row[layout.source.de];
+                const float y1j = row[layout.source.g1] / de_val;
+                const float y2j = row[layout.source.g2] / de_val;
+                const float gmag = std::sqrt(y1j * y1j + y2j * y2j);
+                const float sign = de_val >= 0.0f ? 1.0f : -1.0f;
+                data.ww[idx] = gmag > 0.0f ? sign / gmag : 0.0f;
+            }
 
             data.star_mag[idx] = row[magnitude_column];
             data.sizerel[idx] =
@@ -187,11 +207,11 @@ void ShearCatalogReader::readExposure(int iexpo, FDData& data,
                   * pixel_size * 2.0)
                  - row[layout.source.psf])
                 / row[layout.source.psf];
-            data.src_snr[idx] =
-                row[layout.source.h_flux]
-                / std::sqrt(row[layout.source.h_area]);
-            data.rra[idx] = row[layout.source.ra];
-            data.ddec[idx] = row[layout.source.dec];
+            data.src_snr[idx] = snr;
+            if constexpr (fc::FD_USE_JACKKNIFE) {
+                data.rra[idx] = row[layout.source.ra];
+                data.ddec[idx] = row[layout.source.dec];
+            }
 
             if (fc::FD_PER_EXPOSURE_STAR_BAR) {
                 data.iexpo[idx] = source_exposure;
@@ -208,7 +228,8 @@ void ShearCatalogReader::readExposure(int iexpo, FDData& data,
     while (std::getline(file, line)) {
         if (line.empty()) continue;
 
-        if (!parseCatalogRow(line, layout.all_columns, item)) continue;
+        if (!NumericRow::tryDecimal(line, layout.all_columns, item, 1.0e30f)
+            && !parseCatalogRow(line, layout.all_columns, item)) continue;
 
         // Duplicate grouping intentionally precedes every scientific cut.
         const float current_dec = item[layout.external.dec];
@@ -220,7 +241,7 @@ void ShearCatalogReader::readExposure(int iexpo, FDData& data,
 
         // Flush previous duplicates when a new galaxy is detected
         if (new_galaxy && ndup > 0) {
-            if (!flushDuplicates()) return;
+            if (!flushDuplicates()) return false;
         }
 
         if (!have_group || new_galaxy) {
@@ -248,7 +269,11 @@ void ShearCatalogReader::readExposure(int iexpo, FDData& data,
 
     // Flush remaining duplicates
     if (ndup > 0) {
-        if (!flushDuplicates()) return;
+        if (!flushDuplicates()) return false;
     }
-    file.close();
+    if (file.bad()) {
+        std::cerr << "I/O failure reading FD catalog: " << filename << '\n';
+        return false;
+    }
+    return true;
 }

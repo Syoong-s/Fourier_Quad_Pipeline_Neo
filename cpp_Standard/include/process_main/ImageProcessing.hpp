@@ -66,6 +66,8 @@ namespace ImageProcessing {
     void smoothGrid55(std::vector<float>& f);
     void smoothGrid55_3rd_order(std::vector<float>& f);
     void smoothImage55(int nx, int ny, std::vector<float>& map, int ord);
+    void smoothImage55(int nx, int ny, const std::vector<float>& map, int ord,
+                       std::vector<float>& output);
 
     // ==========================================
     // Structure: Own fixed-neighborhood smoothing weights for one exposure

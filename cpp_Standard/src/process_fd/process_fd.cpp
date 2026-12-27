@@ -14,7 +14,10 @@
 
 #include <mpi.h>
 
+#include <algorithm>
 #include <cmath>
+#include <limits>
+#include <unordered_map>
 #include <filesystem>
 #include <iostream>
 #include <string>
@@ -23,11 +26,50 @@
 
 namespace fc = FDConfig;
 
-// ==========================================
-// Function: Load and broadcast the exposure list on rank zero
-// ==========================================
 namespace {
 
+// ==========================================
+// Function: Assign consecutive slots to the observed exposure IDs
+// Method: Exchange distinct keys once for the per-exposure star cut. Sort the
+//         union on every rank and preserve the measurement order within each
+//         exposure. Sparse IDs no longer set the size of the 3D histogram.
+// ==========================================
+bool compactExposureIds(FDData& data) {
+    const auto& mpi = MPIScheduler::state;
+    std::unordered_map<int, int> slot;
+    std::vector<int> local;
+    for (int i = 0; i < data.ng; ++i) {
+        const int id = data.iexpo[i];
+        if (slot.try_emplace(id, 0).second) local.push_back(id);
+    }
+    const int count = static_cast<int>(local.size());
+    std::vector<int> counts(mpi.size), offsets(mpi.size);
+    MPI_Allgather(&count, 1, MPI_INT, counts.data(), 1, MPI_INT, mpi.communicator);
+    int total = 0;
+    for (int i = 0; i < mpi.size; ++i) {
+        if (counts[i] > std::numeric_limits<int>::max() - total) {
+            if (mpi.rank == 0) std::cerr << "FD exposure key count exceeds MPI capacity\n";
+            return false;
+        }
+        offsets[i] = total;
+        total += counts[i];
+    }
+    std::vector<int> keys(total);
+    MPI_Allgatherv(local.data(), count, MPI_INT, keys.data(), counts.data(), offsets.data(),
+                   MPI_INT, mpi.communicator);
+    std::sort(keys.begin(), keys.end());
+    keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+    for (int id : local) {
+        slot[id] = 1 + static_cast<int>(std::lower_bound(keys.begin(), keys.end(), id) - keys.begin());
+    }
+    for (int i = 0; i < data.ng; ++i) data.iexpo[i] = slot.at(data.iexpo[i]);
+    return true;
+}
+
+// ==========================================
+// Function: Load the input list on the manager
+// Method: Preserve file order and defer the broadcast until validation passes.
+// ==========================================
 bool loadExposureList(const std::string& path, std::vector<std::string>& files,
                       int rank) {
     files.clear();
@@ -122,26 +164,29 @@ int process_fd(const std::string& exposure_list,
 
     // 2. Allocate data arrays and read catalogs
     FDData data;
-    data.reserve(fc::nmax_per_core);
-    data.ng = 0;
+    bool read_ok = true;
 
     if (rank == 0)
         std::cout << "Reading " << n_expo << " shear catalogs..." << std::endl;
 
     MPIScheduler::distribute(n_expo,
         [&](int iexpo) {
-            ShearCatalogReader::readExposure(iexpo, data, expo_files, layout,
-                                             magnitude_selection.column,
-                                             rank);
+            if (!ShearCatalogReader::readExposure(iexpo, data, expo_files, layout,
+                                                   magnitude_selection.column, rank)) {
+                read_ok = false;
+            }
         },
         "reading FD cat");
 
-    MPIScheduler::barrier();
-    if (rank == 0)
-        std::cout << "Catalog reading complete. Local ng=" << data.ng << std::endl;
+    // Finish the scheduler protocol even on failure. Never fit a truncated catalogue.
+    local_ok = read_ok ? 1 : 0;
+    MPI_Allreduce(&local_ok, &global_ok, 1, MPI_INT, MPI_MIN, MPIScheduler::state.communicator);
+    if (!global_ok) return 1;
+    if (rank == 0) std::cout << "Catalog reading complete." << std::endl;
 
     // 3. Calculate star cut
-    if (fc::FD_PER_EXPOSURE_STAR_BAR) {
+    if constexpr (fc::FD_PER_EXPOSURE_STAR_BAR) {
+        if (!compactExposureIds(data)) return 1;
         std::vector<float> S_mean_arr, S_std_arr, S_cut_arr;
         StarCutCalculator::calculateGlobalStarCutAuto(data,
                                                       S_mean_arr, S_std_arr,
@@ -155,13 +200,16 @@ int process_fd(const std::string& exposure_list,
         StarCutCalculator::applySingleStarCut(data, S_cut);
     }
 
-    MPIScheduler::barrier();
-    if (rank == 0)
-        std::cout << "After star cut: local ng=" << data.ng << std::endl;
+    data.finishSelection();
+    long long local_count = data.ng, global_count = 0;
+    MPI_Allreduce(&local_count, &global_count, 1, MPI_LONG_LONG_INT, MPI_SUM,
+                  MPIScheduler::state.communicator);
+    if (rank == 0) std::cout << "After star cut: global ng=" << global_count << std::endl;
 
     // 4-5. K-means jackknife region clustering + label assignment
     //      (skipped in PDF_SIGMA mode where jackknife is not used)
     if constexpr (fc::FD_USE_JACKKNIFE) {
+        data.labels.resize(data.ng);
         std::vector<float> centers;
         KMeansClusterer::runMPI(data.ng, data.rra, data.ddec, centers);
         MPIScheduler::barrier();
@@ -185,6 +233,9 @@ int process_fd(const std::string& exposure_list,
             data.labels[idx] = best_k;
         }
     }
+
+    std::vector<float>().swap(data.rra);
+    std::vector<float>().swap(data.ddec);
 
     // 6. Run shear measurement for g1 and g2
     FDMeasurement measurer;

@@ -115,6 +115,11 @@ def linked_paths(paths):
     return p
 
 
+# ==========================================
+# Function: Resolve project settings before invoking a local or cluster run
+# Method: Validate all host paths, mounted paths and positive rank counts.
+#         The native worker also handles singleton executions.
+# ==========================================
 def load_project(filename, create=False):
     filename = Path(filename).expanduser().resolve()
     require(filename.is_file(), 'JSON not found: %s; run init or copy project.example.json first' % filename)
@@ -134,7 +139,10 @@ def load_project(filename, create=False):
     require((source / 'src/RuntimeConfig.cpp').is_file(), 'source is missing src/RuntimeConfig.cpp')
     header = source / 'include/RuntimeConfig.hpp'
     require(header.is_file(), 'source is missing include/RuntimeConfig.hpp')
-    lens = re.search(r'struct\s+LensingRuntimeConfig\s*\{(.*?)\};', header.read_text(encoding='utf-8'), re.S)
+    # A field such as "int ccd_split{};" also ends in "};". Match braced
+    # member initializers without crossing into the next struct.
+    lens = re.search(r'\bstruct\s+LensingRuntimeConfig\s*\{((?:[^{}]|\{[^{}]*\})*)\}\s*;',
+                     header.read_text(encoding='utf-8'))
     require(lens is not None, 'Cannot identify LensingRuntimeConfig in source; use a supported source tree')
     require(re.search(r'std::string\s+flat_path\s*;', lens.group(1)) is not None,
             'source is not a supported cpp_Standard tree')
@@ -143,7 +151,7 @@ def load_project(filename, create=False):
             'run_directory must be separate from source; neither may contain the other')
     image = text(obj.get('image', IMAGE), 'image')
     require(bool(image) and not image.startswith('-') and not any(c.isspace() for c in image), 'Invalid image reference')
-    ranks = posint(obj.get('ranks', 4), 'ranks', 2)
+    ranks = posint(obj.get('ranks', 4), 'ranks')
     jobs = posint(obj.get('build_jobs', 4), 'build_jobs')
     mounts = obj.get('mounts', [])
     require(isinstance(mounts, list), 'mounts must be an array')
@@ -479,6 +487,12 @@ def validate_ini(p, content):
             value = decode(raw)
             if kind == 'bool':
                 require(value.lower() in ('true', 'false', '1', '0', 'yes', 'no', 'on', 'off'), 'Expected a boolean')
+            elif kind == 'extension':
+                # An unquoted integer is a zero-based FITS index. Preserve
+                # quoted numbers, layer names and empty selectors as text.
+                if re.fullmatch(r'[+0-9-]+', raw.strip()):
+                    require(re.fullmatch(r'[+-]?[0-9]+', value) is not None
+                            and 0 <= int(value) <= 2**31 - 1, 'Invalid FITS extension number')
             elif kind in ('int', 'positive', 'nonnegative'):
                 require(re.fullmatch(r'[+-]?[0-9]+', value) is not None, 'Expected an integer')
                 n = int(value)
@@ -535,8 +549,10 @@ def validate_ini(p, content):
     if active.get('lensing.process_stage'):
         n = int(active['lensing.process_stage'])
         require(n % 29 != 0 or n % 23 == 0, 'Stage 10 catalog combination (29) requires Stage 9 exposure diagnostics (23)')
+    for key, values in {'init.decomtype': (1, 2), 'init.init_dq': (0, 1)}.items():
+        require(key not in active or int(active[key]) in values, key + ' has an invalid value')
     for key, values in {'ccd_split':(1,2),'detection_sigma_type':(1,2),'pofk_mask_radius':(1,2),
-                        'astrometry_trivial':(0,1),'astrometry_cat_type':(1,2),
+                        'astrometry_trivial':(0,1),'astrometry_use_sip':(0,1),'astrometry_cat_type':(1,2),
                         'include_flat':(0,1),'include_mask':(0,1,2,3),'ext_cat':(0,1),'ext_psf':(0,1),
                         'deblending':(0,1),'psf_type':(1,2),'psf_ms':(0,1)}.items():
         full = 'lensing.' + key
@@ -567,6 +583,11 @@ def check_generated(p):
     print('Commented settings retain compiled defaults. Undeclared paths, FITS contents and cluster compatibility are not checked.')
 
 
+# ==========================================
+# Function: Build the container invocation for one local Docker task
+# Method: Keep all MPI ranks in this container. A user-supplied launcher
+#         still takes priority. The cluster runner has its own environment.
+# ==========================================
 def docker_command(p, action):
     command = ['docker', 'run', '--rm', '--init', '--platform', 'linux/amd64',
                '--user', '%d:%d' % (os.getuid(), os.getgid()),
@@ -574,6 +595,9 @@ def docker_command(p, action):
     for group in sorted(set(os.getgroups()) - {os.getgid()}):
         command += ['--group-add', str(group)]
     env = dict(p['env'])
+    if action == 'run':
+        # Minimal images lack the ssh/rsh agents probed by Open MPI 4.
+        env.setdefault('OMPI_MCA_plm', 'isolated')
     if os.getuid() == 0:
         env.update(OMPI_ALLOW_RUN_AS_ROOT='1', OMPI_ALLOW_RUN_AS_ROOT_CONFIRM='1')
     for key, val in sorted(env.items()):

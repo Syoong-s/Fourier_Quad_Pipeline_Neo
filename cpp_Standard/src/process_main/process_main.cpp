@@ -24,6 +24,7 @@
 
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -46,8 +47,8 @@ bool loadExposureList(const std::string& exposure_list, std::string& error) {
     }
 
     ProcessMain::state.exposure_files.reserve(entries.size());
-    for (const ExposureList::Entry& entry : entries) {
-        ProcessMain::state.exposure_files.push_back(entry.path);
+    for (auto& entry : entries) {
+        ProcessMain::state.exposure_files.push_back(std::move(entry.path));
     }
 
     std::cout << "Total number of EXPOSURE: "
@@ -57,7 +58,7 @@ bool loadExposureList(const std::string& exposure_list, std::string& error) {
 
 // ==========================================
 // Function: Broadcast the validated exposure list to every MPI rank
-// Method: Send the count, then length-prefix each mutable C++ string.
+// Method: Share the ordered paths in bounded blocks with MPIUtils.
 // ==========================================
 bool broadcastExposureList(std::string& error) {
     return MPIUtils::broadcastStrings(
@@ -195,68 +196,68 @@ int process_main(const std::string& exposure_list,
         return 1;
     }
 
+    // distribute() synchronizes all workers before returning. Disabled stages
+    // need no additional collectives.
     if (lensing.process_stage % 2 == 0) {
         MPIScheduler::distribute(exposure_count, PreProcess::preProcess, "Pre-process...");
     }
-    MPIScheduler::barrier();
 
     if (lensing.process_stage % 3 == 0) {
         MPIScheduler::distribute(exposure_count, Astrometry::procAstrometry, "Astrometry...");
     }
-    MPIScheduler::barrier();
 
     if (lensing.process_stage % 5 == 0) {
         MPIScheduler::distribute(exposure_count, SourceExtractor::procSource, "Sources ...");
     }
-    MPIScheduler::barrier();
 
-    if (lensing.process_stage % 7 == 0) {
+    const bool use_pca = lensing.psf_ms == 1 && lensing.psf_type == 1 && lensing.ext_psf == 0;
+    if (lensing.process_stage % 7 == 0 && lensing.ext_psf == 0) {
         MPIScheduler::distribute(exposure_count, FourierTransformSt1::procFourierTSt1, "FFT st1...");
     }
-    MPIScheduler::barrier();
 
     if (lensing.process_stage % 11 == 0) {
         MPIScheduler::distribute(exposure_count, PSFModel::procPSF, "PSF ...");
-        if (lensing.psf_ms == 1) {
+        if (use_pca) {
             PSFRecons::chipPSFRecons(exposure_count);
         }
     }
-    MPIScheduler::barrier();
 
     if (lensing.process_stage % 13 == 0) {
         MPIScheduler::distribute(exposure_count, FourierTransformSt2::procFourierTSt2, "FFT st2...");
     }
-    MPIScheduler::barrier();
 
     if (lensing.process_stage % 17 == 0) {
+        // A Stage 7 replay must restore the shared model collectively before
+        // workers enter their per-exposure tasks.
+        if (use_pca && lensing.process_stage % 11 != 0) {
+            PSFRecons::loadPcaModel();
+        }
         MPIScheduler::distribute(exposure_count, ShearMeasurement::procShear, "Shear ...");
     }
-    MPIScheduler::barrier();
 
-    if (lensing.psf_ms == 1) {
+    if (use_pca) {
         PSFModel::freePSFMemory();
     }
 
     if (lensing.process_stage % LensingConfig::POFK_STAGE_PRIME == 0) {
         MPIScheduler::distribute(exposure_count, POFKStage::processExposure, "POFK photometry ...");
-        MPIScheduler::barrier();
     }
 
     if (lensing.process_stage % LensingConfig::EXPOSURE_INFO_STAGE_PRIME == 0) {
+        if (exposure_count > std::numeric_limits<int>::max() / 6) {
+            if (rank == 0) std::cerr << "Stage 9 exposure table exceeds the MPI count limit\n";
+            return 1;
+        }
         const int mpi_parameter_count = exposure_count * 6;
         const std::size_t parameter_count =
             static_cast<std::size_t>(mpi_parameter_count);
 
         ExposureInfo::state.parameters.assign(parameter_count, 0.0f);
         MPIScheduler::distribute(exposure_count, ExposureInfo::procInfo, "Info ...");
-        MPIScheduler::barrier();
 
-        std::vector<float> reduced_exposure_parameters(parameter_count, 0.0f);
-        MPI_Allreduce(ExposureInfo::state.parameters.data(),
-                      reduced_exposure_parameters.data(),
+        MPI_Allreduce(MPI_IN_PLACE, ExposureInfo::state.parameters.data(),
                       mpi_parameter_count, MPI_FLOAT, MPI_SUM,
                       MPIScheduler::state.communicator);
-        ExposureInfo::state.parameters = std::move(reduced_exposure_parameters);
 
         if (rank == 0) {
             const std::string root_directory = UniversalUtils::getDir(exposure_list, 1);

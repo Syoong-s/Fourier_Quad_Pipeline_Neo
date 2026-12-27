@@ -1,6 +1,6 @@
 """Six PSF-dependent real-space kernels on the native 64-pixel grid."""
 import numpy as np
-from scipy.fft import irfft2, rfft2
+from scipy.fft import fft, ifft, irfft, irfft2, rfft, rfft2
 from scipy.linalg import cho_factor, cho_solve
 
 DETECTOR = np.arange(-32, 32, dtype=float)
@@ -56,6 +56,23 @@ RIDGE = .0007
 
 
 # ==========================================
+# Function: Convolve a zero-padded detector batch and retain its native window
+# Method: Transform only occupied rows, pad the column transform to 128,
+#         and invert only the rows that survive the detector crop.
+# ==========================================
+def _finite_convolution(values, transfer):
+    """Apply the same 128-square non-wrapping convolution to 64-square planes."""
+    rows = rfft(values, n=128, axis=-1)
+    padded = np.empty((len(values), 128, 65), dtype=rows.dtype)
+    padded[:, :64] = rows
+    padded[:, 64:] = 0
+    spectrum = fft(padded, axis=-2, overwrite_x=True)
+    spectrum *= transfer
+    cropped = ifft(spectrum, axis=-2, overwrite_x=True)[:, :64]
+    return irfft(cropped, n=128, axis=-1, overwrite_x=True)[:, :, :64]
+
+
+# ==========================================
 # Function: Fit native measurement kernels to a noncircular empirical PSF
 # Method: Solve the seven normal equations with a periodic preconditioner;
 #         verify the six constrained solutions using the actual finite operator.
@@ -75,28 +92,22 @@ def solve_empirical_kernels(psf):
     in_bounds = (ix >= 0) & (ix < 64) & (iy >= 0) & (iy < 64)
     core = (psf[np.clip(iy, 0, 63), np.clip(ix, 0, 63)] * in_bounds).reshape(len(core_y), -1)
 
-    def finite_convolution(values, transfer):
-        """Apply a stationary detector operator without wrapping its edges."""
-        padded = np.zeros((len(values), 128, 128))
-        padded[:, :64, :64] = values
-        return irfft2(rfft2(padded)*transfer, s=(128, 128))[:, :64, :64]
-
     def normal(weights):
         """Apply H H^T, the extra central weight, and the ridge penalty."""
         flat = weights.reshape(-1, 4096)
         correction = 7.*((flat @ core.T) @ core).reshape(weights.shape)
-        return RIDGE*weights + finite_convolution(weights, gram_spectrum) + correction
+        return RIDGE*weights + _finite_convolution(weights, gram_spectrum) + correction
 
     # Include the core penalty in the preconditioner with the Woodbury identity.
     # The truncated inverse is approximate; the final KKT test uses H and H^T.
-    pc_core = finite_convolution(core.reshape(-1, 64, 64), full_precision).reshape(len(core), -1)
+    pc_core = _finite_convolution(core.reshape(-1, 64, 64), full_precision).reshape(len(core), -1)
     small_factor = cho_factor(core @ pc_core.T + np.eye(len(core))/7.)
 
     def precondition(residual):
         """Apply the truncated full-plane inverse corrected for the central weight."""
         coefficients = cho_solve(small_factor, pc_core @ residual.reshape(-1, 4096).T)
         correction = (coefficients.T @ pc_core).reshape(residual.shape)
-        return finite_convolution(residual, full_precision) - correction
+        return _finite_convolution(residual, full_precision) - correction
 
     # The first solve gives the equality-constraint direction, the others the
     # unconstrained weights. Each right-hand side has its own CG coefficients.
@@ -114,10 +125,11 @@ def solve_empirical_kernels(psf):
         solution[active] += step[:, None, None]*direction
         residual -= step[:, None, None]*product
         keep = np.linalg.norm(residual, axis=(-2, -1)) > 5e-10*norm_rhs[active]
-        if not np.any(keep):
-            break
-        active = active[keep]
-        direction, residual, rho = direction[keep], residual[keep], rho[keep]
+        if not np.all(keep):
+            if not np.any(keep):
+                break
+            active = active[keep]
+            direction, residual, rho = direction[keep], residual[keep], rho[keep]
         z = precondition(residual)
         rho_next = np.sum(residual*z, axis=(-2, -1))
         direction = z + (rho_next/rho)[:, None, None]*direction

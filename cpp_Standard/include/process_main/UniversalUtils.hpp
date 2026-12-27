@@ -68,9 +68,19 @@ namespace UniversalUtils {
                                        std::vector<double>& cov_matrix,
                                        LinearSolve::SolveDiagnostics* diagnostics = nullptr);
 
-    // 2D Plane fitting
+    // ==========================================
+    // Structure: Reuse the plane design for an identical set of rim coordinates
+    // Method: Keep the design and its QR factorization separate from pixel values.
+    // ==========================================
+    struct PlaneFitCache {
+        Eigen::MatrixXd design;
+        LinearSolve::LeastSquaresQR solver;
+        LinearSolve::SolveDiagnostics diagnostics;
+        bool ready = false;
+    };
+
     bool findSlope2D(const std::vector<Point3D>& points, double& aa, double& bb, double& cc,
-                     std::array<double, 6>* covariance = nullptr);
+                     std::array<double, 6>* covariance = nullptr, PlaneFitCache* cache = nullptr);
 
     // 2D Linear Coordinate Fitting (xt = A * x)
     LinearSolve::SolveStatus fitLinear2D(const std::vector<std::array<double, 2>>& x,

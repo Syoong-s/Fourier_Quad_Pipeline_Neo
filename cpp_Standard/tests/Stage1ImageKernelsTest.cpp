@@ -209,15 +209,19 @@ void testEntropy() {
 //         corners, small rectangles, and exceptional floating-point samples.
 // ==========================================
 void testSmoothing() {
-    const std::array<std::pair<int, int>, 11> shapes = {
+    const std::array<std::pair<int, int>, 16> shapes = {
         std::pair<int, int>{0, 0}, {1, 1}, {2, 3}, {4, 9}, {5, 5}, {5, 7},
-        {7, 5}, {6, 6}, {7, 9}, {9, 7}, {63, 65}};
+        {7, 5}, {6, 6}, {7, 9}, {9, 7}, {63, 65}, {37, 9}, {38, 7}, {39, 11},
+        {70, 9}, {2051, 15}};
     for (const auto& shape : shapes) {
         for (int kind = 0; kind < 5; ++kind) {
             for (int order : {1, 2, -1}) {
                 std::vector<float> expected = makeImage(shape.first, shape.second, kind);
                 std::vector<float> actual = expected;
+                std::vector<float> separate;
+                ImageProcessing::smoothImage55(shape.first, shape.second, actual, order, separate);
                 referenceSmoothImage55(shape.first, shape.second, expected, order);
+                requireSame(expected, separate, "separate output");
                 ImageProcessing::smoothImage55(shape.first, shape.second, actual, order);
                 requireSame(expected, actual, "smoothing shape=" + std::to_string(shape.first)
                     + "x" + std::to_string(shape.second) + " kind=" + std::to_string(kind)

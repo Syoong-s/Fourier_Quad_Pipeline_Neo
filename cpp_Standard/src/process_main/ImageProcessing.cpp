@@ -667,34 +667,49 @@ namespace ImageProcessing {
 
     // ==========================================
     // Function: Subtract a fitted 2D background plane and optionally record its covariance
-    // Method: Mirror F77 flatten_stamp_2D coordinates while using row-major storage.
+    // Method: Traverse the outer rim in the historical x-major fit order.
+    //         Keep one geometry for complete rims and subtract in memory order.
     // ==========================================
     void flattenStamp2D(int ns, int nl, std::vector<float>& stamp, const std::vector<int>& weight,
                         int& ierror, StampPlane* plane) {
         ierror = 0;
-        int d1 = (nl - ns) / 2;
+        if (ns <= 0 || nl <= ns || stamp.size() < static_cast<std::size_t>(nl) * nl
+            || weight.size() < static_cast<std::size_t>(nl) * nl) {
+            ierror = -1;
+            return;
+        }
+        const int d1 = (nl - ns) / 2;
+        const int max_np = nl * nl - ns * ns;
         std::vector<Point3D> points;
-        points.reserve(nl * nl);
+        points.reserve(max_np);
 
         for (int i = 0; i < nl; ++i) {
-            for (int j = 0; j < nl; ++j) {
-                std::size_t idx = stampIndex(i, j, nl);
-                if ((i < d1 || i >= nl - d1 || j < d1 || j >= nl - d1) && weight[idx] == 1
-                    && std::isfinite(stamp[idx])) {
-                    points.push_back({static_cast<double>(i + 1), static_cast<double>(j + 1), static_cast<double>(stamp[idx])});
+            const auto collect = [&](int begin, int end) {
+                for (int j = begin; j < end; ++j) {
+                    const auto idx = stampIndex(i, j, nl);
+                    if (weight[idx] == 1 && std::isfinite(stamp[idx])) {
+                        points.push_back({static_cast<double>(i + 1), static_cast<double>(j + 1), stamp[idx]});
+                    }
                 }
+            };
+            if (i < d1 || i >= nl - d1) {
+                collect(0, nl);
+            } else {
+                collect(0, d1);
+                collect(nl - d1, nl);
             }
         }
 
-        int max_np = nl * nl - ns * ns;
         if (points.size() <= max_np * 0.3) {
             ierror = -1;
             return;
         }
 
         double aa = 0.0, bb = 0.0, cc = 0.0;
+        static thread_local UniversalUtils::PlaneFitCache completeRim;
         const bool fitted = UniversalUtils::findSlope2D(
-            points, aa, bb, cc, plane ? &plane->covariance : nullptr);
+            points, aa, bb, cc, plane ? &plane->covariance : nullptr,
+            points.size() == static_cast<std::size_t>(max_np) ? &completeRim : nullptr);
         if (!fitted) {
             ierror = -1;
             return;
@@ -703,10 +718,10 @@ namespace ImageProcessing {
             plane->coefficients = {aa, bb, cc};
         }
 
-        for (int i = 0; i < nl; ++i) {
-            for (int j = 0; j < nl; ++j) {
-                std::size_t idx = stampIndex(i, j, nl);
-                stamp[idx] -= static_cast<float>(aa + bb * (i + 1) + cc * (j + 1));
+        for (int j = 0; j < nl; ++j) {
+            float* row = stamp.data() + static_cast<std::size_t>(j) * nl;
+            for (int i = 0; i < nl; ++i) {
+                row[i] -= static_cast<float>(aa + bb * (i + 1) + cc * (j + 1));
             }
         }
     }
@@ -985,11 +1000,10 @@ namespace ImageProcessing {
     }
 
     // ==========================================
-    // Function: Fit and evaluate a quadratic 5x5 smoothing patch
-    // Method: Preserve moment and coefficient arithmetic while evaluating only
-    //         the center when the image caller has no boundary outputs to use.
+    // Function: Share the original 5x5 quadratic normal matrix inverse
+    // Method: Construct the six-term basis in the same order for all fits.
     // ==========================================
-    static void smoothGrid55Impl(std::vector<float>& f, bool center_only) {
+    static const Eigen::Matrix<double, 6, 6>& quadraticInverse55() {
         static const Eigen::Matrix<double, 6, 6> matx_inv = []() {
             Eigen::Matrix<double, 6, 6> mat = Eigen::Matrix<double, 6, 6>::Zero();
             std::array<double, 5> coords = {-2.0, -1.0, 0.0, 1.0, 2.0};
@@ -1004,7 +1018,16 @@ namespace ImageProcessing {
             }
             return mat.inverse().eval();
         }();
+        return matx_inv;
+    }
 
+    // ==========================================
+    // Function: Fit and evaluate a quadratic 5x5 smoothing patch
+    // Method: Preserve moment and coefficient arithmetic while evaluating only
+    //         the center when the image caller has no boundary outputs to use.
+    // ==========================================
+    static void smoothGrid55Impl(std::vector<float>& f, bool center_only) {
+        const auto& matx_inv = quadraticInverse55();
         Eigen::Matrix<double, 6, 1> vec = Eigen::Matrix<double, 6, 1>::Zero();
         std::array<double, 5> coords = {-2.0, -1.0, 0.0, 1.0, 2.0};
         for (int i = 0; i < 5; ++i) {
@@ -1119,16 +1142,60 @@ namespace ImageProcessing {
     }
 
     // ==========================================
+    // Function: Fit consecutive interior quadratic centers
+    // Method: Vectorize across pixels, keeping each pixel's x-then-y summation
+    //         order. By reflection symmetry the center has zero coefficients
+    //         for x, y and xy. Use the same Eigen product for the other terms.
+    // ==========================================
+    static constexpr int centerBatch = 32;
+    static void quadraticCenters55(const float* topLeft, int nx, float* output) {
+        std::array<double, centerBatch> sum{}, xx{}, yy{};
+        for (int u = 0; u < 5; ++u) {
+            const double x2 = (u - 2) * (u - 2);
+            for (int v = 0; v < 5; ++v) {
+                const double y2 = (v - 2) * (v - 2);
+                const float* row = topLeft + v * nx + u;
+                for (int k = 0; k < centerBatch; ++k) {
+                    const double value = row[k];
+                    sum[k] += value;
+                    xx[k] += value * x2;
+                    yy[k] += value * y2;
+                }
+            }
+        }
+        const auto& inverse = quadraticInverse55();
+        for (int k = 0; k < centerBatch; ++k) {
+            Eigen::Matrix<double, 6, 1> vec;
+            vec << sum[k], 0.0, 0.0, xx[k], 0.0, yy[k];
+            const Eigen::Matrix<double, 6, 1> a = inverse * vec;
+            output[k] = static_cast<float>(a[0]);
+        }
+    }
+
+    // ==========================================
     // Function: Smooth an image with overlapping ordinary 5x5 fits
     // Method: Visit centers in row-major order, evaluate one interior output,
     //         and retain the complete original edge and corner scatter.
     // ==========================================
-    void smoothImage55(int nx, int ny, std::vector<float>& map, int ord) {
-        std::vector<float> temp(nx * ny, 0.0f);
+    void smoothImage55(int nx, int ny, const std::vector<float>& map, int ord,
+                       std::vector<float>& temp) {
+        if (&map == &temp) {
+            smoothImage55(nx, ny, temp, ord);
+            return;
+        }
+        temp.assign(static_cast<std::size_t>(nx) * ny, 0.0f);
         std::vector<float> f(25);
+        const bool batched = ord == 1 && nx >= centerBatch + 6
+            && std::all_of(map.begin(), map.end(), [](float v) { return std::isfinite(v); });
 
         for (int j = 2; j < ny - 2; ++j) {
             for (int i = 2; i < nx - 2; ++i) {
+                if (batched && j > 2 && j < ny - 3 && i > 2 && i <= nx - 3 - centerBatch) {
+                    quadraticCenters55(map.data() + (j - 2) * nx + i - 2, nx,
+                                       temp.data() + j * nx + i);
+                    i += centerBatch - 1;
+                    continue;
+                }
                 for (int u = 0; u < 5; ++u) {
                     for (int v = 0; v < 5; ++v) {
                         f[u * 5 + v] = map[(j + v - 2) * nx + (i + u - 2)];
@@ -1186,7 +1253,15 @@ namespace ImageProcessing {
                 }
             }
         }
+    }
 
+    // ==========================================
+    // Function: Replace a map by its overlapping 5x5 fit
+    // Method: Keep the input intact until the out-of-place pass completes.
+    // ==========================================
+    void smoothImage55(int nx, int ny, std::vector<float>& map, int ord) {
+        std::vector<float> temp;
+        smoothImage55(nx, ny, map, ord, temp);
         map = std::move(temp);
     }
 
@@ -1665,8 +1740,8 @@ namespace ImageProcessing {
     //         and sum cached count*log(count) terms in the original bin order.
     // ==========================================
     void getEntropy(int nx, int ny, const std::vector<float>& image, double sig, double med, int r, std::vector<float>& entropy) {
-        entropy.assign(nx * ny, 0.0f);
-        if (nx <= 0 || ny <= 0 || r < 0) return;
+        entropy.assign(nx > 0 && ny > 0 ? static_cast<std::size_t>(nx) * ny : 0, 0.0f);
+        if (entropy.empty() || r < 0) return;
         const std::array<double, 5> edges = {
             0.25 * sig, 0.52 * sig, 0.85 * sig, 1.28 * sig, 100.0 * sig};
         std::vector<unsigned char> bins(entropy.size());
@@ -1689,6 +1764,8 @@ namespace ImageProcessing {
             return remainder < 0 ? remainder + limit : remainder;
         };
 
+        const int firstLeaving = wrap(-static_cast<std::int64_t>(r), nx);
+        const int firstEntering = wrap(static_cast<std::int64_t>(r) + 1, nx);
         using Histogram = std::array<std::size_t, 5>;
         std::vector<Histogram> columns(static_cast<std::size_t>(nx));
         for (int x = 0; x < nx; ++x) {
@@ -1698,6 +1775,8 @@ namespace ImageProcessing {
         }
 
         for (int y = 0; y < ny; ++y) {
+            int leavingX = firstLeaving;
+            int enteringX = firstEntering;
             Histogram counts{};
             for (std::int64_t x = -static_cast<std::int64_t>(r); x <= r; ++x) {
                 const Histogram& column = columns[wrap(x, nx)];
@@ -1706,13 +1785,13 @@ namespace ImageProcessing {
             for (int x = 0; x < nx; ++x) {
                 double value = 0.0;
                 for (int bin = 0; bin < 5; ++bin) {
-                    if (counts[bin] > 0) {
-                        value += entropy_terms[counts[bin]];
-                    }
+                    value += entropy_terms[counts[bin]];
                 }
                 entropy[static_cast<std::size_t>(y) * nx + x] = static_cast<float>(value);
-                const Histogram& leaving = columns[wrap(static_cast<std::int64_t>(x) - r, nx)];
-                const Histogram& entering = columns[wrap(static_cast<std::int64_t>(x) + r + 1, nx)];
+                const Histogram& leaving = columns[leavingX];
+                const Histogram& entering = columns[enteringX];
+                if (++leavingX == nx) leavingX = 0;
+                if (++enteringX == nx) enteringX = 0;
                 for (int bin = 0; bin < 5; ++bin) {
                     counts[bin] -= leaving[bin];
                     counts[bin] += entering[bin];

@@ -30,15 +30,15 @@ private:
     std::vector<float> xbin_;  // equal-probability bin boundaries (chi2_mpi_pass)
 
     // statis_MPI: compute best-fit c and uncertainty dc
-    void statis(int n, int nt, const float* x, const float* de,
+    void statis(int n, long long nt, const float* x, const float* de,
                 int nbin, float& c, float& dc);
 
-    // chi2_MPI: sign-test chi2 for a trial c
-    float chi2SignTest(int n, const float* x, const float* de,
-                       int nbin, float c);
+    // Evaluate several trial shears using a common set of bin boundaries.
+    void chi2Scan(int n, long long nt, const float* x, const float* de,
+                  int nbin, const float* trials, int count, float* results);
 
     // source_accumulate: bin balance metric for boundary iteration
-    float sourceAccumulate(int n, int ntot, const float* x,
+    float sourceAccumulate(int n, long long ntot, const float* x,
                            int sbin, int nbin);
 };
 

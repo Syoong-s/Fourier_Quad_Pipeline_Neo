@@ -153,54 +153,135 @@ namespace PSFRecons {
         return LinearSolve::SolveStatus::Normal;
     }
 
-    // Static helper function to accumulate covariance and mean block by block
-    static void accumulateBlock(int n, int m, const std::vector<double>& blk, std::vector<double>& sum_x, std::vector<double>& sum_xxt) {
-        for (int j = 0; j < m; ++j) {
-            for (int i = 0; i < n; ++i) {
-                sum_x[j] += blk[static_cast<size_t>(i) * m + j];
-            }
+    // ==========================================
+    // Structure: Locate residuals for one exposure across multiple detectors
+    // Method: Keep the common directory and exposure prefix together.
+    // ==========================================
+    struct ResidualExposure {
+        std::string root;
+        std::string prefix;
+    };
+
+    // ==========================================
+    // Function: Resolve exposure locations for one PCA worker
+    // Method: Keep only the root and basename shared by all requested physical detectors.
+    // ==========================================
+    static std::vector<ResidualExposure> residualExposures(int count) {
+        const auto& files = ProcessMain::state.exposure_files;
+        if (count <= 0 || static_cast<std::size_t>(count) > files.size()) {
+            MPIFailure::abortWorld("resolve PCA exposure list", "count=" + std::to_string(count));
         }
-        for (int j = 0; j < m; ++j) {
-            for (int k = 0; k < m; ++k) {
-                double value = 0.0;
-                for (int i = 0; i < n; ++i) {
-                    value += blk[static_cast<size_t>(i) * m + j] * blk[static_cast<size_t>(i) * m + k];
-                }
-                sum_xxt[static_cast<size_t>(j) * m + k] += value;
-            }
+        std::vector<ResidualExposure> exposures(count);
+        std::vector<std::string> images;
+        for (int i = 0; i < count; ++i) {
+            UniversalUtils::getImageList(files[i], images, exposures[i].root);
+            exposures[i].prefix = UniversalUtils::getPrefixExpo(images.front());
         }
+        return exposures;
     }
 
     // ==========================================
-    // Function: Run Stage-6 hierarchical PSF reconstruction
+    // Function: Apply the identical residual selection to covariance and projection
+    // Method: Stream the paired coordinate table and FITS cube in exposure order.
+    //         A missing detector is normal. A published valid table needs every plane.
+    // ==========================================
+    template<class Visit>
+    static std::size_t visitResiduals(int ccdnum, const std::vector<ResidualExposure>& exposures,
+                                      Visit visit) {
+        constexpr int side = LensingConfig::ns;
+        constexpr int pixels = LensingConfig::nsns;
+        std::size_t rejected = 0;
+        std::vector<float> batch;
+        for (const auto& exposure : exposures) {
+            const auto prefix = exposure.prefix + "_" + std::to_string(ccdnum);
+            const auto xy = OutputLayout::chipPath(
+                exposure.root, "stamps/dat_StarXY", prefix, "_star_xy.dat");
+            std::ifstream positions(xy);
+            if (!positions.is_open()) continue;
+            int count = 0, valid = 0;
+            if (!(positions >> count >> valid) || count < 0) {
+                MPIFailure::abortWorld("read PCA positions header", xy);
+            }
+            if (!count || valid < 0) continue;
+            const auto filename = OutputLayout::chipPath(
+                exposure.root, "stamps/fits_PsfResi", prefix, "_psf_p_resi.fits");
+            FitsIO::StampCubeReader cube;
+            FitsIO::StampCubeShape shape;
+            if (!cube.open(filename, shape) || !shape.matches(side, side, count)) {
+                MPIFailure::abortWorld("read PCA residual cube with expected shape", filename);
+            }
+            for (int first = 0; first < count;) {
+                const int size = std::min(64, count - first);
+                if (!cube.read(first, size, batch)) {
+                    MPIFailure::abortWorld("read PCA residuals", filename);
+                }
+                for (int i = 0; i < size; ++i) {
+                    double x = 0.0, y = 0.0;
+                    if (!(positions >> x >> y)) {
+                        MPIFailure::abortWorld("read PCA positions", xy + " row=" +
+                                               std::to_string(first + i + 1));
+                    }
+                    const std::size_t offset = static_cast<std::size_t>(i) * pixels;
+                    if (!std::isfinite(x) || !std::isfinite(y)
+                        || !isFiniteResidualSample(batch, offset, pixels)) {
+                        ++rejected;
+                        continue;
+                    }
+                    if (x >= 0.0 && y >= 0.0) visit(x, y, batch.data() + offset);
+                }
+                first += size;
+            }
+            if (!cube.close()) MPIFailure::abortWorld("close PCA residuals", filename);
+            positions >> std::ws;
+            if (!positions.eof() || positions.bad()) {
+                MPIFailure::abortWorld("verify PCA position count", xy);
+            }
+        }
+        return rejected;
+    }
+
+    static void fitDetectorResiduals(int ccdnum, const std::vector<ResidualExposure>& exposures);
+
+    // ==========================================
+    // Function: Load the shared multi-scale model on every rank
+    // Method: Resolve the same first-exposure output directory for Stage 5 and Stage 7 replay.
+    // ==========================================
+    void loadPcaModel() {
+        std::vector<std::string> image_files;
+        std::string dir_output;
+        UniversalUtils::getImageList(ProcessMain::state.exposure_files.front(), image_files, dir_output);
+        PSFModel::initAndLoadAllPSF(dir_output);
+    }
+
+    // ==========================================
+    // Function: Run Stage-5 hierarchical PSF reconstruction
     // Method: Schedule physical CCDNUM values directly, load the shared PCA buffers,
     //         then distribute residual mapping over exposures.
     // ==========================================
     void chipPSFRecons(int nexpo) {
-        std::vector<std::string> image_files;
-        std::string dir_output;
-        UniversalUtils::getImageList(ProcessMain::state.exposure_files[0], image_files, dir_output);
         const int max_chip_id = RuntimeConfigStore::get().lensing.nmax_chip;
 
-        // Call forcecov to run PCA fitting on CCDs in parallel
+        // Resolve paths once on each active worker. Idle ranks read no exposure lists here.
+        std::vector<ResidualExposure> exposures;
         MPIScheduler::forcecov(
             LensingConfig::procs_pn,
             LensingConfig::work_pn,
             max_chip_id,
-            [](int ccdnum, int nexpo_inner) {
-                chipResPCAFit(ccdnum, nexpo_inner);
+            [&exposures](int ccdnum, int nexpo_inner) {
+                if (PSFModel::skipPcaDetector(ccdnum)) return;
+                if (exposures.empty()) exposures = residualExposures(nexpo_inner);
+                fitDetectorResiduals(ccdnum, exposures);
             },
             "fitting residual...",
             nexpo
         );
 
+        exposures.clear();
         if (MPIScheduler::state.rank == 0) {
             std::cout << "PSF PCA fitting completed for all chips." << std::endl;
         }
 
-        MPIScheduler::barrier();
-        PSFModel::initAndLoadAllPSF(dir_output);
-        MPIScheduler::barrier();
+        loadPcaModel();
 
         // Map modified residuals distributed across exposures
         MPIScheduler::distribute(
@@ -210,7 +291,6 @@ namespace PSFRecons {
             },
             "Mapping Modified Residuals..."
         );
-        MPIScheduler::barrier();
     }
 
     // ==========================================
@@ -219,88 +299,58 @@ namespace PSFRecons {
     //         stars, and retain only positive PCA modes without Science-list lookups.
     // ==========================================
     void chipResPCAFit(int ccdnum, int nexpo) {
-        if (ccdnum == 2 || ccdnum == 61) {
-            return;
+        if (!PSFModel::skipPcaDetector(ccdnum)) {
+            fitDetectorResiduals(ccdnum, residualExposures(nexpo));
         }
+    }
 
-        int ns = LensingConfig::ns;
-        int nsns = LensingConfig::nsns;
-        int block_size = 2000;
+    // ==========================================
+    // Function: Compute the multi-scale model for one detector
+    // Method: Form the covariance in fixed blocks, release its inputs, then
+    //         project each finite sample and fit the spatial surfaces.
+    // ==========================================
+    static void fitDetectorResiduals(int ccdnum, const std::vector<ResidualExposure>& exposures) {
+        constexpr int nsns = LensingConfig::nsns;
+        constexpr int block_size = 2000;
         const LensingRuntimeConfig& lensing =
             RuntimeConfigStore::get().lensing;
 
-        std::vector<double> block_dble(static_cast<size_t>(block_size) * nsns, 0.0);
-        std::vector<double> cov_arr(static_cast<size_t>(nsns) * nsns, 0.0);
+        std::vector<double> block_dble, cov_arr;
         std::vector<double> mean_arr(nsns, 0.0);
         int buf_cnt = 0;
         int ntot = 0;
-        int removed_non_finite = 0;
 
-        // 1. Read star residuals block by block and compute mean and covariance
-        for (int i = 1; i <= nexpo; ++i) {
-            std::vector<std::string> image_files;
-            std::string dir_out;
-            UniversalUtils::getImageList(ProcessMain::state.exposure_files[i - 1], image_files, dir_out);
-            std::string prefix_e = UniversalUtils::getPrefixExpo(image_files[0]);
-            const std::string prefix = prefix_e + "_" + std::to_string(ccdnum);
-            
-            std::string filename_xy = OutputLayout::chipPath(
-                dir_out, "stamps/dat_StarXY", prefix, "_star_xy.dat");
-            std::ifstream xy_file(filename_xy);
-            if (!xy_file.is_open()) {
-                continue;
-            }
+        // Unrepresented detectors also run this task. Allocate the covariance
+        // only when there are enough samples to use it.
+        const auto flushBlock = [&] {
+            if (cov_arr.empty()) cov_arr.resize(static_cast<std::size_t>(nsns) * nsns);
+            PCAImageLayout::accumulateBlock(buf_cnt, nsns, block_dble.data(),
+                                            mean_arr.data(), cov_arr.data());
+            buf_cnt = 0;
+        };
 
-            int nstar_file = 0, valid_file = 0;
-            if (xy_file >> nstar_file >> valid_file) {
-                if (nstar_file > 0 && valid_file >= 0) {
-                    std::vector<float> psf_residual;
-                    std::string fits_filename = OutputLayout::chipPath(
-                        dir_out, "stamps/fits_PsfResi", prefix, "_psf_p_resi.fits");
-
-                    FitsIO::StampCubeShape residualShape;
-                    if (FitsIO::readStampCube(
-                            fits_filename, residualShape, psf_residual)
-                        && residualShape.matches(ns, ns, nstar_file)) {
-                        double px = 0.0, py = 0.0;
-                        int valid_num = 0;
-                        while (xy_file >> px >> py) {
-                            valid_num++;
-                            if (valid_num > nstar_file) break;
-                            size_t src_offset = static_cast<size_t>(valid_num - 1) * nsns;
-                            if (!std::isfinite(px) || !std::isfinite(py) ||
-                                !isFiniteResidualSample(psf_residual, src_offset, nsns)) {
-                                removed_non_finite++;
-                                continue;
-                            }
-                            if (px < 0.0 || py < 0.0) continue;
-
-                            ntot++;
-                            buf_cnt++;
-
-                            size_t dest_offset = static_cast<size_t>(buf_cnt - 1) * nsns;
-                            PCAImageLayout::copySampleRowMajor(
-                                psf_residual.data() + src_offset, nsns,
-                                block_dble.data() + dest_offset);
-
-                            if (buf_cnt == block_size) {
-                                accumulateBlock(block_size, nsns, block_dble, mean_arr, cov_arr);
-                                buf_cnt = 0;
-                            }
-                        }
-                    } else {
-                        MPIFailure::abortWorld(
-                            "read PCA residual cube with expected shape",
-                            fits_filename);
-                    }
+        const auto removed_non_finite = visitResiduals(
+            ccdnum, exposures, [&](double, double, const float* pixels) {
+                if (ntot == std::numeric_limits<int>::max()) {
+                    MPIFailure::abortWorld("count PCA residuals", "CCD=" + std::to_string(ccdnum));
                 }
-            }
-            xy_file.close();
-        }
+                ++ntot;
+                if (block_dble.empty()) {
+                    block_dble.reserve(static_cast<std::size_t>(block_size) * nsns);
+                }
+                const std::size_t offset = static_cast<std::size_t>(buf_cnt) * nsns;
+                if (block_dble.size() < offset + nsns) block_dble.resize(offset + nsns);
+                PCAImageLayout::copySampleRowMajor(pixels, nsns, block_dble.data() + offset);
+                if (++buf_cnt == block_size) flushBlock();
+            });
 
-        if (buf_cnt > 0) {
-            accumulateBlock(buf_cnt, nsns, block_dble, mean_arr, cov_arr);
+        if (ntot == 1) {
+            // The fallback PCS file still records the single sample as its mean.
+            for (int j = 0; j < nsns; ++j) mean_arr[j] += block_dble[j];
+        } else if (buf_cnt > 0) {
+            flushBlock();
         }
+        std::vector<double>().swap(block_dble);
 
         std::cout << "CCDNUM " << ccdnum << " total stars: " << ntot << std::endl;
 
@@ -308,9 +358,7 @@ namespace PSFRecons {
         ss_ccd << std::setfill('0') << std::setw(2) << ccdnum;
         std::string c_chip_2digit = ss_ccd.str();
 
-        std::vector<std::string> dummy_image_files;
-        std::string dirOutput;
-        UniversalUtils::getImageList(ProcessMain::state.exposure_files[0], dummy_image_files, dirOutput);
+        const auto& dirOutput = exposures.front().root;
 
         std::vector<double> components(static_cast<size_t>(nsns) * LensingConfig::n_pcs, 0.0);
         bool pca_failed = false;
@@ -413,15 +461,30 @@ namespace PSFRecons {
             }
         }
 
+        std::vector<double>().swap(cov_arr);
+
         // Write PCA results to disk
         std::string filename_pcs = dirOutput + "/stamps/dat_Pcs/pcs_ccd" + c_chip_2digit + ".dat";
         MainIO::OutputFile pcs_file(filename_pcs);
+        pcs_file << std::scientific << std::setprecision(17);
+        // With no samples, every row after the failure marker is identical.
+        std::string emptyRow;
+        if (ntot == 0) {
+            std::ostringstream row;
+            row << std::scientific << std::setprecision(17);
+            for (int j = 0; j < LensingConfig::n_pcs; ++j) row << 0.0 << ' ';
+            row << 0.0 << '\n';
+            emptyRow = row.str();
+        }
         for (int k = 0; k < nsns; ++k) {
-            for (int j = 0; j < LensingConfig::n_pcs; ++j) {
-                pcs_file << std::scientific << std::setprecision(17)
-                         << components[static_cast<size_t>(k) * LensingConfig::n_pcs + j] << " ";
+            if (ntot == 0 && k > 0) {
+                pcs_file << emptyRow;
+                continue;
             }
-            pcs_file << std::scientific << std::setprecision(17) << mean_arr[k] << "\n";
+            for (int j = 0; j < LensingConfig::n_pcs; ++j) {
+                pcs_file << components[static_cast<size_t>(k) * LensingConfig::n_pcs + j] << ' ';
+            }
+            pcs_file << mean_arr[k] << '\n';
         }
         pcs_file.close();
         std::cout << "PCA finished CCDNUM " << ccdnum << std::endl;
@@ -432,69 +495,25 @@ namespace PSFRecons {
         std::vector<double> yc(ntot, 0.0);
 
         if (!pca_failed) {
-            int curr_tot = 0;
-            for (int i = 1; i <= nexpo; ++i) {
-                std::vector<std::string> image_files;
-                std::string dir_out;
-                UniversalUtils::getImageList(ProcessMain::state.exposure_files[i - 1], image_files, dir_out);
-                std::string prefix_e = UniversalUtils::getPrefixExpo(image_files[0]);
-                const std::string prefix = prefix_e + "_" + std::to_string(ccdnum);
-                std::string filename_xy = OutputLayout::chipPath(
-                    dir_out, "stamps/dat_StarXY", prefix, "_star_xy.dat");
-
-                std::ifstream xy_file(filename_xy);
-                if (xy_file.is_open()) {
-                    int nstar_file = 0, valid_file = 0;
-                    if (xy_file >> nstar_file >> valid_file) {
-                        if (nstar_file > 0 && valid_file >= 0) {
-                            std::vector<float> psf_residual;
-                            std::string fits_filename = OutputLayout::chipPath(
-                                dir_out, "stamps/fits_PsfResi", prefix,
-                                "_psf_p_resi.fits");
-
-                            FitsIO::StampCubeShape residualShape;
-                            if (FitsIO::readStampCube(
-                                    fits_filename, residualShape, psf_residual)
-                                && residualShape.matches(ns, ns, nstar_file)) {
-                                double px = 0.0, py = 0.0;
-                                int valid_num = 0;
-                                while (xy_file >> px >> py) {
-                                    valid_num++;
-                                    if (valid_num > nstar_file) break;
-                                    int src_offset = (valid_num - 1) * nsns;
-                                    if (!std::isfinite(px) || !std::isfinite(py) ||
-                                        !isFiniteResidualSample(
-                                            psf_residual, static_cast<std::size_t>(src_offset), nsns)) {
-                                        continue;
-                                    }
-                                    if (px < 0.0 || py < 0.0) continue;
-                                    if (curr_tot >= ntot) break;
-
-                                    xc[curr_tot] = px;
-                                    yc[curr_tot] = py;
-
-                                    std::vector<double> res_slice(nsns, 0.0);
-                                    PCAImageLayout::centerSampleRowMajor(
-                                        psf_residual.data() + src_offset,
-                                        mean_arr.data(), nsns, res_slice.data());
-                                    for (int j = 0; j < effective_pcs; ++j) {
-                                        double value = 0.0;
-                                        for (int idx = 0; idx < nsns; ++idx) {
-                                            value += res_slice[idx] * components[static_cast<size_t>(idx) * LensingConfig::n_pcs + j];
-                                        }
-                                        coeff[static_cast<size_t>(curr_tot) * LensingConfig::n_pcs + j] = value;
-                                    }
-                                    curr_tot++;
-                                }
-                            } else {
-                                MPIFailure::abortWorld(
-                                    "read PCA residual cube with expected shape",
-                                    fits_filename);
-                            }
-                        }
-                    }
-                    xy_file.close();
+            int current = 0;
+            std::vector<double> centered(nsns);
+            visitResiduals(ccdnum, exposures, [&](double x, double y, const float* pixels) {
+                if (current >= ntot) {
+                    MPIFailure::abortWorld("verify PCA sample count", "CCD=" + std::to_string(ccdnum));
                 }
+                xc[current] = x;
+                yc[current] = y;
+                PCAImageLayout::centerSampleRowMajor(pixels, mean_arr.data(), nsns, centered.data());
+                double* output = coeff.data() + static_cast<std::size_t>(current) * LensingConfig::n_pcs;
+                for (int idx = 0; idx < nsns; ++idx) {
+                    const double* modes = components.data() +
+                        static_cast<std::size_t>(idx) * LensingConfig::n_pcs;
+                    for (int j = 0; j < effective_pcs; ++j) output[j] += centered[idx] * modes[j];
+                }
+                ++current;
+            });
+            if (current != ntot) {
+                MPIFailure::abortWorld("verify PCA sample count", "CCD=" + std::to_string(ccdnum));
             }
         }
 
@@ -524,7 +543,7 @@ namespace PSFRecons {
                     }
                 }
 
-                std::string filename_coeff = dirOutput + "/stamps/dat_Pcs/coeff_ccd" + c_chip_2digit + "_" + std::to_string(j) + std::to_string(k) + ".dat";
+                std::string filename_coeff = dirOutput + "/stamps/dat_Pcs/coeff_ccd" + c_chip_2digit + "_" + PSFModel::pcaBlockSuffix(j, k) + ".dat";
                 MainIO::OutputFile coeff_file(filename_coeff);
 
                 if (pca_failed || fit_num <= (LensingConfig::npp6th + 10)) {
@@ -781,19 +800,29 @@ namespace PSFRecons {
     }
 
     // ==========================================
-    // Function: Reconstruct a hierarchical PSF model at one chip position
-    // Method: Combine the local polynomial layer with loaded PCA residual
-    //         surfaces and abort all ranks if the required shared model is absent.
+    // Function: Reconstruct the full model for the Stage 5 diagnostics
+    // Method: Evaluate the base model and share the residual update with Stage 7.
     // ==========================================
-    void getPSFModelHierarchical(int i_ccd, double x, double y, float refactor, 
+    void getPSFModelHierarchical(int i_ccd, double x, double y, float refactor,
                                  const std::vector<double>& local_coe, std::vector<float>& psf_model) {
-        int ns = LensingConfig::ns;
-        int npl = LensingConfig::npl;
-        const LensingRuntimeConfig& lensing =
-            RuntimeConfigStore::get().lensing;
-        
-        psf_model.assign(ns * ns, 0.0f);
+        const auto& lensing = RuntimeConfigStore::get().lensing;
+        const double xx = 2.0 * (x / static_cast<double>(lensing.chipnx)) - 1.0;
+        const double yy = 2.0 * (y / static_cast<double>(lensing.chipny)) - 1.0;
+        std::vector<float> scratch;
+        PSFModel::getPSFModel(LensingConfig::ns, LensingConfig::npl, local_coe,
+                              xx, yy, psf_model, scratch);
+        addPcaResidual(i_ccd, x, y, refactor, psf_model, scratch);
+    }
 
+    // ==========================================
+    // Function: Apply a valid residual block to an evaluated polynomial
+    // Method: Reuse the constant reference buffer after the quality check.
+    //         An unsupported block leaves the polynomial unchanged.
+    // ==========================================
+    void addPcaResidual(int i_ccd, double x, double y, float refactor,
+                        std::vector<float>& psf_model, std::vector<float>& scratch) {
+        constexpr int ns = LensingConfig::ns;
+        const auto& lensing = RuntimeConfigStore::get().lensing;
         if (!PSFModel::pca_cache.data_loaded) {
             MPIFailure::abortWorld(
                 "reconstruct hierarchical PSF",
@@ -807,18 +836,10 @@ namespace PSFRecons {
                     std::to_string(lensing.nmax_chip));
         }
 
-        double xx_norm = 2.0 * (x / static_cast<double>(lensing.chipnx)) - 1.0;
-        double yy_norm = 2.0 * (y / static_cast<double>(lensing.chipny)) - 1.0;
-
-        std::vector<float> psf_layer1(ns * ns, 0.0f);
-        std::vector<float> psf_layer2(ns * ns, 0.0f);
-        PSFModel::getPSFModel(ns, npl, local_coe, xx_norm, yy_norm, psf_layer1, psf_layer2);
-
-        if (std::isnan(psf_layer1[0])) {
-            std::cerr << "Error in getting PSF model layer1 for chip " << i_ccd << std::endl;
-            psf_model = psf_layer1;
-            return;
+        if (psf_model.size() != static_cast<std::size_t>(ns * ns) || &scratch == &psf_model) {
+            MPIFailure::abortWorld("reconstruct hierarchical PSF", "invalid polynomial buffers");
         }
+        if (std::isnan(psf_model[0])) return;
 
         int bx = 0;
         int by = 0;
@@ -846,45 +867,43 @@ namespace PSFRecons {
 
         if (bx == 0 || by == 0) {
             std::cerr << "Error: cannot find the block for source " << i_ccd << std::endl;
-            psf_model = psf_layer1;
             return;
         }
 
-        if (PSFModel::pca_cache.components[PSFModel::getCompIndex(i_ccd - 1, 0, 0)] < -1.0e20) {
-            psf_model = psf_layer1;
+        const int slot = PSFModel::pca_cache.detector_slots[i_ccd - 1];
+        if (slot < 0 || !(refactor > 0.0f) || !std::isfinite(refactor)
+            || PSFModel::pca_cache.components[PSFModel::getCompIndex(slot, 0, 0)] < -1.0e20) {
             return;
         }
 
-        std::vector<double> vec_b(LensingConfig::npp6th);
+        if (PSFModel::pca_cache.poly_coefs[PSFModel::getPolyIndex(slot, bx - 1, by - 1, 0, 0)] < -1.0e20f) {
+            return;
+        }
+        std::array<double, LensingConfig::npp6th> vec_b;
         for (int j = 0; j < LensingConfig::npp6th; ++j) {
             vec_b[j] = UniversalUtils::fitFunc2(x_norm, y_norm, j);
         }
-
-        if (PSFModel::pca_cache.poly_coefs[PSFModel::getPolyIndex(i_ccd - 1, bx - 1, by - 1, 0, 0)] < -1.0e20f) {
-            psf_model = psf_layer1;
-            return;
-        }
-
-        std::vector<float> coeff_val(LensingConfig::n_pcs, 0.0f);
+        std::array<float, LensingConfig::n_pcs> coeff_val;
         for (int u = 0; u < LensingConfig::n_pcs; ++u) {
             double val = 0.0;
             for (int j = 0; j < LensingConfig::npp6th; ++j) {
-                val += PSFModel::pca_cache.poly_coefs[PSFModel::getPolyIndex(i_ccd - 1, bx - 1, by - 1, u, j)] * vec_b[j];
+                val += PSFModel::pca_cache.poly_coefs[PSFModel::getPolyIndex(slot, bx - 1, by - 1, u, j)] * vec_b[j];
             }
             coeff_val[u] = static_cast<float>(val);
         }
+        scratch.resize(ns * ns);
         PCAImageLayout::reconstructRowMajor(
             PSFModel::pca_cache.mean_psf.data()
-                + PSFModel::getMeanIndex(i_ccd - 1, 0),
+                + PSFModel::getMeanIndex(slot, 0),
             PSFModel::pca_cache.components.data()
-                + PSFModel::getCompIndex(i_ccd - 1, 0, 0),
+                + PSFModel::getCompIndex(slot, 0, 0),
             ns * ns, LensingConfig::n_pcs, coeff_val.data(),
-            psf_layer2.data());
+            scratch.data());
 
-        PSFModel::PSF_unscale(psf_layer2, refactor);
+        PSFModel::PSF_unscale(scratch, refactor);
 
         for (int idx = 0; idx < ns * ns; ++idx) {
-            psf_model[idx] = psf_layer1[idx] + psf_layer2[idx];
+            psf_model[idx] += scratch[idx];
         }
     }
 

@@ -57,6 +57,23 @@ class DocumentationTests(unittest.TestCase):
             for key in keys:
                 self.assertIn('# ' + key + ' =\n', text)
 
+    # ==========================================
+    # Function: Prevent a native runtime key from disappearing in the launcher
+    # Method: Compare section-qualified template keys in both directions,
+    #         including repeated sections and keys shared across sections.
+    # ==========================================
+    def test_launcher_covers_native_template_keys(self):
+        native = set()
+        text = (ROOT / 'cpp_Standard' / 'pipeline.example.ini').read_text(encoding='utf-8')
+        section = ''
+        for line in text.splitlines():
+            if line.startswith('['):
+                section = line.strip('[]').lower()
+            match = re.fullmatch(r'#\s+(\w+)\s*=.*', line)
+            if match:
+                native.add((section, match.group(1).lower()))
+        self.assertEqual(native, {(part, key) for part, keys in sections().items() for key in keys})
+
     def test_user_documents_have_no_cjk(self):
         for p in all_markdown_files():
             self.assertFalse(re.search(r'[\u3400-\u9fff]', p.read_text(encoding='utf-8')), str(p))

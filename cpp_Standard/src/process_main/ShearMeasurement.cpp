@@ -3,6 +3,9 @@
 #include "process_main/MPIFailure.hpp"
 #include "process_main/OutputFile.hpp"
 #include "general/OutputLayout.hpp"
+#include "general/NumericRow.hpp"
+#include <array>
+#include <limits>
 #include "LensingConfig.hpp"
 #include "RuntimeConfig.hpp"
 #include "process_main/UniversalUtils.hpp"
@@ -25,25 +28,43 @@
 
 namespace ShearMeasurement {
 
-void getWindowMinK(int ns, const std::vector<float>& psf_model, float thresh, float& k_win) {
-    int c_pix = ns / 2;
-    float k_min = 1e10f;
-    for (int i = 0; i < ns; ++i) {
-        float kx = static_cast<float>(i - c_pix);
-        for (int j = 0; j < ns; ++j) {
-            float ky = static_cast<float>(j - c_pix);
-            if (psf_model[i * ns + j] > thresh) continue;
-            float temp = kx * kx + ky * ky;
-            if (temp < k_min) {
-                k_min = temp;
+// ==========================================
+// Function: Locate the first power sample at or below the Fourier cutoff
+// Method: Cache the grid in increasing squared radius. The first qualifying
+//         pixel gives the same minimum, including the no-crossing sentinel.
+// ==========================================
+static float windowRadius(int ns, const float* psf, float threshold) {
+    struct GridPoint {
+        float radius2;
+        int index;
+    };
+    thread_local std::vector<GridPoint> grid;
+    const auto pixels = static_cast<std::size_t>(ns) * ns;
+    if (grid.size() != pixels) {
+        grid.resize(pixels);
+        for (int i = 0; i < ns; ++i) {
+            const float kx = static_cast<float>(i - ns / 2);
+            for (int j = 0; j < ns; ++j) {
+                const float ky = static_cast<float>(j - ns / 2);
+                grid[i * ns + j] = {kx * kx + ky * ky, i * ns + j};
             }
         }
+        std::sort(grid.begin(), grid.end(), [](const GridPoint& a, const GridPoint& b) {
+            return a.radius2 < b.radius2;
+        });
     }
-    if (k_min > 0.0f) {
-        k_win = std::sqrt(k_min);
-    } else {
-        k_win = 0.0f;
+    for (const auto& point : grid) {
+        if (!(psf[point.index] > threshold)) return std::sqrt(point.radius2);
     }
+    return std::sqrt(1.0e10f);
+}
+
+// ==========================================
+// Function: Return the window cutoff for a stored power map
+// Method: Share the same grid search as the raw shear kernel.
+// ==========================================
+void getWindowMinK(int ns, const std::vector<float>& psf_model, float thresh, float& k_win) {
+    k_win = windowRadius(ns, psf_model.data(), thresh);
 }
 
 // ==========================================
@@ -73,12 +94,11 @@ void getShear(int n, const float* gal, const float* psf, float& g1, float& g2, f
     float ks_2 = std::pow(ks * PSFr_ratio, -2.0f);
 
     thresh = peak * 1e-4f;
-    float r_win = 0.0f;
-
-    std::vector<float> psf_vec(psf, psf + n * n);
-    getWindowMinK(n, psf_vec, thresh, r_win);
-
-    int cc = n / 2;
+    const float r_win = windowRadius(n, psf, thresh);
+    const int cc = n / 2;
+    const int extent = static_cast<int>(r_win);
+    const int first = std::max(0, cc - extent);
+    const int last = std::min(n, cc + extent + 1);
 
     g1 = 0.0f;
     g2 = 0.0f;
@@ -86,8 +106,10 @@ void getShear(int n, const float* gal, const float* psf, float& g1, float& g2, f
     h1 = 0.0f;
     h2 = 0.0f;
 
-    for (int r = 0; r < n; ++r) {
-        for (int c = 0; c < n; ++c) {
+    // Skip the exterior square while retaining the circular test, row order
+    // and float operations for every contributing Fourier pixel.
+    for (int r = first; r < last; ++r) {
+        for (int c = first; c < last; ++c) {
             float kx = static_cast<float>(c - cc);
             float kx2 = kx * kx;
             float ky = static_cast<float>(r - cc);
@@ -137,6 +159,59 @@ void getPSFArea(const float* model, float& FWHM) {
 }
 
 // ==========================================
+// Function: Read the fitted polynomial with a complete quality calibration
+// Method: Parse its header separately so a missing mean or deviation cannot
+//         consume the first two coefficients as metadata.
+// ==========================================
+static bool readPolynomialFit(const std::string& file, int& stars,
+                              float& mean, float& deviation, std::vector<double>& coefficients) {
+    constexpr int ns = LensingConfig::ns;
+    constexpr int npl = LensingConfig::npl;
+    std::ifstream input(file);
+    std::string line;
+    if (!std::getline(input, line)) MPIFailure::abortWorld("read PSF coefficient header", file);
+    int status = 0;
+    std::istringstream header(line);
+    if (!(header >> stars >> status)) MPIFailure::abortWorld("parse PSF fit status", file);
+    if (status == -1) return false;
+    if (status != 1 || stars <= 0 || !(header >> mean >> deviation)
+        || !std::isfinite(mean) || !std::isfinite(deviation) || mean < 0 || deviation < 0) {
+        MPIFailure::abortWorld("read polynomial quality calibration (rerun Stage 5)", file);
+    }
+    coefficients.resize(ns * ns * (npl + 1));
+    std::vector<double> row;
+    for (int i = 0; i < ns; ++i) {
+        for (int j = 0; j < ns; ++j) {
+            if (!std::getline(input, line)) MPIFailure::abortWorld("read PSF coefficients", file);
+            if (!NumericRow::tryDecimal(line, npl + 1, row)) {
+                std::istringstream fallback(line);
+                row.resize(npl + 1);
+                for (double& value : row) {
+                    if (!(fallback >> value) || !std::isfinite(value)) {
+                        MPIFailure::abortWorld("parse PSF coefficients", file);
+                    }
+                }
+            }
+            std::copy(row.begin(), row.end(), coefficients.begin() + (j * ns + i) * (npl + 1));
+        }
+    }
+    return true;
+}
+
+// ==========================================
+// Function: Measure the polynomial departure in fitted-star standard deviations
+// Method: Use the Stage 5 constant reference. A degenerate distribution
+//         supports only its exact common value. All other rows fail validation.
+// ==========================================
+static float polynomialScore(const std::vector<float>& model, const std::vector<float>& reference,
+                              float mean, float deviation) {
+    float distance = 0.0f;
+    ExStar::anaChi2Simple(LensingConfig::ns, model.data(), reference.data(), distance);
+    if (deviation > 0.0f) return (distance - mean) / deviation;
+    return distance == mean ? 0.0f : std::numeric_limits<float>::quiet_NaN();
+}
+
+// ==========================================
 // Function: Measure shear for every source in one exposure.
 // Method: Apply the shared norm gate, evaluate the PSF and Fourier_Quad
 //         estimators, and write the 24 source fields through WCS parity.
@@ -149,14 +224,14 @@ void expoShear(int nchip, const std::vector<std::string>& imageFiles, const std:
 
     int proc_error = 0;
     int nstar = 0;
-    int status = 0;
     float poly_ave = 0.0f;
     float poly_std = 0.0f;
 
     std::string prefix_expo = UniversalUtils::getPrefixExpo(imageFiles[0]);
     std::string headname = dirOutput + "/astrometry/Head/" + prefix_expo + ".head";
 
-    std::vector<double> local_coe(ns * ns * (npl + 1), 0.0);
+    std::vector<double> local_coe;
+    std::vector<float> psf_model, reference;
 
     if (lensing.ext_psf == 1) {
         std::string filename = lensing.psf_path + "/PSF.fits";
@@ -165,25 +240,26 @@ void expoShear(int nchip, const std::vector<std::string>& imageFiles, const std:
         if (!FitsIO::readImage(filename, nx, ny, ePSF)) {
             MPIFailure::abortWorld("read external PSF", filename);
         }
-        std::vector<float> ePSF_p(ns * ns);
-        double dummy_pc = 0.0;
-        ImageProcessing::getPower(ns, ns, ePSF, ePSF_p, 0, dummy_pc);
-        for (int i = 0; i < ns; ++i) {
-            for (int j = 0; j < ns; ++j) {
-                local_coe[(j * ns + i) * (npl + 1) + 0] = ePSF_p[j * ns + i];
-            }
+        if (nx != ns || ny != ns) {
+            MPIFailure::abortWorld("validate external PSF shape",
+                filename + " expected=" + std::to_string(ns) + "x" + std::to_string(ns)
+                    + " actual=" + std::to_string(nx) + "x" + std::to_string(ny));
+        }
+        double center_power = 0.0;
+        ImageProcessing::getPower(ns, ns, ePSF, psf_model, 0, center_power);
+        if (!(center_power > 0) || !std::all_of(psf_model.begin(), psf_model.end(),
+                [](float value) { return std::isfinite(value); })) {
+            MPIFailure::abortWorld("validate finite external PSF with nonzero flux", filename);
         }
     }
 
     float res_factor = 1.0f;
-    if (lensing.psf_ms == 1) {
+    if (lensing.psf_ms == 1 && lensing.psf_type == 1 && lensing.ext_psf == 0) {
         std::string filename = dirOutput + "/stamps/dat_Rescale/" + prefix_expo + "_factor.dat";
         std::ifstream fin(filename);
-        if (!fin.is_open()) {
+        if (!(fin >> res_factor) || !std::isfinite(res_factor) || res_factor < 0.0f) {
             MPIFailure::abortWorld("read PSF rescale factor", filename);
         }
-        fin >> res_factor;
-        fin.close();
     }
 
     for (int ichip = 0; ichip < nchip; ++ichip) {
@@ -205,37 +281,13 @@ void expoShear(int nchip, const std::vector<std::string>& imageFiles, const std:
         int nx = 0, ny = 0;
         std::vector<float> psfmap;
 
-        if (lensing.ext_psf != 1 && lensing.psf_type == 1) {
-            std::string filename = OutputLayout::chipPath(
+        if (lensing.ext_psf == 0) {
+            const std::string filename = OutputLayout::chipPath(
                 dirOutput, "stamps/dat_PsfFit", PREFIX, "_PSF_coe_local.dat");
-            std::ifstream fin(filename);
-            if (!fin.is_open()) {
-                proc_error = 1;
-            } else {
-                if (fin >> nstar >> status >> poly_ave >> poly_std) {
-                    if (status == -1) {
-                        proc_error = 1;
-                    } else {
-                        for (int i = 0; i < ns; ++i) {
-                            for (int j = 0; j < ns; ++j) {
-                                for (int k = 0; k < npl + 1; ++k) {
-                                    if (!(fin >> local_coe[(j * ns + i) * (npl + 1) + k])) {
-                                        proc_error = 1;
-                                        break;
-                                    }
-                                }
-                                if (proc_error) break;
-                            }
-                            if (proc_error) break;
-                        }
-                    }
-                } else {
-                    proc_error = 1;
-                }
-                fin.close();
-            }
+            proc_error = !readPolynomialFit(filename, nstar, poly_ave, poly_std, local_coe);
+        }
 
-        } else if (lensing.ext_psf != 1 && lensing.psf_type == 2) {
+        if (lensing.ext_psf == 0 && lensing.psf_type == 2 && !proc_error) {
             std::string filename = OutputLayout::chipPath(
                 dirOutput, "stamps/fits_PsfLocal", PREFIX, "_PSF_local.fits");
             if (FitsIO::readImage(filename, nx, ny, psfmap)) {
@@ -243,12 +295,11 @@ void expoShear(int nchip, const std::vector<std::string>& imageFiles, const std:
                 if (nx < step_psf || ny < step_psf) {
                     proc_error = 1;
                 } else {
-                    nstar = static_cast<int>(
-                        psfmap[(step_psf - 2) * nx + (step_psf - 2)] + 0.5f);
+                    const float map_stars = psfmap[(step_psf - 2) * nx + (step_psf - 2)];
                     const float validity_marker =
                         psfmap[(step_psf - 1) * nx + (step_psf - 1)];
-                    if (validity_marker < -1.0f) {
-                        proc_error = 1;
+                    if (validity_marker != 1.0f || map_stars != static_cast<float>(nstar)) {
+                        MPIFailure::abortWorld("match hybrid PSF map to fitted star count", filename);
                     } else if (nx != chipnx || ny != chipny) {
                         std::cerr << "Error / successful local PSF geometry "
                                   << nx << "x" << ny << " does not match runtime CCD "
@@ -285,11 +336,12 @@ void expoShear(int nchip, const std::vector<std::string>& imageFiles, const std:
         double cRVAL[2] = {0.0, 0.0};
         double PU[2][LensingConfig::npd] = {{0.0}, {0.0}};
 
-        int astrometry_error = 0;
-        Astrometry::readAstrometryPara(
-            headname, ccdnum, cRPIX, cD, cRVAL, PU, LensingConfig::npd,
-            astrometry_error);
-        if (astrometry_error == 1) {
+        const auto wcs = Astrometry::readAstrometryPara(
+            headname, ccdnum, cRPIX, cD, cRVAL, PU, LensingConfig::npd);
+        if (wcs == Astrometry::HeaderStatus::Unavailable) {
+            MPIFailure::abortWorld("read Stage 2 solution for shear", headname + " chip=" + PREFIX);
+        }
+        if (wcs == Astrometry::HeaderStatus::Rejected) {
             write_empty_output();
             continue;
         }
@@ -303,38 +355,46 @@ void expoShear(int nchip, const std::vector<std::string>& imageFiles, const std:
         }
 
         std::string header;
-        std::getline(fin, header); // skip header line
+        if (!std::getline(fin, header)) {
+            MPIFailure::abortWorld("read Stage 6 source header", info_filename);
+        }
 
-        std::vector<std::vector<float>> gal_para;
+        using ShearRow = std::array<float, LensingConfig::shear_cat_ncols>;
+        std::vector<ShearRow> gal_para;
+        std::vector<float> row;
         std::string line;
+        constexpr int columns = LensingConfig::iSNR_F + 1;
         while (std::getline(fin, line)) {
-            if (line.empty()) continue;
-            std::stringstream ss(line);
-            std::vector<float> row(LensingConfig::shear_cat_ncols, 0.0f);
-            bool success = true;
-            for (int i = 0; i <= LensingConfig::iSNR_F; ++i) {
-                if (!(ss >> row[i])) {
-                    success = false;
-                    break;
+            if (line.find_first_not_of(" \t\r") == std::string::npos) continue;
+            if (!NumericRow::tryDecimal(line, columns, row)) {
+                std::istringstream fallback(line);
+                row.resize(columns);
+                for (float& value : row) {
+                    if (!(fallback >> value)) {
+                        MPIFailure::abortWorld("parse Stage 6 source row",
+                            info_filename + " row=" + std::to_string(gal_para.size() + 1));
+                    }
                 }
             }
-            if (success) {
-                gal_para.push_back(row);
-            }
+            gal_para.emplace_back();
+            std::copy(row.begin(), row.end(), gal_para.back().begin());
+        }
+        if (fin.bad() || gal_para.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+            MPIFailure::abortWorld("read Stage 6 source table", info_filename);
         }
         fin.close();
 
-        ngal = gal_para.size();
+        ngal = static_cast<int>(gal_para.size());
         if (ngal == 0) {
             write_empty_output();
             continue;
         }
 
-        std::vector<float> gal_p_coll;
+        FitsIO::StampCubeReader powers;
         std::string power_fits = OutputLayout::chipPath(
             dirOutput, "stamps/fits_SrcP", PREFIX, "_source_p.fits");
         FitsIO::StampCubeShape powerShape;
-        if (!FitsIO::readStampCube(power_fits, powerShape, gal_p_coll)
+        if (!powers.open(power_fits, powerShape)
             || !powerShape.matches(ns, ns, ngal)) {
             MPIFailure::abortWorld(
                 "read Stage 6 source-power cube with expected shape",
@@ -348,57 +408,35 @@ void expoShear(int nchip, const std::vector<std::string>& imageFiles, const std:
                << "ra dec gf1 gf2 g1 g2 de h1 h2 cos2 sin2 parity\n";
 
         std::vector<float> gal_p(ns * ns);
-        std::vector<float> psf_model(ns * ns);
-        std::vector<float> psf_model0(ns * ns);
         for (int i = 0; i < ngal; ++i) {
             bool bad_source = gal_para[i][0] < -99990.0f;
 
             if (!bad_source) {
-                std::copy(
-                    gal_p_coll.begin() + i * ns * ns,
-                    gal_p_coll.begin() + (i + 1) * ns * ns,
-                    gal_p.begin());
+                if (!powers.read(i, 1, gal_p)) {
+                    MPIFailure::abortWorld("read source-power stamp", power_fits);
+                }
 
                 double x = gal_para[i][1];
                 double y = gal_para[i][2];
 
-                std::fill(psf_model.begin(), psf_model.end(), 0.0f);
-                std::fill(psf_model0.begin(), psf_model0.end(), 0.0f);
-                if (lensing.ext_psf == 1) {
-                    PSFModel::getPSFModel(
-                        ns, npl, local_coe, x, y, psf_model, psf_model0);
-                } else {
-                    if (lensing.psf_type == 1) {
-                        if (lensing.psf_ms == 1) {
-                            PSFRecons::getPSFModelHierarchical(
-                                ccdnum, x, y, res_factor, local_coe, psf_model);
-                        } else if (lensing.psf_ms == 0) {
-                            double xx = 2.0 * (x / static_cast<double>(chipnx)) - 1.0;
-                            double yy = 2.0 * (y / static_cast<double>(chipny)) - 1.0;
-                            PSFModel::getPSFModel(
-                                ns, npl, local_coe, xx, yy, psf_model, psf_model0);
-                        }
-                    } else if (lensing.psf_type == 2) {
+                // A fixed external PSF has no fitted-star distribution. Keep
+                // nstar=0 and report a neutral polynomial diagnostic.
+                gal_para[i][0] = 0.0f;
+                if (lensing.ext_psf == 0) {
+                    const bool hybrid = lensing.psf_type == 2;
+                    const double xx = hybrid ? x : 2.0 * (x / static_cast<double>(chipnx)) - 1.0;
+                    const double yy = hybrid ? y : 2.0 * (y / static_cast<double>(chipny)) - 1.0;
+                    PSFModel::getPSFModel(ns, npl, local_coe, xx, yy, psf_model, reference);
+                    gal_para[i][0] = polynomialScore(psf_model, reference, poly_ave, poly_std);
+                    if (hybrid) {
                         double dstar = 0.0;
-                        PSFModel::getPSFModelVeryLocal(
-                            psfmap, x, y, psf_model, dstar, chipnx);
+                        PSFModel::getPSFModelVeryLocal(psfmap, x, y, psf_model, dstar, chipnx);
+                    } else if (lensing.psf_ms == 1) {
+                        PSFRecons::addPcaResidual(ccdnum, x, y, res_factor, psf_model, reference);
                     }
                 }
-
-                if (std::isnan(psf_model[0])) {
-                    bad_source = true;
-                    std::cerr << "Error / proc_shear PSF model layer1 for chip "
-                              << imageFiles[ichip] << std::endl;
-                }
-
+                bad_source = !std::isfinite(psf_model[0]) || !std::isfinite(gal_para[i][0]);
                 if (!bad_source) {
-                    float poly_chi2 = 0.0f;
-                    ExStar::anaChi2Simple(
-                        ns, psf_model.data(), psf_model0.data(), poly_chi2);
-                    // poly_chi2 = MINVAL(psf_model); // alternative
-
-                    gal_para[i][0] = (poly_chi2 - poly_ave) / poly_std;
-
                     float psf_FWHM = 0.0f;
                     getPSFArea(psf_model.data(), psf_FWHM);
 
@@ -469,6 +507,7 @@ void expoShear(int nchip, const std::vector<std::string>& imageFiles, const std:
             }
             fout10 << "\n";
         }
+        if (!powers.close()) MPIFailure::abortWorld("close source-power cube", power_fits);
         fout10.close();
     }
 }

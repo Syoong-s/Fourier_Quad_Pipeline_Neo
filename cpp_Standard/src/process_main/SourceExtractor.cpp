@@ -10,6 +10,8 @@
 #include "process_main/OutputFile.hpp"
 #include "process_main/MPIFailure.hpp"
 #include "general/OutputLayout.hpp"
+#include "general/NumericRow.hpp"
+#include <sstream>
 #include "LensingConfig.hpp"
 #include "RuntimeConfig.hpp"
 #include "pathconfig.hpp"
@@ -29,11 +31,11 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <fstream>
 #include <filesystem>
 #include <iomanip>
 #include <utility>
-#include <system_error>
 
 namespace {
 constexpr char stage3SourceColumns[] =
@@ -42,22 +44,13 @@ constexpr char stage3SourceColumns[] =
 
 namespace SourceExtractor {
 
-    // ==========================================
-    // Function: Check external catalog path availability
-    // Method: Use non-throwing filesystem existence check before opening optional catalog tiles.
-    // ==========================================
     namespace {
-        bool catalogFileExists(const std::string& path) {
-            std::error_code ec;
-            return std::filesystem::exists(path, ec) && !ec;
-        }
-
         // ==========================================
         // Function: Compute a robust sample median for noise-candidate quality control
-        // Method: Partition a private value copy around its midpoint and average the two central
-        //         order statistics for even-sized samples.
+        // Method: Partition the caller's scratch samples in place and average
+        //         the two central order statistics for even-sized samples.
         // ==========================================
-        double sampleMedian(std::vector<double> values) {
+        double sampleMedian(std::vector<double>& values) {
             const std::size_t count = values.size();
             const std::size_t midpoint = count / 2U;
             std::nth_element(values.begin(), values.begin() + midpoint, values.end());
@@ -279,17 +272,9 @@ namespace SourceExtractor {
                 }
             }
         }
+        std::vector<float>().swap(flat);
         // Element zero is a status code in the normalized FITS, never a sky sample.
         weight[0] = 0;
-
-        const std::vector<float> photometry_pixels = array;
-        if (LensingConfig::include_BGsub == 1) {
-            subtractBackground(nx, ny, array, bg_coeffs, lensing.ccd_split,
-                               LensingConfig::nct, LensingConfig::ncx);
-            if (!sky.subtract(nx, ny, lensing.ccd_split, array)) {
-                MPIFailure::abortWorld("apply Stage 1 residual sky", filename);
-            }
-        }
 
         StampNoise sigmap;
         if (!buildSigmaMap(nx, ny, lensing.ccd_split, sig_coeffs, sigmap.plane)) {
@@ -298,10 +283,26 @@ namespace SourceExtractor {
 
         getExpoCatalog(dirOutput, PREFIX, nx, ny, lensing.ccd_split, lensing.detection_sigma_type,
                        sigmap, weight, normap, proc_error);
+        if (proc_error != 0) MPIFailure::abortWorld("prepare source detection", PREFIX);
+        // Detection consumes only the normalized image and sigma model.
+        // Reuse that CCD buffer for calibrated photometry before subtraction.
+        std::vector<float> photometry_pixels = std::move(normap);
+        if constexpr (LensingConfig::include_BGsub == 1) {
+            std::copy(array.begin(), array.end(), photometry_pixels.begin());
+            subtractBackground(nx, ny, array, bg_coeffs, lensing.ccd_split,
+                               LensingConfig::nct, LensingConfig::ncx);
+            if (!sky.subtract(nx, ny, lensing.ccd_split, array)) {
+                MPIFailure::abortWorld("apply Stage 1 residual sky", filename);
+            }
+        } else {
+            std::vector<float>().swap(photometry_pixels);
+        }
 
         if (lensing.ext_cat == 0) {
             genSourceCatalog(
                 dirOutput, PREFIX, nx, ny, array, weight, sigmap, ngal, proc_error);
+            if constexpr (LensingConfig::include_BGsub == 1) std::vector<float>().swap(array);
+            std::vector<float>().swap(sigmap.plane);
             if (lensing.ext_psf == 0) {
                 genStarCandidate(dirOutput, PREFIX, nstar, proc_error);
             }
@@ -315,8 +316,16 @@ namespace SourceExtractor {
             double PU[2][LensingConfig::npd] = {0};
 
             const int ccdnum = UniversalUtils::getChipId(imageFile);
-            Astrometry::readAstrometryPara(
-                filename, ccdnum, cRPIX, cD, cRVAL, PU, LensingConfig::npd, proc_error);
+            const auto wcs = Astrometry::readAstrometryPara(
+                filename, ccdnum, cRPIX, cD, cRVAL, PU, LensingConfig::npd);
+            if (wcs == Astrometry::HeaderStatus::Unavailable) {
+                MPIFailure::abortWorld("read Stage 2 solution for projection", filename + " chip=" + PREFIX);
+            }
+            if (wcs == Astrometry::HeaderStatus::Rejected) {
+                std::cerr << "Stage 3 skipped projection for " << PREFIX
+                          << " (Stage 2 rejected CCD " << ccdnum << ")\n";
+                proc_error = 1;
+            }
 
             std::string catfile = runtime_config.extcat.output_directory;
             std::vector<std::string> sortfile(27);
@@ -324,10 +333,6 @@ namespace SourceExtractor {
 
             if (proc_error == 0) {
                 generateGalCatFileName(cRVAL, catfile, sortfile, sortnum);
-            }
-
-            if (lensing.deblending == 1) {
-                deBlending(sortfile, sortnum, nx, ny, weight, cRPIX, cD, cRVAL, PU, proc_error);
             }
 
             genSourceExtCatalog(dirOutput, sortfile, sortnum, PREFIX, nx, ny, array, weight, sigmap, cRPIX, cD, cRVAL, PU, ngal, proc_error);
@@ -342,87 +347,137 @@ namespace SourceExtractor {
         if (proc_error != 0) {
             std::cout << "Error / proc_source " << imageFile << " " << proc_error << " " << nstar << " " << ngal << std::endl;
         }
-        POFKStamps::writeChip(dirOutput, PREFIX, imageFile, nx, ny, photometry_pixels, weight);
+        POFKStamps::writeChip(dirOutput, PREFIX, imageFile, nx, ny,
+                              LensingConfig::include_BGsub == 1 ? photometry_pixels : array, weight);
+    }
+
+    namespace {
+        constexpr int firstLabel = 3;
+
+        // ==========================================
+        // Function: Accumulate one island's full-precision redshift range
+        // Method: Label each connected island once. A row near the CCD edge
+        //         can affect deblending even if its own stamp will not fit.
+        // ==========================================
+        void addRedshift(int nx, int ny, std::vector<int>& weight, int x, int y,
+                         double zp, std::vector<std::pair<double, double>>& ranges) {
+            if (zp < 0.0 || zp > 5.0) return;
+            const int label = weight[y * nx + x];
+            if (label < 2) return;
+            if (label == 2) {
+                const int next = firstLabel + static_cast<int>(ranges.size());
+                ranges.emplace_back(zp, zp);
+                fillPatch(nx, ny, weight, x, y, 2, next);
+            } else {
+                auto& range = ranges.at(label - firstLabel);
+                range.first = std::min(range.first, zp);
+                range.second = std::max(range.second, zp);
+            }
+        }
+
+        // ==========================================
+        // Function: Read and project each external tile in catalogue order
+        // Method: Number all parseable rows before sky cuts. With deblending,
+        //         delay extraction until all redshift ranges are known. Cache
+        //         only on-chip candidates and rescan for unusually large tiles.
+        // ==========================================
+        template<class Visit>
+        void visitProjectedCatalog(const std::vector<std::string>& files, int count,
+                                   const std::string& prefix, int nx, int ny,
+                                   std::vector<int>& weight, const double crpix[2],
+                                   const double cd[2][2], const double crval[2],
+                                   const double pu[2][LensingConfig::npd], bool deblend,
+                                   std::ostream& originals, Visit&& visit) {
+            // ==========================================
+            // Structure: Preserve a projected row until deblending is complete
+            // Method: Retain the input index, position and original line for ordered replay.
+            // ==========================================
+            struct Candidate {
+                std::size_t index;
+                double x, y;
+                std::string line;
+            };
+            constexpr std::size_t cacheBudget = 8U * 1024 * 1024;
+            std::size_t remaining = cacheBudget;
+            bool replay = false;
+            std::vector<Candidate> pending;
+            if (deblend) {
+                pending.reserve(std::min<std::size_t>(LensingConfig::ngal_max, cacheBudget / sizeof(Candidate)));
+            }
+            std::vector<std::pair<double, double>> ranges;
+
+            double ra_c = 0.0, dra = 0.0, dec_bound[2]{};
+            Astrometry::getRaDecRangeFine(nx, ny, ra_c, dec_bound, dra, crpix, cd,
+                                          crval, pu, LensingConfig::npd, 0.2);
+            bool haveHeader = false;
+            const auto scan = [&](bool label) {
+                std::size_t index = 0;
+                std::string line;
+                for (int i = 0; i < count; ++i) {
+                    std::ifstream input(files[i]);
+                    if (!std::getline(input, line)) continue;
+                    if (!haveHeader) {
+                        originals << line << '\n';
+                        haveHeader = true;
+                    }
+                    while (std::getline(input, line)) {
+                        ExternalCatalogReader::Record record;
+                        if (!ExternalCatalogReader::parseRecord(line, record)) continue;
+                        ++index;
+                        if (std::abs(Astrometry::diffra(record.ra, ra_c)) > dra * 0.5
+                            || record.dec < dec_bound[0] || record.dec > dec_bound[1]) continue;
+
+                        double x = 0.0, y = 0.0;
+                        Astrometry::coordinateTransferPU(record.ra, record.dec, x, y, -1,
+                                                         crpix, cd, crval, pu, LensingConfig::npd);
+                        if (!(x >= 0.5 && x < nx + 0.5 && y >= 0.5 && y < ny + 0.5)) continue;
+                        if (label) {
+                            addRedshift(nx, ny, weight, static_cast<int>(x + 0.5) - 1,
+                                        static_cast<int>(y + 0.5) - 1, record.zp, ranges);
+                        }
+                        if (x - LensingConfig::nl_2 < LensingConfig::chip_margin
+                            || x + LensingConfig::nl_2 > nx - LensingConfig::chip_margin
+                            || y - LensingConfig::nl_2 < LensingConfig::chip_margin
+                            || y + LensingConfig::nl_2 > ny - LensingConfig::chip_margin) continue;
+
+                        if (!label) {
+                            visit(index, x, y, line);
+                        } else if (!replay) {
+                            if (remaining < sizeof(Candidate) || line.size() > remaining - sizeof(Candidate)) {
+                                replay = true;
+                                std::vector<Candidate>().swap(pending);
+                            } else {
+                                remaining -= sizeof(Candidate) + line.size();
+                                pending.push_back({index, x, y, line});
+                            }
+                        }
+                    }
+                    if (input.bad()) MPIFailure::abortWorld("read external catalog", files[i]);
+                }
+            };
+
+            scan(deblend);
+            if (!haveHeader) {
+                MPIFailure::abortWorld("read external catalog header", count > 0 ? files.front() : prefix);
+            }
+            if (!deblend) return;
+            for (int& label : weight) {
+                if (label < firstLabel) continue;
+                const auto& range = ranges.at(label - firstLabel);
+                label = range.second > range.first + LensingConfig::dz_thresh ? 0 : 2;
+            }
+            if (replay) {
+                scan(false);
+            } else {
+                for (const auto& row : pending) visit(row.index, row.x, row.y, row.line);
+            }
+        }
     }
 
     // ==========================================
-    // Function: Deblend external-catalog sources by redshift consistency
-    // Method: Label each matching island once. Accumulate the full-precision
-    //         redshift range before applying the existing tolerance, so the
-    //         first matching catalogue row cannot determine the decision.
+    // Function: Label an eight-connected patch for deblending
+    // Method: Traverse each pixel once using a queue of pixel locations.
     // ==========================================
-    void deBlending(const std::vector<std::string>& sortFile, int sortNum, int nx, int ny, std::vector<int>& weight,
-                    const double cRPIX[2], const double cD[2][2], const double cRVAL[2],
-                    const double PU[2][LensingConfig::npd], int& procError) {
-        if (procError == 1) return;
-
-        double ra_c = 0.0;
-        double dec_bound[2] = {0.0, 0.0};
-        double dra = 0.0;
-        double astrometry_shift_ratio = 0.2;
-        std::vector<std::pair<double, double>> ranges;
-        constexpr int first_label = 3;
-
-        Astrometry::getRaDecRangeFine(nx, ny, ra_c, dec_bound, dra, cRPIX, cD, cRVAL, PU, LensingConfig::npd, astrometry_shift_ratio);
-
-        for (int n = 0; n < sortNum; ++n) {
-            if (!catalogFileExists(sortFile[n])) {
-                continue;
-            }
-
-            std::ifstream fin(sortFile[n]);
-            if (!fin.is_open()) {
-                continue;
-            }
-
-            std::string header;
-            std::getline(fin, header); // skip header line
-
-            std::string line;
-            while (std::getline(fin, line)) {
-                if (line.empty()) continue;
-
-                ExternalCatalogReader::Record record;
-                if (!ExternalCatalogReader::parseRecord(line, record)) {
-                    continue;
-                }
-
-                double ra = record.ra;
-                double dec = record.dec;
-                const double zp = record.zp;
-                if (zp < 0.0 || zp > 5.0) continue;
-
-                if (std::abs(Astrometry::diffra(ra, ra_c)) > dra * 0.5) continue;
-                if (dec < dec_bound[0] || dec > dec_bound[1]) continue;
-
-                double xx = 0.0, yy = 0.0;
-                Astrometry::coordinateTransferPU(ra, dec, xx, yy, -1, cRPIX, cD, cRVAL, PU, LensingConfig::npd);
-
-                if (!(xx >= 0.5 && xx < nx + 0.5 && yy >= 0.5 && yy < ny + 0.5)) continue;
-                const int x = static_cast<int>(xx + 0.5) - 1;
-                const int y = static_cast<int>(yy + 0.5) - 1;
-                const int label = weight[y * nx + x];
-                if (label < 2) continue;
-                if (label == 2) {
-                    const int next = first_label + static_cast<int>(ranges.size());
-                    ranges.emplace_back(zp, zp);
-                    fillPatch(nx, ny, weight, x, y, 2, next);
-                } else {
-                    auto& range = ranges.at(label - first_label);
-                    range.first = std::min(range.first, zp);
-                    range.second = std::max(range.second, zp);
-                }
-            }
-            fin.close();
-        }
-
-        for (int& label : weight) {
-            if (label < first_label) continue;
-            const auto& range = ranges.at(label - first_label);
-            label = range.second > range.first + LensingConfig::dz_thresh ? 0 : 2;
-        }
-    }
-
     void fillPatch(int nx, int ny, std::vector<int>& map, int ix, int iy, int old_v, int new_v) {
         if (old_v == new_v) return;
 
@@ -451,61 +506,89 @@ namespace SourceExtractor {
     }
 
     // ==========================================
-    // Function: Label all eight-connected islands eligible for sky exclusion
-    // Method: Share the same growth rule in the pilot and official scan.
-    //         Reset pilot labels when forming the final mask. Only pixels
-    //         close to the threshold need an interpolated width at this step.
+    // Function: Locate the first occupied position of a nonempty candidate word
+    // Method: Use the compiler's trailing-zero count with a portable fallback.
     // ==========================================
-    template<class Visit>
+    static int firstCandidate(std::uint64_t word) {
+#if defined(__GNUC__) || defined(__clang__)
+        return __builtin_ctzll(word);
+#else
+        int first = 0;
+        while (!(word & 1U)) {
+            ++first;
+            word >>= 1;
+        }
+        return first;
+#endif
+    }
+
+    // ==========================================
+    // Function: Label eight-connected islands eligible for sky exclusion
+    // Method: Store 64 consecutive positions of each scan line per word, with
+    //         adjacent lines contiguous. Consume seeds in the original row-first
+    //         pilot or column-first detection order, retaining BFS neighbor order.
+    // ==========================================
+    template<bool pilot, class Visit>
     static void labelIslands(int nx, int ny, const std::vector<float>& normap,
-                             std::vector<int>& weight, bool pilot, Visit visit,
+                             std::vector<int>& weight, Visit visit,
                              const LocalBlankNoise* local = nullptr) {
-        std::vector<unsigned char> pending(normap.size());
+        const int lines = pilot ? ny : nx;
+        const int length = pilot ? nx : ny;
+        const int blocks = (length - 1) / 64 + 1;
+        std::vector<std::uint64_t> pending(static_cast<std::size_t>(blocks) * lines);
+        const auto index = [lines](int x, int y) {
+            const int pos = pilot ? x : y;
+            return static_cast<std::size_t>(pos / 64) * lines + (pilot ? y : x);
+        };
+        const auto bit = [](int x, int y) {
+            return std::uint64_t{1} << ((pilot ? x : y) % 64);
+        };
         constexpr double threshold = LensingConfig::source_thresh;
-        if (!local) {
-            for (std::size_t i = 0; i < pending.size(); ++i)
-                pending[i] = weight[i] >= 1 && std::isfinite(normap[i]) && normap[i] >= threshold;
-        } else {
-            // Take a conservative one-ULP margin around the possible thresholds.
-            const double delta = LocalBlankNoise::maximum_residual * std::abs(threshold);
-            constexpr float inf = std::numeric_limits<float>::infinity();
-            const float low = std::nextafter(static_cast<float>(threshold - delta), -inf);
-            const float high = std::nextafter(static_cast<float>(threshold + delta), inf);
-            for (int y = 0; y < ny; ++y) {
-                for (int x = 0; x < nx; ++x) {
-                    const int i = y * nx + x;
+        // Allow one float ULP around the full range of local thresholds.
+        const double delta = LocalBlankNoise::maximum_residual * std::abs(threshold);
+        constexpr float inf = std::numeric_limits<float>::infinity();
+        const float low = std::nextafter(static_cast<float>(threshold - delta), -inf);
+        const float high = std::nextafter(static_cast<float>(threshold + delta), inf);
+        for (int y = 0; y < ny; ++y) {
+            for (int x = 0; x < nx; ++x) {
+                const int i = y * nx + x;
+                const float v = normap[i];
+                if (local) {
                     if (!weight[i]) continue;
                     weight[i] = 1;
-                    const float v = normap[i];
                     if (v < low || !std::isfinite(v)) continue;
-                    pending[i] = v >= high || v / local->detectionFactor(x, y) >= threshold;
+                    if (!(v >= high || v / local->detectionFactor(x, y) >= threshold)) continue;
+                } else if (v < threshold || weight[i] < 1 || !std::isfinite(v)) {
+                    continue;
                 }
+                pending[index(x, y)] |= bit(x, y);
             }
         }
         std::vector<int> pixels;
-        const int lines = pilot ? ny : nx;
-        const int length = pilot ? nx : ny;
         for (int line = 0; line < lines; ++line) {
-            for (int pos = 0; pos < length; ++pos) {
-                const int seed = pilot ? line * nx + pos : pos * nx + line;
-                if (!pending[seed]) continue;
-                pixels.clear();
-                pixels.push_back(seed);
-                pending[seed] = 0;
-                for (std::size_t head = 0; head < pixels.size(); ++head) {
-                    const int cx = pixels[head] % nx, cy = pixels[head] / nx;
-                    for (int xx = std::max(0, cx - 1); xx <= std::min(nx - 1, cx + 1); ++xx) {
-                        for (int yy = std::max(0, cy - 1); yy <= std::min(ny - 1, cy + 1); ++yy) {
-                            const int next = yy * nx + xx;
-                            if (!pending[next]) continue;
-                            pending[next] = 0;
-                            pixels.push_back(next);
+            for (int block = 0; block < blocks; ++block) {
+                auto& word = pending[static_cast<std::size_t>(block) * lines + line];
+                while (word) {
+                    const int pos = 64 * block + firstCandidate(word);
+                    word &= word - 1;
+                    pixels.clear();
+                    pixels.push_back(pilot ? line * nx + pos : pos * nx + line);
+                    for (std::size_t head = 0; head < pixels.size(); ++head) {
+                        const int cx = pixels[head] % nx, cy = pixels[head] / nx;
+                        for (int xx = std::max(0, cx - 1); xx <= std::min(nx - 1, cx + 1); ++xx) {
+                            for (int yy = std::max(0, cy - 1); yy <= std::min(ny - 1, cy + 1); ++yy) {
+                                auto& neighbors = pending[index(xx, yy)];
+                                const auto mask = bit(xx, yy);
+                                if (!(neighbors & mask)) continue;
+                                neighbors &= ~mask;
+                                pixels.push_back(yy * nx + xx);
+                            }
                         }
                     }
+                    if (pixels.size() < LensingConfig::area_thresh) continue;
+                    for (const int i : pixels) weight[i] = 2;
+                    if (pixels.size() < LensingConfig::area_max) visit(pixels);
                 }
-                if (pixels.size() < LensingConfig::area_thresh) continue;
-                for (const int i : pixels) weight[i] = 2;
-                if (pixels.size() < LensingConfig::area_max) visit(pixels);
             }
         }
     }
@@ -531,7 +614,7 @@ namespace SourceExtractor {
         sigmap.local = {};
         if (detectionSigmaType == 2) {
             // On entry the only labels are 0 (bad) and 1 (usable).
-            labelIslands(nx, ny, normap, weight, true, [](const std::vector<int>&) {});
+            labelIslands<true>(nx, ny, normap, weight, [](const std::vector<int>&) {});
             sigmap.local.build(nx, ny, ccdSplit, normap, weight, true);
         }
 
@@ -550,7 +633,7 @@ namespace SourceExtractor {
         // Method: Break peak ties near the flux centroid. Apply the peak's
         //         residual correction to the island-averaged Stage 1 plane.
         // ==========================================
-        labelIslands(nx, ny, normap, weight, false, [&](const std::vector<int>& pixels) {
+        labelIslands<false>(nx, ny, normap, weight, [&](const std::vector<int>& pixels) {
             double xc = 0.0, yc = 0.0, total_flux = 0.0, sig = 0.0;
             float peak = 0.0f;
             for (const int i : pixels) {
@@ -595,6 +678,70 @@ namespace SourceExtractor {
         }
     }
 
+    namespace {
+        // ==========================================
+        // Class: Publish paired stamps and metadata for either detection mode
+        // Method: Retain only the current source and noise planes plus the writer batches.
+        // ==========================================
+        class SourceProducts {
+            FitsIO::StampCubeWriter sources, noises;
+            MainIO::OutputFile info;
+            std::vector<float> source, noise;
+            int count = 0;
+        public:
+            // ==========================================
+            // Function: Start the aligned source and noise products for one chip
+            // Method: Create the two incremental FITS writers and emit the
+            //         normal metadata header even when no source passes.
+            // ==========================================
+            SourceProducts(const std::string& dir, const std::string& prefix)
+                : sources(OutputLayout::chipPath(dir, "stamps/fits_Src", prefix, "_source.fits"),
+                          LensingConfig::ns, LensingConfig::ns),
+                  noises(OutputLayout::chipPath(dir, "stamps/fits_Noise", prefix, "_noise.fits"),
+                         LensingConfig::ns, LensingConfig::ns),
+                  info(OutputLayout::chipPath(dir, "stamps/dat_SrcInfo", prefix, "_source_info.dat")) {
+                info << stage3SourceColumns << '\n';
+            }
+
+            // ==========================================
+            // Function: Emit one accepted source and its matching noise sample
+            // Method: Reuse the zeroed buffers and retain the original float
+            //         conversion before writing each ten-column row.
+            // ==========================================
+            bool extract(std::size_t index, int nx, int ny, const std::vector<float>& image,
+                         const std::vector<int>& weight, const StampNoise& sigmap,
+                         double x, double y, double sigma, double peak, double flux, int area,
+                         ImageProcessing::SourceAnchor anchor) {
+                source.assign(LensingConfig::nsns, 0.0f);
+                noise.assign(LensingConfig::nsns, 0.0f);
+                int flag = 0, imax = 0, jmax = 0;
+                extractSourceAndNoise(flag, source, noise, nx, ny, image, weight, sigmap,
+                                      x, y, sigma, imax, jmax, peak, flux, area, anchor);
+                if (flag < 0) return false;
+                sources.append(source);
+                noises.append(noise);
+                info << static_cast<float>(index) << ' ' << static_cast<float>(x) << ' '
+                     << static_cast<float>(y) << ' ' << static_cast<float>(sigma) << ' '
+                     << static_cast<float>(peak) << ' ' << static_cast<float>(imax) << ' '
+                     << static_cast<float>(jmax) << ' ' << static_cast<float>(flux) << ' '
+                     << static_cast<float>(area) << ' ' << static_cast<float>(flag) << '\n';
+                ++count;
+                return true;
+            }
+
+            // ==========================================
+            // Function: Complete one chip and return its accepted row count
+            // Method: Check both FITS depths and flush the matching text file.
+            // ==========================================
+            int finish() {
+                sources.finish(count);
+                noises.finish(count);
+                info.close();
+                return count;
+            }
+        };
+    }
+
     // ==========================================
     // Function: Publish detected source stamps and chip source metadata
     // Method: Consume the temporary detection catalog, use the chip noise model for blank
@@ -603,13 +750,7 @@ namespace SourceExtractor {
     void genSourceCatalog(const std::string& dirOutput, const std::string& prefix, int nx, int ny, const std::vector<float>& array,
                           std::vector<int>& weight, const StampNoise& sigmap,
                           int& ngal, int& procError) {
-        ngal = 0;
-
-        std::vector<float> source_collect;
-        std::vector<float> noise_collect;
-        std::vector<std::vector<float>> source_para;
-        source_para.reserve(LensingConfig::ngal_max);
-
+        SourceProducts products(dirOutput, prefix);
         if (procError != 1) {
             std::string catname = OutputLayout::chipPath(
                 dirOutput, "stamps/cat_Orig", prefix, ".cat");
@@ -624,62 +765,14 @@ namespace SourceExtractor {
             double xp, yp, sig, total_flux, half_light_flux, peak, rf;
             int total_area, half_light_area;
 
-            int ig = 0;
+            std::size_t ig = 0;
             while (fin >> xp >> yp >> total_area >> half_light_area >> sig >> total_flux >> half_light_flux >> peak >> rf) {
-                ig++;
-                int flag = 0;
-                std::vector<float> source(LensingConfig::nsns, 0.0f);
-                std::vector<float> noise(LensingConfig::nsns, 0.0f);
-                int imax = 0, jmax = 0;
-                extractSourceAndNoise(
-                    flag, source, noise, nx, ny, array, weight, sigmap, xp, yp, sig,
-                    imax, jmax, peak, half_light_flux, half_light_area,
-                    {ImageProcessing::SourceAnchor::BlindPeak});
-                if (flag < 0) continue;
-
-                source_collect.insert(source_collect.end(), source.begin(), source.end());
-                noise_collect.insert(noise_collect.end(), noise.begin(), noise.end());
-
-                std::vector<float> row(LensingConfig::src_npara, 0.0f);
-                row[0] = ig;
-                row[1] = xp;
-                row[2] = yp;
-                row[3] = sig;
-                row[4] = peak;
-                row[5] = imax;
-                row[6] = jmax;
-                row[7] = half_light_flux;
-                row[8] = half_light_area;
-                row[9] = flag;
-                source_para.push_back(row);
-                ngal = static_cast<int>(source_para.size());
+                products.extract(++ig, nx, ny, array, weight, sigmap, xp, yp, sig,
+                                 peak, half_light_flux, half_light_area,
+                                 {ImageProcessing::SourceAnchor::BlindPeak});
             }
-            fin.close();
         }
-
-        if (ngal > 0) {
-            std::string filename_src = OutputLayout::chipPath(
-                dirOutput, "stamps/fits_Src", prefix, "_source.fits");
-            FitsIO::writeStampCube(filename_src, LensingConfig::ns,
-                                   LensingConfig::ns, ngal, source_collect);
-
-            std::string filename_noise = OutputLayout::chipPath(
-                dirOutput, "stamps/fits_Noise", prefix, "_noise.fits");
-            FitsIO::writeStampCube(filename_noise, LensingConfig::ns,
-                                   LensingConfig::ns, ngal, noise_collect);
-        }
-
-        std::string filename_info = OutputLayout::chipPath(
-            dirOutput, "stamps/dat_SrcInfo", prefix, "_source_info.dat");
-        MainIO::OutputFile fout(filename_info);
-        fout << stage3SourceColumns << '\n';
-        for (int i = 0; i < ngal; ++i) {
-            for (int j = 0; j < LensingConfig::iflag + 1; ++j) {
-                fout << source_para[i][j] << (j == LensingConfig::iflag ? "" : " ");
-            }
-            fout << "\n";
-        }
-        fout.close();
+        ngal = products.finish();
     }
 
     // ==========================================
@@ -703,156 +796,35 @@ namespace SourceExtractor {
                              int nx, int ny, const std::vector<float>& array, std::vector<int>& weight,
                              const StampNoise& sigmap, const double cRPIX[2], const double cD[2][2],
                              const double cRVAL[2], const double PU[2][LensingConfig::npd], int& ngal, int& procError) {
-        ngal = 0;
-
-        double ra_c = 0.0;
-        double dec_bound[2] = {0.0, 0.0};
-        double dra = 0.0;
-        double astrometry_shift_ratio = 0.2;
-
-        std::vector<float> source_collect;
-        std::vector<float> noise_collect;
-        std::vector<std::vector<float>> source_para;
-        source_para.reserve(LensingConfig::ngal_max);
-        std::vector<std::string> accepted_orig_lines;
-        accepted_orig_lines.reserve(LensingConfig::ngal_max);
-        std::string orig_header = "";
-
-        int ig = 0;
-        bool header_captured = false;
-        const auto& lensing = RuntimeConfigStore::get().lensing;
-        const bool useLocalCheck = lensing.ext_cat == 1 && lensing.detection_sigma_type == 2
-                                  && LensingConfig::NstampType != 1;
-        const double tau = useLocalCheck ? lensing.projected_sigma_tau : 0.;
-
-        if (procError != 1) {
-            Astrometry::getRaDecRangeFine(nx, ny, ra_c, dec_bound, dra, cRPIX, cD, cRVAL, PU, LensingConfig::npd, astrometry_shift_ratio);
-        }
-
-        for (int n = 0; procError != 1 && n < sortNum; ++n) {
-            if (!catalogFileExists(sortFile[n])) {
-                continue;
-            }
-
-            std::ifstream fin(sortFile[n]);
-            if (!fin.is_open()) continue;
-
-            std::string line;
-            if (std::getline(fin, line)) {
-                if (!header_captured) {
-                    orig_header = line;
-                    header_captured = true;
+        SourceProducts products(dirOutput, prefix);
+        MainIO::OutputFile originals(OutputLayout::chipPath(
+            dirOutput, "stamps/cat_Orig", prefix, "_orig.cat"));
+        if (procError == 1) {
+            originals << "# invalid astrometry\n";
+        } else {
+            const auto& lensing = RuntimeConfigStore::get().lensing;
+            const bool useLocalCheck = lensing.ext_cat == 1 && lensing.detection_sigma_type == 2
+                                       && LensingConfig::NstampType != 1;
+            const double tau = useLocalCheck ? lensing.projected_sigma_tau : 0.;
+            visitProjectedCatalog(sortFile, sortNum, prefix, nx, ny, weight, cRPIX, cD,
+                                  cRVAL, PU, lensing.deblending == 1, originals,
+                                  [&](std::size_t index, double x, double y, const std::string& line) {
+                const int ix = static_cast<int>(x + 0.5) - 1;
+                const int iy = static_cast<int>(y + 0.5) - 1;
+                const double plane = sigmap.plane[iy * nx + ix];
+                const double factor = sigmap.local.detectionFactor(ix, iy);
+                const ImageProcessing::SourceAnchor anchor{
+                    ImageProcessing::SourceAnchor::Projected, x - (ix + 1), y - (iy + 1),
+                    LensingConfig::ext_source_tolerance,
+                    tau > 0. ? projectedCheckSigma(plane, factor, tau) : 0.};
+                if (products.extract(index, nx, ny, array, weight, sigmap, x, y,
+                                     plane * factor, 0., 0., 0, anchor)) {
+                    originals << line << '\n';
                 }
-            }
-
-            while (std::getline(fin, line)) {
-                if (line.empty()) continue;
-                ExternalCatalogReader::Record record;
-                if (!ExternalCatalogReader::parseRecord(line, record)) {
-                    continue;
-                }
-
-                double ra = record.ra;
-                double dec = record.dec;
-
-                ig++;
-
-                if (std::abs(Astrometry::diffra(ra, ra_c)) > dra * 0.5) continue;
-                if (dec < dec_bound[0] || dec > dec_bound[1]) continue;
-
-                double xx = 0.0, yy = 0.0;
-                Astrometry::coordinateTransferPU(ra, dec, xx, yy, -1, cRPIX, cD, cRVAL, PU, LensingConfig::npd);
-
-                double xp = xx;
-                double yp = yy;
-
-                if (!std::isfinite(xp) || !std::isfinite(yp)) continue;
-                if (xp - LensingConfig::nl_2 < LensingConfig::chip_margin || xp + LensingConfig::nl_2 > nx - LensingConfig::chip_margin ||
-                    yp - LensingConfig::nl_2 < LensingConfig::chip_margin || yp + LensingConfig::nl_2 > ny - LensingConfig::chip_margin) {
-                    continue;
-                }
-
-                int xp_idx = static_cast<int>(xp + 0.5) - 1;
-                int yp_idx = static_cast<int>(yp + 0.5) - 1;
-                if (xp_idx < 0 || xp_idx >= nx || yp_idx < 0 || yp_idx >= ny) continue;
-
-                const double plane = sigmap.plane[yp_idx * nx + xp_idx];
-                const double factor = sigmap.local.detectionFactor(xp_idx, yp_idx);
-                const double sig = plane * factor;
-
-                int flag = 0;
-                std::vector<float> source(LensingConfig::nsns, 0.0f);
-                std::vector<float> noise(LensingConfig::nsns, 0.0f);
-                int imax = 0, jmax = 0;
-
-                double peak = 0.0, half_light_flux = 0.0;
-                int half_light_area = 0;
-                extractSourceAndNoise(
-                    flag, source, noise, nx, ny, array, weight, sigmap, xp, yp, sig,
-                    imax, jmax, peak, half_light_flux, half_light_area,
-                    {ImageProcessing::SourceAnchor::Projected, xp - (xp_idx + 1), yp - (yp_idx + 1),
-                     LensingConfig::ext_source_tolerance, tau > 0. ? projectedCheckSigma(plane, factor, tau) : 0.});
-                if (flag < 0) continue;
-
-                source_collect.insert(source_collect.end(), source.begin(), source.end());
-                noise_collect.insert(noise_collect.end(), noise.begin(), noise.end());
-
-                std::vector<float> row(LensingConfig::src_npara, 0.0f);
-                row[0] = ig;
-                row[1] = xp;
-                row[2] = yp;
-                row[3] = sig;
-                row[4] = peak;
-                row[5] = imax;
-                row[6] = jmax;
-                row[7] = half_light_flux;
-                row[8] = half_light_area;
-                row[9] = flag;
-                source_para.push_back(row);
-                accepted_orig_lines.push_back(line);
-                ngal = static_cast<int>(source_para.size());
-            }
-            fin.close();
+            });
         }
-
-        if (ngal > 0) {
-            std::string filename_src = OutputLayout::chipPath(
-                dirOutput, "stamps/fits_Src", prefix, "_source.fits");
-            FitsIO::writeStampCube(filename_src, LensingConfig::ns,
-                                   LensingConfig::ns, ngal, source_collect);
-
-            std::string filename_noise = OutputLayout::chipPath(
-                dirOutput, "stamps/fits_Noise", prefix, "_noise.fits");
-            FitsIO::writeStampCube(filename_noise, LensingConfig::ns,
-                                   LensingConfig::ns, ngal, noise_collect);
-        }
-
-        std::string filename_info = OutputLayout::chipPath(
-            dirOutput, "stamps/dat_SrcInfo", prefix, "_source_info.dat");
-        MainIO::OutputFile fout(filename_info);
-        fout << stage3SourceColumns << '\n';
-        for (int i = 0; i < ngal; ++i) {
-            for (int j = 0; j < LensingConfig::iflag + 1; ++j) {
-                fout << source_para[i][j] << (j == LensingConfig::iflag ? "" : " ");
-            }
-            fout << "\n";
-        }
-        fout.close();
-
-        std::string filename_orig = OutputLayout::chipPath(
-            dirOutput, "stamps/cat_Orig", prefix, "_orig.cat");
-        if (!header_captured) {
-            const std::string header_source =
-                sortNum > 0 ? sortFile.front() : prefix;
-            MPIFailure::abortWorld(
-                "read external catalog header", header_source);
-        }
-        MainIO::OutputFile fout_orig(filename_orig);
-        fout_orig << orig_header << "\n";
-        for (const auto& line : accepted_orig_lines) {
-            fout_orig << line << "\n";
-        }
-        fout_orig.close();
+        ngal = products.finish();
+        originals.close();
     }
 
     // ==========================================
@@ -980,17 +952,12 @@ namespace SourceExtractor {
         // ==========================================
         const auto extract = [&](const NoiseCandidate& candidate) {
             if (!usable(candidate)) return false;
-            std::vector<float> stampl(LensingConfig::nl * LensingConfig::nl, 0.0f);
-            std::vector<int> weightl(LensingConfig::nl * LensingConfig::nl, 0);
-
-            for (int y = 0; y < LensingConfig::nl; ++y) {
-                for (int x = 0; x < LensingConfig::nl; ++x) {
-                    const std::size_t sourceIndex =
-                        static_cast<std::size_t>(candidate.y0 + y) * nx + candidate.x0 + x;
-                    const int destinationIndex = y * LensingConfig::nl + x;
-                    stampl[destinationIndex] = array[sourceIndex];
-                    weightl[destinationIndex] = weight[sourceIndex];
-                }
+            std::vector<float> stampl(side * side);
+            std::vector<int> weightl(side * side);
+            for (int y = 0; y < side; ++y) {
+                const auto from = static_cast<std::size_t>(candidate.y0 + y) * nx + candidate.x0;
+                std::copy_n(array.data() + from, side, stampl.data() + y * side);
+                std::copy_n(weight.data() + from, side, weightl.data() + y * side);
             }
 
             int candidateFlag = 0;
@@ -1006,6 +973,7 @@ namespace SourceExtractor {
                 for (int x = 0; x < LensingConfig::ns; ++x) {
                     const int index = (y + offset_xy) * LensingConfig::nl + x + offset_xy;
                     if (weightl[index] == 1) {
+                        if (!std::isfinite(stampl[index])) return false;
                         validPixels.push_back(stampl[index]);
                     }
                 }
@@ -1015,12 +983,10 @@ namespace SourceExtractor {
             }
 
             const double median = sampleMedian(validPixels);
-            std::vector<double> deviations;
-            deviations.reserve(validPixels.size());
-            for (const double pixel : validPixels) {
-                deviations.push_back(std::abs(pixel - median));
-            }
-            const double sigmaMad = 1.4826 * sampleMedian(std::move(deviations));
+            std::vector<double> deviations(validPixels.size());
+            std::transform(validPixels.begin(), validPixels.end(), deviations.begin(),
+                           [median](double pixel) { return std::abs(pixel - median); });
+            const double sigmaMad = 1.4826 * sampleMedian(deviations);
             if (!std::isfinite(sigmaMad) || sigmaMad <= 0.0) {
                 return false;
             }
@@ -1603,126 +1569,95 @@ namespace SourceExtractor {
         }
     }
 
+    namespace {
+        using StarRow = std::array<float, 4>;
+
+        // ==========================================
+        // Function: Publish the common metadata for either candidate path
+        // Method: Preserve input order and the single-precision representation.
+        // ==========================================
+        void writeStarRows(const std::string& dir, const std::string& prefix,
+                           const std::vector<StarRow>& rows) {
+            MainIO::OutputFile out(OutputLayout::chipPath(
+                dir, "stamps/dat_StarCanInfo", prefix, "_star_can_info.dat"));
+            out << "ig xp yp SNR\n";
+            for (const auto& row : rows) {
+                out << row[0] << ' ' << row[1] << ' ' << row[2] << ' ' << row[3] << '\n';
+            }
+        }
+
+        // ==========================================
+        // Function: Copy only the selected planes of one Stage 3 cube
+        // Method: Verify its full input depth. Read adjacent candidates in
+        //         runs into one bounded buffer and write at the known depth.
+        // ==========================================
+        void copyStarPlanes(const std::string& input, const std::string& output, int total,
+                            const std::vector<int>& selected) {
+            constexpr int ns = LensingConfig::ns;
+            const int count = static_cast<int>(selected.size());
+            FitsIO::StampCubeReader reader;
+            FitsIO::StampCubeShape shape;
+            if (total > 0 && (!reader.open(input, shape) || !shape.matches(ns, ns, total))) {
+                MPIFailure::abortWorld("read Stage 3 cube with expected shape", input);
+            }
+            FitsIO::StampCubeWriter writer(output, ns, ns, count);
+            std::vector<float> planes;
+            std::vector<int> batch;
+            for (int first = 0; first < count;) {
+                const int end = first + std::min(64, count - first);
+                batch.assign(selected.begin() + first, selected.begin() + end);
+                if (!reader.readSelected(batch, planes)) MPIFailure::abortWorld("read candidate planes", input);
+                writer.append(planes);
+                first = end;
+            }
+            if (!reader.close()) MPIFailure::abortWorld("close Stage 3 cube", input);
+            writer.finish(count);
+        }
+    }
+
     // ==========================================
-    // Function: Publish star candidates selected from the source catalog
-    // Method: Filter Stage-3 sources by SNR and route candidate metadata and
-    //         stamp products through checked main-process writers.
+    // Function: Select blind star candidates using the published Stage 3 SNR
+    // Method: Keep only selected indices and four metadata columns. Compute
+    //         the ratio from the serialized floats before applying the cut.
     // ==========================================
     void genStarCandidate(const std::string& dirOutput, const std::string& prefix, int& nstar, int& procError) {
-        nstar = 0;
-
-        std::vector<std::vector<float>> source_para;
-        source_para.reserve(LensingConfig::ngal_max);
-        int ngal = 0;
-
+        std::vector<int> selected;
+        std::vector<StarRow> rows;
+        int total = 0;
         if (procError != 1) {
-            std::string filename = OutputLayout::chipPath(
+            const auto filename = OutputLayout::chipPath(
                 dirOutput, "stamps/dat_SrcInfo", prefix, "_source_info.dat");
-            std::ifstream fin(filename);
-            if (!fin.is_open()) {
-                MPIFailure::abortWorld("read source info for star candidates",
-                                       filename);
-            }
-
-            std::string header;
-            std::getline(fin, header); // skip header
-
-            constexpr int source_info_fields = LensingConfig::iflag + 1;
-            std::vector<float> aa(source_info_fields, 0.0f);
-            while (true) {
-                bool read_ok = true;
-                for (int i = 0; i < source_info_fields; ++i) {
-                    if (!(fin >> aa[i])) {
-                        read_ok = false;
-                        break;
+            std::ifstream input(filename);
+            std::string line;
+            if (!std::getline(input, line)) MPIFailure::abortWorld("read source info for star candidates", filename);
+            constexpr int fields = LensingConfig::iflag + 1;
+            std::vector<float> values(fields);
+            while (std::getline(input, line)) {
+                if (line.find_first_not_of(" \t\r") == std::string::npos) continue;
+                if (!NumericRow::tryDecimal(line, fields, values)) {
+                    std::istringstream row(line);
+                    for (float& value : values) {
+                        if (!(row >> value)) MPIFailure::abortWorld("parse source info for star candidates", filename);
                     }
                 }
-                if (!read_ok) break;
-
-                std::vector<float> row(LensingConfig::src_npara, 0.0f);
-                for (int i = 0; i < source_info_fields; ++i) {
-                    row[i] = aa[i];
-                }
-                double snr = row[LensingConfig::ih_flux] / std::sqrt(row[LensingConfig::ih_area]);
-                row[10] = snr;
-                source_para.push_back(row);
-                ngal = static_cast<int>(source_para.size());
+                if (total == std::numeric_limits<int>::max()) MPIFailure::abortWorld("count source rows", filename);
+                const int index = total++;
+                if (!(values[LensingConfig::ih_area] > 0)) continue;
+                const float snr = values[LensingConfig::ih_flux] / std::sqrt(values[LensingConfig::ih_area]);
+                if (!std::isfinite(snr) || snr < LensingConfig::SNR_PSF) continue;
+                selected.push_back(index);
+                rows.push_back({values[0], values[1], values[2], snr});
             }
-            fin.close();
+            if (input.bad()) MPIFailure::abortWorld("read source info for star candidates", filename);
         }
-
-        std::vector<float> source_collect;
-        std::vector<float> noise_collect;
-        if (ngal > 0) {
-            std::string filename_noise = OutputLayout::chipPath(
-                dirOutput, "stamps/fits_Noise", prefix, "_noise.fits");
-            FitsIO::StampCubeShape noiseShape;
-            if (!FitsIO::readStampCube(filename_noise, noiseShape, noise_collect)
-                || !noiseShape.matches(LensingConfig::ns, LensingConfig::ns, ngal)) {
-                MPIFailure::abortWorld(
-                    "read Stage 3 source-noise cube with expected shape",
-                    filename_noise);
-            }
-
-            std::string filename_source = OutputLayout::chipPath(
-                dirOutput, "stamps/fits_Src", prefix, "_source.fits");
-            FitsIO::StampCubeShape sourceShape;
-            if (!FitsIO::readStampCube(filename_source, sourceShape, source_collect)
-                || !sourceShape.matches(LensingConfig::ns, LensingConfig::ns, ngal)) {
-                MPIFailure::abortWorld(
-                    "read Stage 3 source cube with expected shape",
-                    filename_source);
-            }
-        }
-
-        std::vector<float> star_source_collect;
-        std::vector<float> star_noise_collect;
-        std::vector<std::vector<float>> star_para;
-        star_para.reserve(LensingConfig::nstar_max);
-
-        for (int i = 0; i < ngal; ++i) {
-            if (source_para[i][10] < LensingConfig::SNR_PSF) continue;
-
-            int offset_src = i * LensingConfig::ns * LensingConfig::ns;
-            const int stampSize = LensingConfig::ns * LensingConfig::ns;
-            star_source_collect.insert(
-                star_source_collect.end(), source_collect.begin() + offset_src,
-                source_collect.begin() + offset_src + stampSize);
-            star_noise_collect.insert(
-                star_noise_collect.end(), noise_collect.begin() + offset_src,
-                noise_collect.begin() + offset_src + stampSize);
-
-            std::vector<float> row(4, 0.0f);
-            row[0] = source_para[i][0];
-            row[1] = source_para[i][1];
-            row[2] = source_para[i][2];
-            row[3] = source_para[i][10];
-            star_para.push_back(row);
-            nstar = static_cast<int>(star_para.size());
-        }
-
-        std::string filename_star_info = OutputLayout::chipPath(
-            dirOutput, "stamps/dat_StarCanInfo", prefix, "_star_can_info.dat");
-        MainIO::OutputFile fout(filename_star_info);
-        fout << "ig xp yp SNR\n";
-        for (int i = 0; i < nstar; ++i) {
-            fout << star_para[i][0] << " " << star_para[i][1] << " " << star_para[i][2] << " " << star_para[i][3] << "\n";
-        }
-        fout.close();
-
-        if (nstar > 0) {
-            std::string filename_star_src = OutputLayout::chipPath(
-                dirOutput, "stamps/fits_StarCan", prefix, "_star_can.fits");
-            FitsIO::writeStampCube(filename_star_src, LensingConfig::ns,
-                                   LensingConfig::ns, nstar,
-                                   star_source_collect);
-
-            std::string filename_star_noise = OutputLayout::chipPath(
-                dirOutput, "stamps/fits_StarCanN", prefix, "_star_can_noise.fits");
-            FitsIO::writeStampCube(filename_star_noise, LensingConfig::ns,
-                                   LensingConfig::ns, nstar,
-                                   star_noise_collect);
-        }
+        copyStarPlanes(OutputLayout::chipPath(dirOutput, "stamps/fits_Src", prefix, "_source.fits"),
+                       OutputLayout::chipPath(dirOutput, "stamps/fits_StarCan", prefix, "_star_can.fits"),
+                       total, selected);
+        copyStarPlanes(OutputLayout::chipPath(dirOutput, "stamps/fits_Noise", prefix, "_noise.fits"),
+                       OutputLayout::chipPath(dirOutput, "stamps/fits_StarCanN", prefix, "_star_can_noise.fits"),
+                       total, selected);
+        writeStarRows(dirOutput, prefix, rows);
+        nstar = static_cast<int>(rows.size());
     }
 
     // ==========================================
@@ -1736,9 +1671,11 @@ namespace SourceExtractor {
                                 int& nstar, int& procError) {
         nstar = 0;
 
-        std::vector<float> star_source_collect;
-        std::vector<float> star_noise_collect;
-        std::vector<std::vector<float>> star_para;
+        FitsIO::StampCubeWriter stars(OutputLayout::chipPath(
+            dirOutput, "stamps/fits_StarCan", prefix, "_star_can.fits"), LensingConfig::ns, LensingConfig::ns);
+        FitsIO::StampCubeWriter starNoise(OutputLayout::chipPath(
+            dirOutput, "stamps/fits_StarCanN", prefix, "_star_can_noise.fits"), LensingConfig::ns, LensingConfig::ns);
+        std::vector<StarRow> star_para;
         star_para.reserve(LensingConfig::nstar_max);
 
         if (procError != 1) {
@@ -1756,14 +1693,15 @@ namespace SourceExtractor {
             double xp, yp, sig, total_flux, half_light_flux, peak, rf;
             int total_area, half_light_area;
 
+            std::vector<float> source, noise;
             while (fin >> xp >> yp >> total_area >> half_light_area >> sig >> total_flux >> half_light_flux >> peak >> rf) {
-                double temp = half_light_area;
-                double snr = half_light_flux / std::sqrt(temp);
-                if (snr < LensingConfig::SNR_PSF * 0.5) continue;
+                if (half_light_area <= 0) continue;
+                double snr = half_light_flux / std::sqrt(static_cast<double>(half_light_area));
+                if (!std::isfinite(snr) || snr < LensingConfig::SNR_PSF * 0.5) continue;
 
                 int flag = 0;
-                std::vector<float> source(LensingConfig::nsns, 0.0f);
-                std::vector<float> noise(LensingConfig::nsns, 0.0f);
+                source.assign(LensingConfig::nsns, 0.0f);
+                noise.assign(LensingConfig::nsns, 0.0f);
                 int imax = 0, jmax = 0;
                 extractSourceAndNoise(
                     flag, source, noise, nx, ny, array, weight, sigmap, xp, yp, sig,
@@ -1771,49 +1709,21 @@ namespace SourceExtractor {
                     {ImageProcessing::SourceAnchor::BlindPeak});
                 if (flag < 0) continue;
 
-                temp = half_light_area;
-                snr = half_light_flux / std::sqrt(temp);
+                if (half_light_area <= 0) continue;
+                snr = half_light_flux / std::sqrt(static_cast<double>(half_light_area));
+                if (!std::isfinite(snr) || snr < LensingConfig::SNR_PSF) continue;
 
-                if (snr < LensingConfig::SNR_PSF) continue;
-
-                star_source_collect.insert(
-                    star_source_collect.end(), source.begin(), source.end());
-                star_noise_collect.insert(
-                    star_noise_collect.end(), noise.begin(), noise.end());
-
-                std::vector<float> row(4, 0.0f);
-                row[0] = static_cast<float>(star_para.size() + 1);
-                row[1] = xp;
-                row[2] = yp;
-                row[3] = snr;
-                star_para.push_back(row);
-                nstar = static_cast<int>(star_para.size());
+                stars.append(source);
+                starNoise.append(noise);
+                star_para.push_back({static_cast<float>(star_para.size() + 1), static_cast<float>(xp),
+                                     static_cast<float>(yp), static_cast<float>(snr)});
             }
-            fin.close();
         }
 
-        std::string filename_star_info = OutputLayout::chipPath(
-            dirOutput, "stamps/dat_StarCanInfo", prefix, "_star_can_info.dat");
-        MainIO::OutputFile fout(filename_star_info);
-        fout << "ig xp yp SNR\n";
-        for (int i = 0; i < nstar; ++i) {
-            fout << star_para[i][0] << " " << star_para[i][1] << " " << star_para[i][2] << " " << star_para[i][3] << "\n";
-        }
-        fout.close();
-
-        if (nstar > 0) {
-            std::string filename_star_src = OutputLayout::chipPath(
-                dirOutput, "stamps/fits_StarCan", prefix, "_star_can.fits");
-            FitsIO::writeStampCube(filename_star_src, LensingConfig::ns,
-                                   LensingConfig::ns, nstar,
-                                   star_source_collect);
-
-            std::string filename_star_noise = OutputLayout::chipPath(
-                dirOutput, "stamps/fits_StarCanN", prefix, "_star_can_noise.fits");
-            FitsIO::writeStampCube(filename_star_noise, LensingConfig::ns,
-                                   LensingConfig::ns, nstar,
-                                   star_noise_collect);
-        }
+        nstar = static_cast<int>(star_para.size());
+        writeStarRows(dirOutput, prefix, star_para);
+        stars.finish(nstar);
+        starNoise.finish(nstar);
     }
 
     void generateGalCatFileName(const double cRVAL[2], std::string& filename, std::vector<std::string>& sortfile, int& sortnum) {

@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <utility>
 
 // Global/extern variables representing exposure filenames list (defined in main.cpp)
 
@@ -874,6 +875,10 @@ namespace PreProcess {
             }
         }
 
+        // The combined weights and science plane now contain both calibrations.
+        std::vector<float>().swap(dqmask);
+        std::vector<float>().swap(flat);
+
         std::vector<double> bg_coeffs;
         std::vector<double> amplifier_bg_coeffs;
         std::vector<double> sig_coeffs;
@@ -977,7 +982,7 @@ namespace PreProcess {
                 catfiles, nx, ny, normap, weight, wcs, astroFilename, proc_error);
         }
 
-        locateDefects(nx, ny, array, normap, weight, LensingConfig::area_max,
+        locateDefects(nx, ny, std::move(array), normap, weight, LensingConfig::area_max,
                       LensingConfig::area_thresh, proc_error, lensing.ccd_split);
         mergeDefects(nx, ny, weight, normap, LensingConfig::area_max, LensingConfig::source_thresh, LensingConfig::area_thresh, proc_error);
 
@@ -1738,7 +1743,7 @@ namespace PreProcess {
     // Method: Reserve edges and only a real amplifier seam. Protect detected
     //         footprints during the entropy test before expanding true defects.
     // ==========================================
-    void locateDefects(int nx, int ny, const std::vector<float>& array, std::vector<float>& normap,
+    void locateDefects(int nx, int ny, std::vector<float> map, std::vector<float>& normap,
                        std::vector<int>& weight, int area_max, int area_thresh, int& ierror,
                        int ccd_split) {
         if (ierror != 0) return;
@@ -1765,14 +1770,17 @@ namespace PreProcess {
             }
         }
 
-        std::vector<float> map(nx * ny);
-
+        // The chip worker transfers its last use of the calibrated plane.
         for (int i = 0; i < nx * ny; ++i) {
-            map[i] = UniversalUtils::loga(array[i], 1);
+            map[i] = UniversalUtils::loga(map[i], 1);
         }
 
-        ImageProcessing::removeContinuous(
-            nx, ny, nx, map, UniversalUtils::iden, 4);
+        // The identity transform needs no extra copy of the logarithmic map.
+        {
+            std::vector<float> smooth;
+            ImageProcessing::smoothImage55(nx, ny, map, 1, smooth);
+            for (std::size_t i = 0; i < map.size(); ++i) map[i] -= smooth[i];
+        }
 
         std::vector<float> diffx(nx * ny);
         std::vector<float> diffy(nx * ny);
@@ -1806,9 +1814,12 @@ namespace PreProcess {
             }
         }
 
+        std::vector<float>().swap(map);
         maskSourceRegions(nx, ny, weight, normap, area_max, defect_halo_thresh * 2.0, area_thresh);
         detectStripes(nx, ny, normap, weight, x_smooth, y_smooth);
         detectArtificialStripes(nx, ny, weight, diffx, diffy, sigx, sigy, medx, medy);
+        std::vector<float>().swap(diffx);
+        std::vector<float>().swap(diffy);
         for (int i = 0; i < nx * ny; ++i) {
             if (weight[i] > 1) weight[i] = 1;
         }
@@ -2020,8 +2031,8 @@ namespace PreProcess {
     // ==========================================
     void detectStellarHalo(int nx, int ny, const std::vector<float>& normap, std::vector<int>& weight,
                            int npmax, double defect_halo_thresh) {
-        std::vector<float> smoothed = normap;
-        ImageProcessing::smoothImage55(nx, ny, smoothed, 1);
+        std::vector<float> smoothed;
+        ImageProcessing::smoothImage55(nx, ny, normap, 1, smoothed);
         labelRegions(nx, ny, weight, [&](std::size_t i) {
             return smoothed[i] >= defect_halo_thresh;
         }, npmax, 0);

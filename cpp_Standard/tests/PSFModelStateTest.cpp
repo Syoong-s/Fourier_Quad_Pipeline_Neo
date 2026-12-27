@@ -1,3 +1,4 @@
+#include "process_main/PSFModel.hpp"
 #include "process_main/PSFModelState.hpp"
 
 #include <cstdlib>
@@ -90,6 +91,41 @@ void testPressRefitTransaction() {
             "successful PRESS refit must retain the original first-fit count");
 }
 
+// ==========================================
+// Function: Check PCA block indexing and cache ownership across detector changes
+// Method: Walk two complete configured grids and check a large offset and final release.
+// ==========================================
+void testPcaGrid() {
+    using namespace LensingConfig;
+    std::size_t offset = 0;
+    for (int chip = 0; chip < 2; ++chip) {
+        for (int bx = 0; bx < nblocks; ++bx) {
+            for (int by = 0; by < nblocks; ++by) {
+                require(PSFModel::getPolyIndex(chip, bx, by, 0, 0) == offset,
+                        "each PCA block must begin after its predecessor");
+                offset += static_cast<std::size_t>(n_pcs) * npp6th;
+                require(PSFModel::getPolyIndex(chip, bx, by, n_pcs - 1, npp6th - 1)
+                            == offset - 1,
+                        "last mode and coefficient must fit the configured block");
+            }
+        }
+    }
+    require(PSFModel::getCompIndex(6000, 0, 0) == std::size_t{6000} * nsns * n_pcs,
+            "PCA offset must use address-sized arithmetic");
+    require(PSFModel::pcaBlockSuffix(1, 1) == (nblocks > 9 ? "1_1" : "11"),
+            "PCA filenames must distinguish multi-digit indices");
+    PSFModel::PcaCacheState cache;
+    cache.detector_slots = {-1, 0};
+    cache.poly_coefs.resize(4);
+    cache.components.resize(3);
+    cache.mean_psf.resize(2);
+    cache.data_loaded = true;
+    cache.clear();
+    require(!cache.data_loaded && cache.detector_slots.capacity() == 0 && cache.components.capacity() == 0
+                && cache.mean_psf.capacity() == 0 && cache.poly_coefs.capacity() == 0,
+            "releasing the PCA model must free all detector storage");
+}
+
 }  // namespace
 
 // ==========================================
@@ -99,6 +135,7 @@ void testPressRefitTransaction() {
 int main() {
     testDynamicChipSizes();
     testPressRefitTransaction();
+    testPcaGrid();
     std::cout << "PSFModelState tests passed\n";
     return EXIT_SUCCESS;
 }

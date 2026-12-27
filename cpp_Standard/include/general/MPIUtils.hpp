@@ -16,8 +16,8 @@ bool broadcastString(std::string& value,
 
 // ==========================================
 // Function: Broadcast an ordered vector of strings
-// Method: Send an int-safe item count and reuse the length-prefixed string
-//         transport for every element.
+// Method: Transfer bounded blocks of lengths and bytes, preserving empty
+//         strings, embedded zeros and the original item order.
 // ==========================================
 bool broadcastStrings(std::vector<std::string>& values,
                       int root,

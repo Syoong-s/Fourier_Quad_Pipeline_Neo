@@ -45,7 +45,7 @@ Edit `config/ProcessConfig.hpp` for phase defaults and `config/pathconfig.hpp` f
 | `EXPO_LIST` (`const char*`) | `""` | `[process].expo_list` | Top-level exposure-list file for downstream-only processing. Empty derives `output_root/expo_<target>.list`. One explicit list cannot serve multiple main/rearrangement datasets. |
 | `REARR_OUTPUT_DIRECTORY` (`const char*`) | `"baked"` | `[process].rearr_output_directory` | Rearranged catalog directory: absolute, or relative to the configured base/dataset root. Empty selects the base itself. |
 | `REARR_OUTPUT_BASE_DIRECTORY` (`const char*`) | `""` | `[process].rearr_output_base_directory` | Base for relative rearrangement output. Empty derives the dataset root from input image paths. |
-| `REARRANGED_EXPO_LIST_FILENAME` (`const char*`) | `"cat_gband.list"` | `[process].rearranged_expo_list_filename` | Published rearranged-list filename. It is a file name, not a directory. |
+| `REARRANGED_EXPO_LIST_FILENAME` (`const char*`) | `"cat_gband.list"` | `[process].rearranged_expo_list_filename` | Published list of nonempty partitions written in this run. It is a file name, not a directory. |
 | `REARRANGED_EXPO_LIST_DIRECTORY` (`const char*`) | `""` | `[process].rearranged_expo_list_directory` | Directory for the published list. Empty uses the input exposure-list parent. |
 | `FD_EXPO_LIST` (`const char*`) | `""` | `[process].fd_expo_list` | Explicit FD input-list file. Empty selects the rearranged-list directory and filename. |
 | `FD_OUTPUT_DIRECTORY` (`const char*`) | `"fdout"` | `[process].fd_output_directory` | FD output directory: absolute, or relative to the FD base/dataset root. |
@@ -59,20 +59,20 @@ Configured in `config/InitConfig.hpp` and `config/pathconfig.hpp`. Compiled abso
 | --- | --- | --- | --- |
 | `DatasetSpec::target` (`std::string`) | `"gband"` | `[init].datasets` | One nonempty output-directory component, not `.`, `..` or a path; unique within the dataset list. |
 | `DatasetSpec::filename_match` (`std::string`) | `"c4d_" && "v1"` | `[init].datasets` | Case-sensitive literal basename substring expression. Quoted strings combine with `&&`, `\|\|`, and parentheses. |
-| `SCIENCE_ROOT` (`const char*`) | `"/path/to/archive/science"` | `[init].science_root` | Readable Science archive root. |
+| `SCIENCE_ROOT` (`const char*`) | `"/path/to/archive/science"` | `[init].science_root` | Readable science archive root. Stage 3 can use the parent header for [photometric calibration](#photometric-calibration) even when initialization is disabled. |
 | `DQ_ROOT` (`const char*`) | `"/path/to/archive/dqmask"` | `[init].dq_root` | DQ archive root for `DecomType=2` with `Init_Dq=1`. |
 | `OUTPUT_ROOT` (`const char*`) | `"/path/to/processed/dir"` | `[init].output_root` | Writable parent for dataset trees and published exposure lists. |
 | `DATASETS` (`std::vector<DatasetSpec>`) | target `gband`, expression `"c4d_" && "v1"` | `[init].datasets` | Comma-separated `TARGET:EXPRESSION` entries. Enabled dataset phases execute sequentially in list order. |
-| `DecomType` (`int`) | `2` | `[init].DecomType` | `1` extracts Science/DQ from the same archive under `science_root`. `2` uses separate Science/DQ roots. |
-| `Init_Dq` (`int`) | `1` | `[init].Init_Dq` | `0` extracts Science only. `1` enables DQ extraction. Independent of `[lensing].include_mask`. |
-| `Science_Ext` (`std::variant<std::string,int>`) | `""` | `[init].Science_Ext` | Science selector used in both modes. Name, layer suffix, or non-negative FITS extension number. Empty disables extension filtering. |
-| `Dq_Ext` (`std::variant<std::string,int>`) | `""` | `[init].Dq_Ext` | DQ selector used when DQ is enabled in either mode. Same syntax as `Science_Ext`. |
+| `DecomType` (`int`) | `2` | `[init].decomtype` | `1` extracts Science/DQ from the same archive under `science_root`. `2` uses separate Science/DQ roots. |
+| `Init_Dq` (`int`) | `1` | `[init].init_dq` | `0` extracts Science only. `1` enables DQ extraction. Independent of `[lensing].include_mask`. |
+| `Science_Ext` (`std::variant<std::string,int>`) | `""` | `[init].science_ext` | Science selector used in both modes. Name, layer suffix, or non-negative FITS extension number. Empty disables extension filtering. |
+| `Dq_Ext` (`std::variant<std::string,int>`) | `""` | `[init].dq_ext` | DQ selector used when DQ is enabled in either mode. Same syntax as `Science_Ext`. |
 | `ARCHIVE_SUFFIX` (`const char*`) | `".fits.fz"` | No | Case-sensitive configured suffix. Ordinary `.fits` files are also accepted. Matched suffixes are removed from exposure stems. |
 | `CCDNUM_KEYWORD` (`const char*`) | `"CCDNUM"` | No | FITS keyword holding physical detector identity; do not substitute HDU sequence numbers. |
 | `DQ_STEM_REPLACE_FROM` (`const char*`) | `"ood"` | No | Substring replaced throughout a DQ stem to match the Science exposure. Empty disables replacement. |
 | `DQ_STEM_REPLACE_TO` (`const char*`) | `"ooi"` | No | Replacement substring; change together with the source token. |
 | `EXISTING` (`const char*`) | `"fail"` | `[init].existing` | `fail`, `resume` or `overwrite`. Choose deliberately when outputs already exist. |
-| `F77_MAX_PATH` (`int`) | `0` | `[init].f77_max_path` | Nonnegative generated-path length limit; `0` disables this compatibility guard. |
+| `F77_MAX_PATH` (`int`) | `0` | `[init].f77_max_path` | A positive value caps generated path length in bytes and rejects whitespace. Zero allows spaces and disables the F77 length limit. Control characters remain invalid. |
 
 INI keys are case-insensitive. An unquoted integer uses FITS extension numbering with `0` for PRIMARY and `1` for the first extension. A quoted integer remains an extension name. String comparison is case-sensitive. `SCI` matches both `SCI` and `DET11.SCI`, while `DET11.SCI` selects that complete name. Selection bypass is evaluated separately for each detector. A detector with one two-dimensional image bypasses the selector, including when the archive contains many detectors. Detectors with multiple image layers apply the selector. The internal shared extraction API accepts several product requests through one reader.
 
@@ -149,8 +149,8 @@ Edit `config/LensingConfig.hpp`.
 | `pixel_size` (`double`) | `0.2628` | `[lensing].pixel_size` | Positive angular scale in arcsec/pixel. |
 | `chipnx` (`int`) | `2046` | `[lensing].chipnx` | Positive physical CCD width used by geometry-dependent consumers. Stage 1 reads actual FITS axes. |
 | `chipny` (`int`) | `4094` | `[lensing].chipny` | Positive physical CCD height; keep consistent with camera geometry. |
-| `ASTROMETRY_trivial` (`int`) | `0` | `[lensing].astrometry_trivial` | `0`: Gaia astrometry; `1`: deliberately use identity mapping. |
-| `ASTROMETRY_use_sip` (`int`) | `0` | `[lensing].astrometry_use_sip` | Set to `1` in the native INI to use FITS SIP distortion for the CCD sky footprint and the predicted Gaia pixel positions in Stage 1. The default `0` uses the existing projection. |
+| `ASTROMETRY_trivial` (`int`) | `0` | `[lensing].astrometry_trivial` | `0` fits Gaia matches. `1` skips matching, uses the input chip CRPIX and CD with a shared CRVAL, and sets PU distortion to zero. |
+| `ASTROMETRY_use_sip` (`int`) | `0` | `[lensing].astrometry_use_sip` | Set to `1` in the native or container INI to use FITS SIP distortion for the CCD sky footprint and the predicted Gaia pixel positions in Stage 1. The default `0` uses the existing projection. |
 | `AstroCatType` (`int`) | `2` | `[lensing].astrometry_cat_type` | `1`: legacy large Gaia tiles; `2`: one-degree tiles. |
 | `POFK_STAGE_PRIME` (`int64_t`) | `19` | No | Selects optional Stage 8 single-exposure POFK photometry. |
 | `pofk_mask_radius` (`int`) | `1` | `[lensing].pofk_mask_radius` | Stage 8 iterative mask-interpolation radius: `1` selects 3×3 neighbors, `2` selects 5×5; other values are rejected. The driver passes `--mask-radius` to the Python worker. Layers first identify available neighbors, then reverse propagation transfers all six kernel weights to originally valid pixels for flux and covariance. The stamp remains 64×64. |
@@ -162,15 +162,19 @@ Edit `config/LensingConfig.hpp`.
 | `include_BGsub` (`int`) | `1` | No | `0` off; `1` subtracts the fitted Science background. |
 | `PreprocsType` (`int`) | `2` | No | `1`: historical F77 background/sigma estimators; `2`: current C++ estimators. |
 | `ext_cat` (`int`) | `1` | `[lensing].ext_cat` | `0` disables external source catalog; `1` enables it. FD requires `1`. |
-| `ext_PSF` (`int`) | `0` | `[lensing].ext_psf` | `0`: use exposure stars; `1`: read external PSF images. |
+| `ext_PSF` (`int`) | `0` | `[lensing].ext_psf` | `0` fits exposure stars. `1` uses a fixed `psf_path/PSF.fits` for shear. See [PSF diagnostics](#psf-diagnostics-and-restarts). |
 | `CCD_split` (`int`) | `2` | `[lensing].ccd_split` | `1`: whole CCD; `2`: amplifier halves. |
 | `deblending` (`int`) | `1` | `[lensing].deblending` | `0` off; `1` enables source deblending. |
-| `PSF_type` (`int`) | `1` | `[lensing].psf_type` | `1`: local polynomial; `2`: hybrid PSF. |
-| `PSF_Ms` (`int`) | `0` | `[lensing].psf_ms` | `0` off; `1` enables PCA/multi-scale PSF reconstruction. |
+| `PSF_type` (`int`) | `1` | `[lensing].psf_type` | `1` uses a local polynomial. `2` adds a grid of interpolated residuals. |
+| `PSF_Ms` (`int`) | `0` | `[lensing].psf_ms` | `1` adds PCA residuals when `ext_psf = 0` and `psf_type = 1`. `0` disables PCA. |
 
 With SIP enabled, a plain `TAN` header uses the usual projection without a warning. For a valid `TAN-SIP` header, Stage 1 numerically inverts the forward `A` and `B` polynomials to map sky coordinates to pixels. The optional `AP` and `BP` inverse polynomials must appear together and supply an initial estimate for the solver. If the axis types disagree or the SIP metadata are incomplete or invalid, Stage 1 reports the exposure, CCD, image path and reason on `stderr` and uses the existing projection for that image.
 
 **Detector identity.** Keep the physical CCD number in the image filename, DQ file, flat and astrometry table consistent. If the science `CCDNUM` differs from its filename suffix, Stage 1 first looks for the DQ file named by that physical number. A remap requires matching positive integer headers and matching axes. The same-name fallback must also identify that detector in this case. Unambiguous same-suffix calibrations may omit `CCDNUM`. Both stages use the same physical flat. An unresolved mismatch invalidates the calibration. This safeguard does not renumber input lists, output filenames or `.head` rows. Rebuild inconsistent lists and astrometry before a production run.
+
+**Stage 2 validity** is stored per physical CCD in `astrometry/Head/<exposure>.head`. The fitted mode requires at least ten usable matches per contributing CCD and at least `3 × (npd + 3 × number_of_contributing_CCDs)` overall. With 33 PU terms a single detector needs at least 108 matches. The conditioning and sky-bound checks still apply. A slice of a mosaic whose tangent point is far outside that chip can fail even with many matches. Prefer the joint exposure fit when available.
+
+In projected mode a chip explicitly rejected by Stage 2 produces empty Stage 3 source and candidate tables, and a comment-only `_orig.cat`. A missing, truncated or singular solution marked valid fails when the dependent stage reads it. A valid solution with no readable external tile header remains an input error. Blind detection can still run independently of Stage 2.
 
 ## PSF selection (`LensingConfig`)
 
@@ -217,7 +221,7 @@ All entries in this section are compiled settings in `config/LensingConfig.hpp`.
 | `psf_press_sigma_cut` (`double`) | `4.0` | No | Positive standardized PRESS rejection sigma multiplier. |
 | `psf_press_max_removals` (`int`) | `5` | No | Nonnegative maximum PRESS removals per chip. |
 | `psf_loo_min_denom` (`double`) | `1.0e-6` | No | Minimum leave-one-out denominator in `(0,1)`; numerical guard. |
-| `step_psf` (`int`) | `100` | No | Positive spatial PSF star sampling step in pixels. |
+| `step_psf` (`int`) | `100` | No | Hybrid PSF grid spacing, at least `ns + 2` pixels. Each CCD axis must span at least one step. |
 
 **Type 4 selection** uses one finite nearest-pair distance per candidate inside the size locus. For at least 30 such values the upper cut is the median plus `psf_type4_minchi_sigma × (median − 15.8655th percentile)`. A missing or zero width falls back to the reference-pair estimator. Types 1–3 keep their existing selection and fitting policies.
 
@@ -247,7 +251,7 @@ All entries without an INI mapping are in `config/LensingConfig.hpp` and require
 | `chip_edge_margin` (`int`) | `chip_margin = 8` | No | Derived alias for chip-edge checks. |
 | `dz_thresh` (`double`) | `0.1` | No | Nonnegative redshift tolerance for external-catalog matching. |
 | `n_user_max` (`int`) | `500` | No | Maximum flux-ranked detections passed to astrometric pattern matching; a scientific selection limit, not a storage-capacity limit. |
-| `ngal_max` (`int`) | `2000` | No | Initial galaxy-vector reservation hint; not a hard source limit. |
+| `ngal_max` (`int`) | `2000` | No | Initial reservation for projected rows during deblending. Larger inputs grow or replay the tile scan without truncating sources. |
 | `nstar_max` (`int`) | `1000` | No | Initial star-vector reservation hint; not a hard star limit. |
 | `src_npara` (`int`) | `12` | No | Stage-6 source-marker metadata field count; keep consumers consistent. |
 | `npd` (`int`) | `33` | No | PU astrometric distortion coefficient count; change only with a coordinated model change. |
@@ -256,7 +260,7 @@ All entries without an INI mapping are in `config/LensingConfig.hpp` and require
 | `source_thresh` (`double`) | `2.0` | No | Positive source-detection S/N threshold. |
 | `core_thresh` (`double`) | `4.0` | No | Positive source-core threshold. |
 | `ext_source_tolerance` (`double`) | `2.0` | No | A footprint containing the pixel of the projected position always satisfies the distance check. Otherwise this limits the distance to the nearest footprint pixel centre. Zero requires membership and disables the aperture supplement. |
-| `n_neighbor` (`int`) | `5` | No | Positive neighbor count for deblending. |
+| `n_neighbor` (`int`) | `5` | No | Number of nearest fitted stars used for hybrid PSF residual interpolation. Use `1` through `nstar_min_local`. |
 | `area_max` (`int`) | `ns * ns = 4096` | No | Derived maximum connected source area. |
 | `area_thresh` (`int`) | `6` | No | Positive minimum connected source area in pixels. |
 | `SNR_PSF` (`double`) | `100.0` | No | Positive minimum PSF-star signal-to-noise ratio. |
@@ -386,10 +390,10 @@ Compiled in `config/LensingConfig.hpp`. These derived schema positions must rema
 
 | Parameter (type) | Compiled default | INI override | Meaning and constraints |
 | --- | --- | --- | --- |
-| `iid` (`int`) | `1 - 1 = 0` | No | PSF polynomial chi-square; zero-based index, not a selection threshold. |
+| `iid` (`int`) | `1 - 1 = 0` | No | Standardized [polynomial quality score](#psf-diagnostics-and-restarts) in `poly_chi2`. |
 | `ipixx` (`int`) | `2 - 1 = 1` | No | Source center x; zero-based index, not a selection threshold. |
 | `ipixy` (`int`) | `3 - 1 = 2` | No | Source center y; zero-based index, not a selection threshold. |
-| `isig` (`int`) | `4 - 1 = 3` | No | Stage 3 catalogue noise sigma from the Stage 1 plane. Type 2 keeps its stamp correction separate. |
+| `isig` (`int`) | `4 - 1 = 3` | No | Stage 3 detection sigma in science units, including the configured local detection correction. `NstampType` independently selects the noise product. |
 | `istar` (`int`) | `5 - 1 = 4` | No | Available PSF-star count; zero-based index, not a selection threshold. |
 | `ipeak` (`int`) | `5 - 1 = 4` | No | Historical peak alias; zero-based index, not a selection threshold. |
 | `i_imax` (`int`) | `6 - 1 = 5` | No | Peak x; zero-based index, not a selection threshold. |
@@ -426,13 +430,35 @@ Compiled in `config/LensingConfig.hpp`; rebuild after any deliberate change.
 | `chi2_thresh` (`double`) | `0.1` | No | Nonnegative maximum exposure PSF chi-square; distinct from `FDConfig::chi2_thresh`. |
 | `rescale_size` (`double`) | `1.2` | No | Positive target PSF residual rescaling size for `PSF_Ms = 1`. |
 | `procs_pn` (`int`) | `40` | No | Positive MPI ranks per PCA scheduling group; coordinate with resource allocation. |
-| `work_pn` (`int`) | `10` | No | Positive concurrent PCA workers per group. |
-| `nblocks` (`int`) | `2` | No | Positive PCA spatial block count per CCD axis. |
+| `work_pn` (`int`) | `10` | No | Maximum concurrent PCA workers in a rank group. Offset zero handles no worker requests. If no workers qualify, rank zero runs the jobs. |
+| `nblocks` (`int`) | `2` | No | Positive PCA block count per CCD axis. Rebuild and rerun Stage 5 after changes. |
 | `n_pcs` (`int`) | `100` | No | Positive maximum PCA principal components. |
 | `npp6th` (`int`) | `28` | No | Sixth-degree two-dimensional polynomial term count; derived from the basis. |
 | `pca_negative_eigenvalue_threshold` (`double`) | `-1.0e-5` | No | Nonpositive cutoff for invalid PCA eigenvalues. |
 | `pi` (`double`) | `3.14159265358979323846` | No | Mathematical pi; do not tune. |
 | `arc_convert` (`double`) | `pi / 180.0` | No | Derived degrees-to-radians conversion; do not tune. |
+
+### PSF diagnostics and restarts
+
+Stage 5 measures the squared distance between the fitted polynomial power and its constant reference in the central Fourier window at each selected star. The first line of a successful `_PSF_coe_local.dat` stores `nstar 1 mean sample_std`. Stage 7 evaluates the same distance at each source and reports `poly_chi2 = (distance - mean) / sample_std`. A zero-width reference gives zero only for an exact match. Other distances produce invalid rows. A chip with fit status `-1` produces a header-only shear file.
+
+| Configuration | What enters the shear calculation | What enters the quality score |
+| --- | --- | --- |
+| Internal, `psf_type = 1` | Polynomial at normalized CCD coordinates, optionally with a PCA residual | Base polynomial and constant reference before PCA |
+| Internal, `psf_type = 2` | Hybrid grid sampled from `_PSF_local.fits` | Polynomial and constant reference at native pixel coordinates |
+| `ext_psf = 1` | Power of a finite, nonzero-flux `ns × ns` image in `psf_path/PSF.fits` | No fitted stars. The output stores `nstar = 0` and a neutral `poly_chi2 = 0`. |
+
+**Hybrid runs** require Stage 5 to produce both the coefficient table and map in the same reduction. Regenerate Stage 5 if an existing successful coefficient header has only two fields. A Stage 7 replay with PCA loads the stored components and block coefficients on all ranks before exposure dispatch. Coefficient suffixes encode one-based block indices as `xy` for up to nine blocks per axis and `x_y` for larger grids. Blocks without an adequate fit use the base polynomial.
+
+**Fixed external PSFs** skip the star FFT. Stage 5 publishes zero-star diagnostics and an unavailable empirical real-space PSF. Stage 8 flags uncalibrated sources with bit 32 and Stage 9 has zero calibrated stellar chips. The default FD cut rejects these rows because `starcut = 20`. Use the internal fit for stellar diagnostics and calibrated POFK photometry.
+
+### Photometric calibration
+
+If a split CCD lacks its integrated magnitude zeropoint, set `[init].science_root` to the original science archive directory **before Stage 3**. This also applies to a run with `run_process_init = false`. The parent search requires a unique archive stem matching the exposure. A directory containing only the extracted CCDs cannot supply a missing parent header.
+
+Stage 3 checks `MAGZERO1` and `MAGZERO` on the CCD, then `MAGZERO` on the parent primary header. It can convert a rate zeropoint from `MAGZPT` and a positive exposure time. It records the integrated ADU zeropoint in `PFKZP` and its origin in `PFKZPSRC` on the primary HDU of each `*_photometry.fits`. Stage 8 requires `15 < PFKZP < 40`, a positive gain and an available real-space PSF.
+
+Inspect the `# status=` line in `*_photometry.cat`, flag bit 32 and the logged `signed=` count. The catalogue retains failed rows, so a nonempty file can contain no measured flux. If the zeropoint was missing, regenerate the Stage 3 stamps with the correct archive root and rerun downstream processing. Stage 8 reads the stored stamp calibration.
 
 ## Spatial rearrangement (`ProcessRearrConfig`)
 
@@ -445,7 +471,6 @@ Compiled in `config/ProcessRearrConfig.hpp`; fixed names are physically defined 
 | `DEC_BIN_COUNT` (`int`) | `1800` | No | Full-sky Dec bin count consistent with `SKY_GRID_DEGREES`. |
 | `SKY_TILE_COUNT` (`std::size_t`) | `RA_BIN_COUNT * DEC_BIN_COUNT = 6480000` | No | Derived total full-sky tile count. |
 | `TARGET_SUBCAT_ROWS` (`std::uint64_t`) | `500000` | No | Positive target partition row count; controls file size and memory use. |
-| `SKIP_DIRECTORY_NAME` (`std::string_view`) | `"Large_Field"` | No | Directory name excluded from scans. |
 | `SUBCAT_PREFIX` (`std::string_view`) | `"subcat_"` | No | Published partition filename prefix. |
 | `SUBCAT_EXTENSION` (`std::string_view`) | `".cat"` | No | Published partition filename extension. |
 | `SUBCAT_ID_WIDTH` (`int`) | `6` | No | Positive minimum zero-padded partition-ID width. |
@@ -503,7 +528,7 @@ All entries are compiled in `config/FDConfig.hpp` and require rebuilding. `Stati
 | `FD_USE_JACKKNIFE` (`bool`) | `mode is PDF_JACK or SWSE_JACK` | No | Derived jackknife-uncertainty switch. |
 | `FD_USE_SWSE_DATA` (`bool`) | `mode is SWSE_JACK` | No | Derived SWSE-data-model switch. |
 | `FD_PER_EXPOSURE_STAR_BAR` (`bool`) | `false` | No | `false`: single global N-to-1 star bar; `true`: per-exposure N-to-N star bars. |
-| `nmax_per_core` (`int`) | `20000000` | No | Maximum sources reserved per MPI rank; review per-rank memory use. |
+| `nmax_per_core` (`int`) | `20000000` | No | Maximum retained measurements per MPI rank. Storage grows on demand. Exceeding this limit fails the run. |
 | `fd_num` (`int`) | `21` | No | Positive field-distortion spatial bin count. |
 | `PDF_BINS` (`int`) | `4` | No | Positive equal-probability inner-bin count. |
 | `gf_lim` (`float`) | `0.0015` | No | Positive spatial field-distortion half-range, from `-gf_lim` to `+gf_lim`. |
@@ -515,7 +540,7 @@ All entries are compiled in `config/FDConfig.hpp` and require rebuilding. `Stati
 | `snrfcut` (`float`) | `4.0` | No | Minimum Fourier signal-to-noise ratio; nonnegative. |
 | `snrlow` (`float`) | `0.0` | No | Optional lower source-S/N bound; zero disables it. |
 | `snrhigh` (`float`) | `0.0` | No | Optional upper source-S/N bound; zero disables it; keep above the lower bound when both active. |
-| `starcut` (`float`) | `20.0` | No | Point-source size threshold; recalibrate with the data. |
+| `starcut` (`float`) | `20.0` | No | Minimum fitted PSF-star count `nstar` for an FD row. Fixed external PSFs report zero. |
 | `chi2_thresh` (`float`) | `0.01` | No | Maximum exposure chi-square; separate from the `LensingConfig` threshold. |
 | `flagcut` (`float`) | `0.0` | No | Maximum accepted source quality flag. |
 | `imaxcut` (`float`) | `64.0` | No | Upper source-peak x coordinate cut; coordinate with stamp geometry. |
@@ -524,7 +549,7 @@ All entries are compiled in `config/FDConfig.hpp` and require rebuilding. `Stati
 | `zphigh` (`float`) | `3.0` | No | Maximum photometric redshift; greater than `zplow`. |
 | `r_half_thresh` (`float`) | `0.0` | No | Optional half-light-radius threshold; zero disables it. |
 | `star_bar_mltp` (`float`) | `3.0` | No | Positive stellar-locus sigma multiplier. |
-| `psf_chi2_mltp` (`float`) | `3.0` | No | Positive PSF chi-square sigma multiplier. |
+| `psf_chi2_mltp` (`float`) | `3.0` | No | Upper bound on the Stage 7 `poly_chi2` score in fitted-star standard deviations. |
 | `n_size_bins` (`int`) | `100` | No | Positive stellar-size histogram bin count. |
 | `n_mag_bins` (`int`) | `20` | No | Positive magnitude histogram bin count. |
 | `size_min` (`float`) | `-2.0` | No | Lower size-histogram bound. |

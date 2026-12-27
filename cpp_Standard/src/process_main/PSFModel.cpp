@@ -1,4 +1,5 @@
 #include "process_main/PSFModel.hpp"
+#include "general/NumericRow.hpp"
 #include "process_main/EmpiricalPSF.hpp"
 #include "process_main/ProcessMainState.hpp"
 #include "process_main/PSFModelState.hpp"
@@ -592,18 +593,14 @@ namespace PSFModel {
     }
 
     // ==========================================
-    // Function: Read one PSF stamp cube with its catalog-defined shape
-    // Method: Decode the FITS axes first and abort the MPI world unless width,
-    //         height, and plane count exactly match the direct consumer.
+    // Function: Open one PSF stamp cube with its catalog-defined shape
+    // Method: Check all three axes once before reading single or selected planes.
     // ==========================================
-    static void readExpectedStampCube(const std::string& filename, int nx, int ny,
-                                      int count, std::vector<float>& stamps,
-                                      const std::string& operation) {
+    static void openPowerCube(FitsIO::StampCubeReader& input, const std::string& filename,
+                              int count, const std::string& operation) {
+        constexpr int nx = LensingConfig::ns, ny = LensingConfig::ns;
         FitsIO::StampCubeShape shape;
-        if (FitsIO::readStampCube(filename, shape, stamps)
-            && shape.matches(nx, ny, count)) {
-            return;
-        }
+        if (input.open(filename, shape) && shape.matches(nx, ny, count)) return;
 
         std::ostringstream detail;
         detail << filename << " expected=" << nx << "x" << ny << "x" << count
@@ -613,109 +610,129 @@ namespace PSFModel {
     }
 
     // ==========================================
-    // Function: Load and broadcast all PCA PSF components
-    // Method: Let rank zero read the component/coefficient files, abort the
-    //         MPI world on fatal input loss, and broadcast aligned arrays.
+    // Function: Name the PCA files shared by all exposures of one physical detector
+    // Method: Preserve the two-digit minimum width used by the Stage 5 writer.
     // ==========================================
-    void initAndLoadAllPSF(const std::string& dirOutput) {
-        if (pca_cache.data_loaded) return;
+    static std::string pcaDetectorName(int ccd) {
+        return (ccd < 10 ? "0" : "") + std::to_string(ccd);
+    }
 
-        const int nmax_chip = RuntimeConfigStore::get().lensing.nmax_chip;
-
-        if (MPIScheduler::state.rank == 0) {
-            std::cout << "Allocating memory on all ranks..." << std::endl;
-        }
-
-        pca_cache.components.assign(
-            checkedElementCount(
-                {static_cast<std::size_t>(nmax_chip),
-                 static_cast<std::size_t>(LensingConfig::nsns),
-                 static_cast<std::size_t>(LensingConfig::n_pcs)},
-                "allocate PCA components"),
-            0.0);
-        pca_cache.mean_psf.assign(
-            checkedElementCount(
-                {static_cast<std::size_t>(nmax_chip),
-                 static_cast<std::size_t>(LensingConfig::nsns)},
-                "allocate PCA mean PSF"),
-            0.0);
-        pca_cache.poly_coefs.assign(
-            checkedElementCount(
-                {static_cast<std::size_t>(nmax_chip), 2U, 2U,
-                 static_cast<std::size_t>(LensingConfig::n_pcs),
-                 static_cast<std::size_t>(LensingConfig::npp6th)},
-                "allocate PCA polynomial coefficients"),
-            0.0f);
-
-        if (MPIScheduler::state.rank == 0) {
-            std::cout << "Rank 0 is reading files from disk..." << std::endl;
-
-            for (int i_ccd = 1; i_ccd <= nmax_chip; ++i_ccd) {
-                if (i_ccd == 2 || i_ccd == 61) continue;
-
-                std::ostringstream ss_ccd;
-                ss_ccd << std::setfill('0') << std::setw(2) << i_ccd;
-                std::string filename = dirOutput + "/stamps/dat_Pcs/pcs_ccd" + ss_ccd.str() + ".dat";
-
-                std::ifstream infile(filename);
-                if (infile.is_open()) {
-                    for (int k = 0; k < LensingConfig::nsns; ++k) {
-                        for (int j = 0; j < LensingConfig::n_pcs; ++j) {
-                            infile >> pca_cache.components[getCompIndex(i_ccd - 1, k, j)];
-                        }
-                        infile >> pca_cache.mean_psf[getMeanIndex(i_ccd - 1, k)];
-                    }
-                    infile.close();
-
-                    if (pca_cache.components[getCompIndex(i_ccd - 1, 0, 0)] < -1.0e20) {
-                        std::cout << "CCD " << i_ccd << " has bad PCS data." << std::endl;
-                    }
-                } else {
-                    pca_cache.components[getCompIndex(i_ccd - 1, 0, 0)] = -1.0e30;
-                    MPIFailure::abortWorld("read PCA components", filename);
-                }
-
-                for (int bx = 1; bx <= LensingConfig::nblocks; ++bx) {
-                    for (int by = 1; by <= LensingConfig::nblocks; ++by) {
-                        std::string filename_coeff = dirOutput + "/stamps/dat_Pcs/coeff_ccd" + ss_ccd.str() + "_" + std::to_string(bx) + std::to_string(by) + ".dat";
-                        std::ifstream coeff_file(filename_coeff);
-                        if (coeff_file.is_open()) {
-                            for (int u = 0; u < LensingConfig::n_pcs; ++u) {
-                                for (int j = 0; j < LensingConfig::npp6th; ++j) {
-                                    coeff_file >> pca_cache.poly_coefs[getPolyIndex(i_ccd - 1, bx - 1, by - 1, u, j)];
-                                }
-                                if (std::isnan(pca_cache.poly_coefs[getPolyIndex(i_ccd - 1, bx - 1, by - 1, u, 0)])) {
-                                    pca_cache.poly_coefs[getPolyIndex(i_ccd - 1, bx - 1, by - 1, 0, 0)] = -1.0e30f;
-                                }
-                            }
-                            coeff_file.close();
-
-                            if (pca_cache.poly_coefs[getPolyIndex(i_ccd - 1, bx - 1, by - 1, 0, 0)] < -1.0e20f) {
-                                std::cout << "CCD " << i_ccd << " field " << bx << " " << by << " has bad polynomial data." << std::endl;
-                            }
-                        } else {
-                            pca_cache.poly_coefs[getPolyIndex(i_ccd - 1, bx - 1, by - 1, 0, 0)] = -1.0e30f;
-                            MPIFailure::abortWorld("read PCA polynomial coefficients",
-                                                   filename_coeff);
+    // ==========================================
+    // Function: Read the spatial fits for one physical detector
+    // Method: A failed block has only one sentinel row. Keep a detector only
+    //         when at least one spatial block can use its PCA components.
+    // ==========================================
+    static bool readPcaBlocks(const std::string& path, int ccd, std::vector<float>& blocks) {
+        bool usable = false;
+        std::fill(blocks.begin(), blocks.end(), 0.0f);
+        for (int bx = 0; bx < LensingConfig::nblocks; ++bx) {
+            for (int by = 0; by < LensingConfig::nblocks; ++by) {
+                const auto filename = path + "coeff_ccd" + pcaDetectorName(ccd) + "_"
+                    + pcaBlockSuffix(bx + 1, by + 1) + ".dat";
+                std::ifstream file(filename);
+                if (!file) MPIFailure::abortWorld("read PCA polynomial coefficients", filename);
+                const auto first = getPolyIndex(0, bx, by, 0, 0);
+                for (int u = 0; u < LensingConfig::n_pcs; ++u) {
+                    for (int j = 0; j < LensingConfig::npp6th; ++j) {
+                        float& value = blocks[getPolyIndex(0, bx, by, u, j)];
+                        if (!(file >> value) || !std::isfinite(value)) {
+                            MPIFailure::abortWorld("read finite PCA polynomial coefficients", filename);
                         }
                     }
+                    if (u == 0 && blocks[first] < -1.0e20f) break;
                 }
+                if (blocks[first] >= -1.0e20f) usable = true;
             }
-            std::cout << "Rank 0 finished reading. Starting Broadcast..." << std::endl;
         }
+        return usable;
+    }
 
-        broadcastVector(pca_cache.components, MPI_DOUBLE);
-        broadcastVector(pca_cache.mean_psf, MPI_DOUBLE);
-        broadcastVector(pca_cache.poly_coefs, MPI_FLOAT);
-
-        pca_cache.data_loaded = true;
-        MPI_Barrier(MPIScheduler::state.communicator);
-
-        if (MPIScheduler::state.rank == 0) {
-            std::cout << "Broadcast finished. All ready." << std::endl;
+    // ==========================================
+    // Function: Validate the component image and load only usable detector slots
+    // Method: Check every pixel row, reusing identical rows in polynomial-only
+    //         files. Store components and the mean in their original pixel order.
+    // ==========================================
+    static void readPcaComponents(const std::string& path, int ccd, int slot) {
+        const auto filename = path + "pcs_ccd" + pcaDetectorName(ccd) + ".dat";
+        std::ifstream file(filename);
+        if (!file) MPIFailure::abortWorld("read PCA components", filename);
+        std::string line, previous;
+        constexpr auto columns = LensingConfig::n_pcs + 1;
+        std::vector<double> values;
+        for (int k = 0; k < LensingConfig::nsns; ++k) {
+            if (!std::getline(file, line)) {
+                MPIFailure::abortWorld("read PCA components", filename + " pixel=" + std::to_string(k));
+            }
+            if (k == 0 || line != previous) {
+                if (!NumericRow::tryDecimal(line, columns, values)) {
+                    std::istringstream row(line);
+                    values.resize(columns);
+                    for (auto& value : values) {
+                        if (!(row >> value) || !std::isfinite(value)) {
+                            MPIFailure::abortWorld("read finite PCA components", filename);
+                        }
+                    }
+                    if (!(row >> std::ws).eof()) MPIFailure::abortWorld("check PCA row width", filename);
+                }
+                previous.swap(line);
+            }
+            if (slot < 0) continue;
+            std::copy_n(values.data(), LensingConfig::n_pcs,
+                        pca_cache.components.data() + getCompIndex(slot, k, 0));
+            pca_cache.mean_psf[getMeanIndex(slot, k)] = values.back();
         }
     }
 
+    // ==========================================
+    // Function: Load and broadcast the multi-scale PSF model
+    // Method: Publish a physical-detector lookup first. Size the large pixel
+    //         arrays and the MPI transfers by the number of usable models.
+    // ==========================================
+    void initAndLoadAllPSF(const std::string& dirOutput) {
+        if (pca_cache.data_loaded) return;
+        const int detectors = RuntimeConfigStore::get().lensing.nmax_chip;
+        const bool root = MPIScheduler::state.rank == 0;
+        const auto path = dirOutput + "/stamps/dat_Pcs/";
+        const auto blockSize = checkedElementCount(
+            {LensingConfig::nblocks, LensingConfig::nblocks, LensingConfig::n_pcs,
+             LensingConfig::npp6th}, "allocate PCA spatial coefficients");
+        auto& slots = pca_cache.detector_slots;
+        slots.assign(detectors, -1);
+        if (root) {
+            std::vector<float> blocks(blockSize);
+            int active = 0;
+            for (int i = 0; i < detectors; ++i) {
+                if (skipPcaDetector(i + 1) || !readPcaBlocks(path, i + 1, blocks)) continue;
+                slots[i] = active++;
+                pca_cache.poly_coefs.insert(pca_cache.poly_coefs.end(), blocks.begin(), blocks.end());
+            }
+        }
+        broadcastVector(slots, MPI_INT);
+        const auto active = static_cast<std::size_t>(std::count_if(
+            slots.begin(), slots.end(), [](int slot) { return slot >= 0; }));
+        pca_cache.components.resize(checkedElementCount(
+            {active, LensingConfig::nsns, LensingConfig::n_pcs}, "allocate PCA components"));
+        pca_cache.mean_psf.resize(checkedElementCount(
+            {active, LensingConfig::nsns}, "allocate PCA mean PSF"));
+        if (root) {
+            for (int i = 0; i < detectors; ++i) {
+                if (!skipPcaDetector(i + 1)) readPcaComponents(path, i + 1, slots[i]);
+            }
+            std::cout << "PCA detector models: " << active << " of " << detectors << std::endl;
+        } else {
+            pca_cache.poly_coefs.resize(checkedElementCount(
+                {active, blockSize}, "allocate PCA spatial coefficients"));
+        }
+        broadcastVector(pca_cache.components, MPI_DOUBLE);
+        broadcastVector(pca_cache.mean_psf, MPI_DOUBLE);
+        broadcastVector(pca_cache.poly_coefs, MPI_FLOAT);
+        pca_cache.data_loaded = true;
+    }
+
+    // ==========================================
+    // Function: Release the shared PSF model after its last consumer
+    // Method: Reset the mapping and every associated array together.
+    // ==========================================
     void freePSFMemory() {
         pca_cache.clear();
     }
@@ -746,10 +763,14 @@ namespace PSFModel {
                     root, "stamps/fits_StarCan", prefix, "_star_can.fits");
                 FitsIO::StampCubeShape shape;
                 std::vector<float> pixels;
-                if (FitsIO::readStampCube(source, shape, pixels)) {
+                FitsIO::StampCubeReader input;
+                if (input.open(source, shape)
+                    && shape.matches(LensingConfig::ns, LensingConfig::ns, state.getNStar(k))
+                    && input.readSelected(survivors.star_indices, pixels) && input.close()) {
                     std::vector<EmpiricalPSF::Candidate> selected;
+                    selected.reserve(survivors.star_indices.size());
                     for (int index : survivors.star_indices) {
-                        selected.push_back({index, state.getStarPara(k,index,1),
+                        selected.push_back({static_cast<int>(selected.size()), state.getStarPara(k,index,1),
                                             state.getStarPara(k,index,2)});
                     }
                     model = EmpiricalPSF::fit(pixels, nx, ny, selected);
@@ -810,6 +831,21 @@ namespace PSFModel {
         auto state_ptr = std::make_unique<ExposurePSFState>(nchip);
         ExposurePSFState& state = *state_ptr;
 
+        if (lensing.ext_psf == 1) {
+            // Stage 3 has no candidate cubes in this mode. Publish the usual
+            // no-star records so Stages 8 and 9 cannot reuse an earlier fit.
+            const std::string prefix = UniversalUtils::getPrefixExpo(imageFiles[0]);
+            MainIO::OutputFile info(dirOutput + "/stamps/dat_StarInfo/" + prefix
+                                    + "_star_info_expo.dat");
+            info << "# ccdnum nstar FWHM e1 e2 chi_d\n";
+            for (const auto& image : imageFiles) {
+                info << UniversalUtils::getChipId(image) << " 0 -99.0 -99.0 -99.0 -99.0\n";
+            }
+            info.close();
+            writeRealPSF(imageFiles, dirOutput, state);
+            return;
+        }
+
         int nc = 0;
         std::vector<std::array<double, 4>> p_chip(
             static_cast<std::size_t>(lensing.nmax_chip),
@@ -825,7 +861,7 @@ namespace PSFModel {
 
         plotStars(nchip, imageFiles, dirOutput, nc, p_chip, state);
 
-        if (lensing.psf_ms == 1) {
+        if (lensing.psf_ms == 1 && lensing.psf_type == 1) {
             saveRescaleFactor(nchip, imageFiles, dirOutput, state);
         }
 
@@ -979,12 +1015,13 @@ namespace PSFModel {
             double cD[2][2] = {{0.0, 0.0}, {0.0, 0.0}};
             double cRVAL[2] = {0.0, 0.0};
             double PU[2][LensingConfig::npd];
-            int ierror = 0;
-
-            Astrometry::readAstrometryPara(
-                headname, ccdnum, cRPIX, cD, cRVAL, PU, LensingConfig::npd, ierror);
-
-            if (ierror == 1) continue;
+            const auto wcs = Astrometry::readAstrometryPara(
+                headname, ccdnum, cRPIX, cD, cRVAL, PU, LensingConfig::npd);
+            if (wcs == Astrometry::HeaderStatus::Unavailable) {
+                MPIFailure::abortWorld("read Stage 2 solution for PSF",
+                                       headname + " ccdnum=" + std::to_string(ccdnum));
+            }
+            if (wcs == Astrometry::HeaderStatus::Rejected) continue;
 
             nc++;
             double x = 1.0;
@@ -1037,19 +1074,13 @@ namespace PSFModel {
             if (nstar > 0) {
                 std::string stampPath = OutputLayout::chipPath(
                     dirOutput, "stamps/fits_StarCanP", prefix, "_star_can_power.fits");
-                std::vector<float> star;
-                readExpectedStampCube(
-                    stampPath, ns, ns, nstar, star,
-                    "read PSF star-candidate power cube");
-
+                FitsIO::StampCubeReader input;
+                openPowerCube(input, stampPath, nstar, "read PSF star-candidate power cube");
+                std::vector<float> source_p;
                 for (int i = 0; i < nstar; ++i) {
                     state.getStarPara(k, i, 4) = 1.0;
-
-                    std::vector<float> source_p(ns * ns);
-                    for (int v = 0; v < ns; ++v) {
-                        for (int u = 0; u < ns; ++u) {
-                            source_p[v * ns + u] = star[static_cast<size_t>(i) * ns * ns + v * ns + u];
-                        }
+                    if (!input.read(i, 1, source_p)) {
+                        MPIFailure::abortWorld("read candidate power stamp", stampPath);
                     }
 
                     double sum_power = 0.0;
@@ -1110,8 +1141,7 @@ namespace PSFModel {
                         }
                     }
                 }
-
-
+                if (!input.close()) MPIFailure::abortWorld("close candidate power cube", stampPath);
             }
         }
     }
@@ -2318,27 +2348,21 @@ namespace PSFModel {
     };
 
     // ==========================================
-    // Function: Read all candidate power stamps for one chip
-    // Method: Use the live candidate count and existing sharded Stage-4 product.
+    // Function: Read fitting samples directly into their final order
+    // Method: Gather only the requested Stage 4 planes after checking the full cube depth.
     // ==========================================
-    static std::vector<float> readChipCandidatePower(
-        int chip_index,
-        const std::vector<std::string>& imageFiles,
-        const std::string& dirOutput,
-        const ExposurePSFState& state) {
-        const int nstar = state.getNStar(chip_index);
-        if (nstar <= 0) return {};
-        const int ns = LensingConfig::ns;
-        const std::string prefix =
-            UniversalUtils::getPrefix(imageFiles[chip_index]);
+    static void readSelectedPower(int chip_index, const std::vector<int>& indices,
+                                  const std::vector<std::string>& imageFiles,
+                                  const std::string& dirOutput, const ExposurePSFState& state,
+                                  std::vector<float>& power) {
         const std::string filename = OutputLayout::chipPath(
-            dirOutput, "stamps/fits_StarCanP", prefix,
+            dirOutput, "stamps/fits_StarCanP", UniversalUtils::getPrefix(imageFiles[chip_index]),
             "_star_can_power.fits");
-        std::vector<float> power;
-        readExpectedStampCube(
-            filename, ns, ns, nstar, power,
-            "read PRESS PSF star-power cube");
-        return power;
+        FitsIO::StampCubeReader input;
+        openPowerCube(input, filename, state.getNStar(chip_index), "read PSF star-power cube");
+        if (!input.readSelected(indices, power) || !input.close()) {
+            MPIFailure::abortWorld("read selected PSF powers", filename);
+        }
     }
 
     // ==========================================
@@ -2349,7 +2373,8 @@ namespace PSFModel {
     static bool buildChipFitSamples(
         int chip_index,
         const std::vector<int>& selected_indices,
-        const std::vector<float>& all_power,
+        const std::vector<std::string>& imageFiles,
+        const std::string& dirOutput,
         const ExposurePSFState& state,
         ChipFitSamples& samples) {
         samples = {};
@@ -2357,8 +2382,7 @@ namespace PSFModel {
         const int pixel_count = ns * ns;
         samples.star_indices.reserve(selected_indices.size());
         samples.positions.reserve(selected_indices.size());
-        samples.power.reserve(selected_indices.size()
-                              * static_cast<std::size_t>(pixel_count));
+        readSelectedPower(chip_index, selected_indices, imageFiles, dirOutput, state, samples.power);
         for (int star_index : selected_indices) {
             if (star_index < 0 || star_index >= state.getNStar(chip_index)) return false;
             const double x = state.getStarPara(chip_index, star_index, 1);
@@ -2366,10 +2390,9 @@ namespace PSFModel {
             const double size = state.getStarPara(chip_index, star_index, 7);
             const double e1 = state.getStarPara(chip_index, star_index, 8);
             const double e2 = state.getStarPara(chip_index, star_index, 9);
-            const std::size_t offset =
-                static_cast<std::size_t>(star_index) * pixel_count;
+            const std::size_t offset = samples.positions.size() * pixel_count;
             if (!isFinitePSFStar(
-                    all_power, offset, pixel_count, x, y, size, e1, e2)) {
+                    samples.power, offset, pixel_count, x, y, size, e1, e2)) {
                 return false;
             }
             samples.star_indices.push_back(star_index);
@@ -2377,10 +2400,6 @@ namespace PSFModel {
             if constexpr (LensingConfig::PsfGroupingType == 4) {
                 samples.snr.push_back(state.getStarPara(chip_index, star_index, 3));
             }
-            samples.power.insert(
-                samples.power.end(),
-                all_power.begin() + static_cast<std::ptrdiff_t>(offset),
-                all_power.begin() + static_cast<std::ptrdiff_t>(offset + pixel_count));
         }
         return true;
     }
@@ -2453,7 +2472,7 @@ namespace PSFModel {
     //         and initialize final-selection flags independently of PRESS.
     // ==========================================
     static bool buildInitialFitCache(
-        int chip_index,
+        int chip_index, ChipFitSamples& samples,
         const std::vector<std::string>& imageFiles,
         const std::string& dirOutput,
         ExposurePSFState& state) {
@@ -2479,11 +2498,8 @@ namespace PSFModel {
             return false;
         }
 
-        const std::vector<float> all_power = readChipCandidatePower(
-            chip_index, imageFiles, dirOutput, state);
-        ChipFitSamples samples;
         if (!buildChipFitSamples(
-                chip_index, selected_indices, all_power, state, samples)) {
+                chip_index, selected_indices, imageFiles, dirOutput, state, samples)) {
             LinearSolve::reportFailure(
                 "PSFModel::buildInitialFitCache",
                 LinearSolve::SolveStatus::FailedSolver,
@@ -2556,16 +2572,6 @@ namespace PSFModel {
         const std::vector<std::string>& imageFiles,
         const std::string& dirOutput,
         ExposurePSFState& state) {
-        for (int chip_index = 0; chip_index < nchip; ++chip_index) {
-            buildInitialFitCache(
-                chip_index, imageFiles, dirOutput, state);
-        }
-        if constexpr (LensingConfig::PsfGroupingType == 1) {
-            std::cout
-                << "PSF_F77_PRESS decision=SKIP_REJECTION_INITIAL_FITS_ONLY\n";
-            return;
-        }
-
         const LensingRuntimeConfig& lensing =
             RuntimeConfigStore::get().lensing;
         const int ns = LensingConfig::ns;
@@ -2577,21 +2583,9 @@ namespace PSFModel {
         for (int chip_index = 0; chip_index < nchip; ++chip_index) {
             const int ccdnum = UniversalUtils::getChipId(imageFiles[chip_index]);
             ChipPSFState& chip = state.chips[chip_index];
-            if (!chip.fit.valid) continue;
-
-            const std::vector<float> all_power = readChipCandidatePower(
-                chip_index, imageFiles, dirOutput, state);
             ChipFitSamples samples;
-            if (!buildChipFitSamples(
-                    chip_index, chip.fit.star_indices, all_power, state, samples)) {
-                LinearSolve::reportFailure(
-                    "PSFModel::applyPressSelection",
-                    LinearSolve::SolveStatus::FailedSolver,
-                    "ccdnum=" + std::to_string(ccdnum)
-                        + " reason=INVALID_CACHED_SAMPLE action=MARK_CHIP_INVALID");
-                invalidatePressChip(chip_index, state);
-                continue;
-            }
+            if (!buildInitialFitCache(chip_index, samples, imageFiles, dirOutput, state)) continue;
+            if constexpr (LensingConfig::PsfGroupingType == 1) continue;
 
             const std::vector<double>& coefficients = chip.fit.coefficients;
             const std::vector<double>& leverage = chip.fit.leverage;
@@ -2665,6 +2659,10 @@ namespace PSFModel {
                 chip_standardized_scores.begin(), chip_standardized_scores.end());
         }
 
+        if constexpr (LensingConfig::PsfGroupingType == 1) {
+            std::cout << "PSF_F77_PRESS decision=SKIP_REJECTION_INITIAL_FITS_ONLY\n";
+            return;
+        }
         const float press_threshold = estimateUpperTailThreshold(
             exposure_standardized_scores, LensingConfig::psf_press_sigma_cut);
         std::cout << "PSF_PRESS exposure standardized_scores="
@@ -2706,11 +2704,9 @@ namespace PSFModel {
                 continue;
             }
 
-            const std::vector<float> all_power = readChipCandidatePower(
-                chip_index, imageFiles, dirOutput, state);
             ChipFitSamples retained_samples;
             if (!buildChipFitSamples(
-                    chip_index, retained_indices, all_power, state,
+                    chip_index, retained_indices, imageFiles, dirOutput, state,
                     retained_samples)) {
                 LinearSolve::reportFailure(
                     "PSFModel::applyPressSelectionRefit",
@@ -2784,49 +2780,39 @@ namespace PSFModel {
 
     // ==========================================
     // Function: Assemble exposure-wide selected-star Fourier power
-    // Method: Append each actual-size chip cube, retain the original selection
-    //         order, and publish a dense exposure-level cube without padding.
+    // Method: Read selected planes in chip and star order, writing at most one
+    //         batch at a time without materializing the exposure twice.
     // ==========================================
-    void plotStarExpo(int nchip, const std::vector<std::string>& imageFiles, const std::string& dirOutput, ExposurePSFState& state) {
-        int ns = LensingConfig::ns;
-
-        std::vector<int> opt;
-        std::vector<float> star_test;
-
+    void plotStarExpo(int nchip, const std::vector<std::string>& imageFiles,
+                      const std::string& dirOutput, ExposurePSFState& state) {
+        if (nchip <= 0) return;
+        const int ns = LensingConfig::ns;
+        const auto prefix_e = UniversalUtils::getPrefixExpo(imageFiles.front());
+        FitsIO::StampCubeWriter output(
+            dirOutput + "/stamps/fits_StarP/" + prefix_e + "_star_power_expo.fits", ns, ns);
         int ntot = 0;
-        int start = 0;
-
+        std::vector<float> star;
         for (int ichip = 0; ichip < nchip; ++ichip) {
             const int nstar = state.getNStar(ichip);
             if (nstar == 0) continue;
 
-            std::string prefix = UniversalUtils::getPrefix(imageFiles[ichip]);
-            std::string filepath = OutputLayout::chipPath(
+            const auto prefix = UniversalUtils::getPrefix(imageFiles[ichip]);
+            const auto path = OutputLayout::chipPath(
                 dirOutput, "stamps/fits_StarCanP", prefix, "_star_can_power.fits");
-
-            std::vector<float> star;
-            readExpectedStampCube(
-                filepath, ns, ns, nstar, star,
-                "read exposure PSF star-power cube");
-
-            star_test.insert(star_test.end(), star.begin(), star.end());
-            opt.resize(static_cast<std::size_t>(start + nstar), 0);
-
+            FitsIO::StampCubeReader input;
+            FitsIO::StampCubeShape shape;
+            if (!input.open(path, shape) || !shape.matches(ns, ns, nstar)) {
+                MPIFailure::abortWorld("read exposure PSF star-power cube", path);
+            }
             for (int i = 0; i < nstar; ++i) {
                 if (state.getStarPara(ichip, i, 4) <= 0.0) continue;
-                ntot++;
-                opt[start + i] = 1;
+                if (!input.read(i, 1, star)) MPIFailure::abortWorld("read PSF power stamp", path);
+                output.append(star);
+                ++ntot;
             }
-            start += nstar;
+            if (!input.close()) MPIFailure::abortWorld("close PSF power cube", path);
         }
-
-        std::string prefix_e = UniversalUtils::getPrefixExpo(imageFiles[0]);
-        std::string out_filename = dirOutput + "/stamps/fits_StarP/" + prefix_e + "_star_power_expo.fits";
-
-        if (ntot > 0) {
-            FitsIO::writeSelectedStampCube(
-                out_filename, ns, ns, star_test, start, opt, 1);
-        }
+        output.finish(ntot);
     }
 
     // ==========================================
@@ -2941,6 +2927,48 @@ namespace PSFModel {
     }
 
     // ==========================================
+    // Function: Collect final star coordinates and shapes for either PSF model
+    // Method: Follow the finite sample indices committed by the initial fit or
+    //         the accepted PRESS refit. Both versions have already checked
+    //         each coordinate, shape and power pixel in buildChipFitSamples.
+    // ==========================================
+    static void finalFitMetadata(int chip, const ExposurePSFState& state,
+                                 std::vector<std::array<double, 2>>& positions,
+                                 std::vector<std::array<double, 3>>& shapes) {
+        const auto& indices = state.chips[chip].fit.star_indices;
+        positions.reserve(indices.size());
+        shapes.reserve(indices.size());
+        for (int i : indices) {
+            positions.push_back({state.getStarPara(chip, i, 1), state.getStarPara(chip, i, 2)});
+            shapes.push_back({state.getStarPara(chip, i, 7), state.getStarPara(chip, i, 8),
+                              state.getStarPara(chip, i, 9)});
+        }
+    }
+
+    // ==========================================
+    // Function: Persist the polynomial layer and its quality calibration
+    // Method: Calibrate the squared distance to the constant model on the
+    //         same selected stars, before either hybrid or PCA corrections.
+    // ==========================================
+    static void writePolynomialFit(MainIO::OutputFile& output,
+                                   const std::vector<float>& distances,
+                                   const std::vector<double>& coefficients) {
+        constexpr int ns = LensingConfig::ns;
+        constexpr int npl = LensingConfig::npl;
+        float mean = 0.0f, deviation = 0.0f;
+        ExStar::getArrayAveStd(distances, mean, deviation);
+        output << distances.size() << " 1 " << mean << " " << deviation << "\n";
+        for (int i = 0; i < ns; ++i) {
+            for (int j = 0; j < ns; ++j) {
+                for (int u = 0; u <= npl; ++u) {
+                    output << coefficients[(j * ns + i) * (npl + 1) + u]
+                           << (u == npl ? '\n' : ' ');
+                }
+            }
+        }
+    }
+
+    // ==========================================
     // Function: Fit and serialize local PSF models
     // Method: Keep dense slots for state access, physical CCDNUM for persistent
     //         rows, and ordinary full-fit diagnostics/residuals for every fitted star.
@@ -2960,28 +2988,15 @@ namespace PSFModel {
         if (lensing.psf_ms == 1) {
             std::string rescale_filename = dirOutput + "/stamps/dat_Rescale/" + prefix_e + "_factor.dat";
             std::ifstream rescale_file(rescale_filename);
-            if (rescale_file.is_open()) {
-                rescale_file >> res_factor;
-                rescale_file.close();
-            } else {
+            if (!(rescale_file >> res_factor) || !std::isfinite(res_factor) || res_factor < 0.0f) {
                 MPIFailure::abortWorld("read PSF rescale factor",
                                        rescale_filename);
             }
         }
 
         for (int k = 0; k < nchip; ++k) {
-            int nums = 0;
             const std::string prefix = UniversalUtils::getPrefix(imageFiles[k]);
             const int ccdnum = UniversalUtils::getChipId(imageFiles[k]);
-
-            std::vector<float> star;
-            if (state.getNStar(k) > 0) {
-                std::string filepath = OutputLayout::chipPath(
-                    dirOutput, "stamps/fits_StarCanP", prefix, "_star_can_power.fits");
-                readExpectedStampCube(
-                    filepath, ns, ns, state.getNStar(k), star,
-                    "read local-fit PSF star-power cube");
-            }
 
             std::string coe_filename = OutputLayout::chipPath(
                 dirOutput, "stamps/dat_PsfFit", prefix, "_PSF_coe_local.dat");
@@ -2990,29 +3005,9 @@ namespace PSFModel {
 
             std::vector<std::array<double, 2>> posi;
             std::vector<std::array<double, 3>> sshape;
-            std::vector<float> star_local;
-            int removed_non_finite = 0;
-
-            const Internal::ChipPSFFitState& cached_fit = state.chips[k].fit;
-            for (int i : cached_fit.star_indices) {
-                double px = state.getStarPara(k, i, 1);
-                double py = state.getStarPara(k, i, 2);
-                double shape_size = state.getStarPara(k, i, 7);
-                double shape_e1 = state.getStarPara(k, i, 8);
-                double shape_e2 = state.getStarPara(k, i, 9);
-                std::size_t star_offset = static_cast<std::size_t>(i) * ns * ns;
-                if (!isFinitePSFStar(star, star_offset, ns * ns, px, py,
-                                     shape_size, shape_e1, shape_e2)) {
-                    removed_non_finite++;
-                    continue;
-                }
-                nums++;
-                posi.push_back({px, py});
-                sshape.push_back({shape_size, shape_e1, shape_e2});
-                for (int idx = 0; idx < ns * ns; ++idx) {
-                    star_local.push_back(star[star_offset + idx]);
-                }
-            }
+            const auto& cached_fit = state.chips[k].fit;
+            finalFitMetadata(k, state, posi, sshape);
+            const int nums = static_cast<int>(posi.size());
             MainIO::OutputFile file20;
             if (lensing.psf_ms == 1) {
                 std::string star_xy_filename = OutputLayout::chipPath(
@@ -3022,41 +3017,47 @@ namespace PSFModel {
                 file20 << std::setprecision(10);
             }
 
-            std::vector<double> PSF_coe_l = cached_fit.coefficients;
+            const auto& PSF_coe_l = cached_fit.coefficients;
             LinearSolve::SolveDiagnostics fit_diagnostics;
             LinearSolve::SolveStatus fit_status = cached_fit.valid
                 ? LinearSolve::SolveStatus::Normal
                 : LinearSolve::SolveStatus::FailedRankDeficient;
 
             if (nums >= LensingConfig::nstar_min_local &&
-                fit_status == LinearSolve::SolveStatus::Normal &&
-                cached_fit.star_indices.size()
-                    == static_cast<std::size_t>(nums)) {
+                fit_status == LinearSolve::SolveStatus::Normal) {
 
                 file90 << ccdnum << " " << nums << " 1\n";
 
                 std::vector<float> poly_cochi2(nums);
-                float poly_ave = 0.0f, poly_std = 0.0f;
 
                 if (lensing.psf_ms == 1) {
                     file20 << nums << " 1\n";
                 }
 
-                std::vector<float> psf_residual(
-                    static_cast<std::size_t>(nums) * ns * ns, 0.0f);
+                FitsIO::StampCubeReader selected;
+                std::unique_ptr<FitsIO::StampCubeWriter> residuals;
+                std::string power_path;
+                if (lensing.psf_ms == 1) {
+                    power_path = OutputLayout::chipPath(
+                        dirOutput, "stamps/fits_StarCanP", prefix, "_star_can_power.fits");
+                    openPowerCube(selected, power_path, state.getNStar(k), "read local-fit PSF powers");
+                    residuals = std::make_unique<FitsIO::StampCubeWriter>(
+                        OutputLayout::chipPath(dirOutput, "stamps/fits_PsfResi", prefix,
+                                               "_psf_p_resi.fits"), ns, ns, nums);
+                }
+                std::vector<float> model, model0, full_fit_residual;
                 for (int i = 0; i < nums; ++i) {
                     double xx = 2.0 * (posi[i][0] / static_cast<double>(lensing.chipnx)) - 1.0;
                     double yy = 2.0 * (posi[i][1] / static_cast<double>(lensing.chipny)) - 1.0;
-                    std::vector<float> model, model0;
                     getPSFModel(ns, npl, PSF_coe_l, xx, yy, model, model0);
                     ExStar::anaChi2Simple(ns, model.data(), model0.data(), poly_cochi2[i]);
 
-                    std::vector<float> full_fit_residual;
-                    if (lensing.psf_ms == 1) {
-                        full_fit_residual.resize(static_cast<std::size_t>(ns) * ns);
+                    if (residuals) {
+                        if (!selected.read(cached_fit.star_indices[i], 1, full_fit_residual)) {
+                            MPIFailure::abortWorld("read fitted PSF power", power_path);
+                        }
                         for (int idx = 0; idx < ns * ns; ++idx) {
-                            const double observed = star_local[
-                                static_cast<std::size_t>(i) * ns * ns + idx];
+                            const double observed = full_fit_residual[idx];
                             full_fit_residual[idx] = static_cast<float>(
                                 observed - static_cast<double>(model[idx]));
                         }
@@ -3090,30 +3091,15 @@ namespace PSFModel {
                         }
 
                         PSF_rescale(full_fit_residual, res_factor);
-                        for (int idx = 0; idx < ns * ns; ++idx) {
-                            psf_residual[static_cast<size_t>(i) * ns * ns + idx] =
-                                full_fit_residual[idx];
-                        }
+                        residuals->append(full_fit_residual);
                     }
                 }
 
-                ExStar::getArrayAveStd(poly_cochi2, poly_ave, poly_std);
-                file10 << nums << " 1 " << poly_ave << " " << poly_std << "\n";
-                for (int i = 0; i < ns; ++i) {
-                    for (int j = 0; j < ns; ++j) {
-                        for (int u = 0; u < npl + 1; ++u) {
-                            file10 << PSF_coe_l[(j * ns + i) * (npl + 1) + u] << (u == npl ? "" : " ");
-                        }
-                        file10 << "\n";
-                    }
-                }
+                writePolynomialFit(file10, poly_cochi2, PSF_coe_l);
 
-                if (lensing.psf_ms == 1) {
-                    std::string resi_fits = OutputLayout::chipPath(
-                        dirOutput, "stamps/fits_PsfResi", prefix,
-                        "_psf_p_resi.fits");
-                    FitsIO::writeStampCube(
-                        resi_fits, ns, ns, nums, psf_residual);
+                if (residuals) {
+                    if (!selected.close()) MPIFailure::abortWorld("close PSF power cube", power_path);
+                    residuals->finish(nums);
                 }
             } else {
                 if (nums < LensingConfig::nstar_min_local) {
@@ -3121,7 +3107,6 @@ namespace PSFModel {
                         "PSFModel::itpNormPSF", LinearSolve::SolveStatus::FailedRankDeficient,
                         "exposure=" + prefix_e + " ccdnum=" + std::to_string(ccdnum) +
                             " valid_samples=" + std::to_string(nums) +
-                            " removed_samples=" + std::to_string(removed_non_finite) +
                             " required=" + std::to_string(LensingConfig::nstar_min_local) +
                             " action=MARK_CHIP_INVALID");
                 } else {
@@ -3129,7 +3114,6 @@ namespace PSFModel {
                         "PSFModel::itpNormPSF", fit_status,
                         "exposure=" + prefix_e + " ccdnum=" + std::to_string(ccdnum) +
                             " " + LinearSolve::diagnosticsContext(fit_diagnostics) +
-                            " removed_samples=" + std::to_string(removed_non_finite) +
                             " action=MARK_CHIP_INVALID");
                 }
                 file10 << nums << " -1 -1 -1\n";
@@ -3172,19 +3156,8 @@ namespace PSFModel {
         file90 << std::setprecision(17);
 
         for (int k = 0; k < nchip; ++k) {
-            int nums = 0;
             const std::string prefix = UniversalUtils::getPrefix(imageFiles[k]);
             const int ccdnum = UniversalUtils::getChipId(imageFiles[k]);
-
-            std::vector<float> star;
-            if (state.getNStar(k) > 0) {
-                std::string filepath = OutputLayout::chipPath(
-                    dirOutput, "stamps/fits_StarCanP", prefix,
-                    "_star_can_power.fits");
-                readExpectedStampCube(
-                    filepath, ns, ns, state.getNStar(k), star,
-                    "read hybrid-fit PSF star-power cube");
-            }
 
             std::string coe_filename = OutputLayout::chipPath(
                 dirOutput, "stamps/dat_PsfFit", prefix, "_PSF_coe_local.dat");
@@ -3193,37 +3166,12 @@ namespace PSFModel {
 
             std::vector<std::array<double, 2>> posi;
             std::vector<std::array<double, 3>> sshape;
-            std::vector<float> star_local;
-            int removed_non_finite = 0;
+            const auto& cached_fit = state.chips[k].fit;
+            finalFitMetadata(k, state, posi, sshape);
+            const int nums = static_cast<int>(posi.size());
+            std::vector<float> psfmap;
 
-            const Internal::ChipPSFFitState& cached_fit = state.chips[k].fit;
-            for (int i : cached_fit.star_indices) {
-                double px = state.getStarPara(k, i, 2 - 1);
-                double py = state.getStarPara(k, i, 3 - 1);
-                double shape_size = state.getStarPara(k, i, 8 - 1);
-                double shape_e1 = state.getStarPara(k, i, 9 - 1);
-                double shape_e2 = state.getStarPara(k, i, 10 - 1);
-                std::size_t star_offset = static_cast<std::size_t>(i) * ns * ns;
-                if (!isFinitePSFStar(star, star_offset, ns * ns, px, py,
-                                     shape_size, shape_e1, shape_e2)) {
-                    removed_non_finite++;
-                    continue;
-                }
-                nums++;
-                posi.push_back({px, py}); // F77 index 2 & 3
-                sshape.push_back({shape_size, shape_e1, shape_e2}); // F77 index 8, 9, 10
-                for (int idx = 0; idx < ns * ns; ++idx) {
-                    star_local.push_back(star[star_offset + idx]);
-                }
-            }
-            std::vector<float> psfmap(
-                checkedElementCount(
-                    {static_cast<std::size_t>(map_width),
-                     static_cast<std::size_t>(map_height)},
-                    "allocate hybrid PSF map"),
-                0.0f);
-
-            std::vector<double> PSF_coe_l = cached_fit.coefficients;
+            const auto& PSF_coe_l = cached_fit.coefficients;
             LinearSolve::SolveDiagnostics fit_diagnostics;
             LinearSolve::SolveStatus fit_status = cached_fit.valid
                 ? LinearSolve::SolveStatus::Normal
@@ -3232,28 +3180,23 @@ namespace PSFModel {
             if (nums >= LensingConfig::nstar_min_local &&
                 fit_status == LinearSolve::SolveStatus::Normal) {
 
-                file10 << nums << " 1\n";
-                for (int i = 0; i < ns; ++i) {
-                    for (int j = 0; j < ns; ++j) {
-                        for (int u = 0; u < npl + 1; ++u) {
-                            file10 << PSF_coe_l[(j * ns + i) * (npl + 1) + u] << (u == npl ? "" : " ");
-                        }
-                        file10 << "\n";
-                    }
-                }
-
+                std::vector<float> poly_cochi2(nums);
+                std::vector<float> model, model0;
                 // Residual computation
-                std::vector<float> star_residual = star_local;
+                std::vector<float> star_residual;
+                readSelectedPower(k, cached_fit.star_indices, imageFiles, dirOutput, state,
+                                  star_residual);
                 for (int i = 0; i < nums; ++i) {
                     double xx = posi[i][0];
                     double yy = posi[i][1];
-                    std::vector<float> model, model0;
                     getPSFModel(ns, npl, PSF_coe_l, xx, yy, model, model0);
+                    ExStar::anaChi2Simple(ns, model.data(), model0.data(), poly_cochi2[i]);
                     for (int idx = 0; idx < ns * ns; ++idx) {
                         star_residual[static_cast<size_t>(i) * ns * ns + idx] -= model[idx];
                     }
                 }
 
+                writePolynomialFit(file10, poly_cochi2, PSF_coe_l);
                 genPSFFits(psfmap, nums, star_residual, posi);
 
                 const int ixt = (map_width - ns - 1) / step_psf + 1;
@@ -3265,7 +3208,6 @@ namespace PSFModel {
                     for (int iy = 1; iy <= iyt; ++iy) {
                         int ys = (iy - 1) * step_psf;
                         double yy = (iy - 0.5) * step_psf;
-                        std::vector<float> model, model0;
                         getPSFModel(ns, npl, PSF_coe_l, xx, yy, model, model0);
                         for (int v = 0; v < ns; ++v) {
                             for (int u = 0; u < ns; ++u) {
@@ -3284,7 +3226,6 @@ namespace PSFModel {
                 for (int i = 0; i < nums; ++i) {
                     float px = static_cast<float>(posi[i][0]);
                     float py = static_cast<float>(posi[i][1]);
-                    std::vector<float> model;
                     double dmax = 0.0;
                     getPSFModelVeryLocal(
                         psfmap, px, py, model, dmax, map_width);
@@ -3307,7 +3248,6 @@ namespace PSFModel {
                         "PSFModel::interpolatePSF", LinearSolve::SolveStatus::FailedRankDeficient,
                         "exposure=" + prefix_e + " ccdnum=" + std::to_string(ccdnum) +
                             " valid_samples=" + std::to_string(nums) +
-                            " removed_samples=" + std::to_string(removed_non_finite) +
                             " required=" + std::to_string(LensingConfig::nstar_min_local) +
                             " action=MARK_CHIP_INVALID");
                 } else {
@@ -3315,7 +3255,6 @@ namespace PSFModel {
                         "PSFModel::interpolatePSF", fit_status,
                         "exposure=" + prefix_e + " ccdnum=" + std::to_string(ccdnum) +
                             " " + LinearSolve::diagnosticsContext(fit_diagnostics) +
-                            " removed_samples=" + std::to_string(removed_non_finite) +
                             " action=MARK_CHIP_INVALID");
                 }
                 const int failure_width = std::min(map_width, 3 * step_psf);
@@ -3335,7 +3274,7 @@ namespace PSFModel {
                 FitsIO::writeImage(
                     out_fits, failure_width, failure_height, psfmap);
 
-                file10 << nums << " -1\n";
+                file10 << nums << " -1 -1 -1\n";
                 file90 << ccdnum << " " << nums << " -1\n";
             }
             file10.close();
@@ -3519,8 +3458,9 @@ namespace PSFModel {
     //         per-pixel coefficient summation and NaN sentinel behavior.
     // ==========================================
     void getPSFModel(int ns, int npp, const std::vector<double>& PSF_coe, double xx, double yy, std::vector<float>& modelp, std::vector<float>& model0) {
-        modelp.assign(static_cast<size_t>(ns) * ns, 0.0f);
-        model0.assign(static_cast<size_t>(ns) * ns, 0.0f);
+        const std::size_t pixels = static_cast<std::size_t>(ns) * ns;
+        modelp.resize(pixels);
+        model0.resize(pixels);
         thread_local std::vector<double> basis;
         basis.resize(npp);
         for (int k = 0; k < npp; ++k) {
@@ -3528,19 +3468,32 @@ namespace PSFModel {
         }
         const double constant_basis = npp > 0
             ? basis[0] : UniversalUtils::fitFunc2(xx, yy, 0);
+        const auto evaluate = [&](std::size_t pixel, int terms) {
+            const auto* coefficients = PSF_coe.data() + pixel * (terms + 1);
+            double value = 0.0;
+            for (int k = 0; k < terms; ++k) value += basis[k] * coefficients[k];
+            double constant = 0.0;
+            constant += constant_basis * coefficients[terms];
+            model0[pixel] = static_cast<float>(constant);
+            modelp[pixel] = static_cast<float>(value);
+            return std::isnan(modelp[pixel]);
+        };
+        if (npp == LensingConfig::npl) {
+            // Contiguous reads and a compile-time term count for the hot path.
+            bool invalid = false;
+            for (std::size_t pixel = 0; pixel < pixels; ++pixel) {
+                invalid |= evaluate(pixel, LensingConfig::npl);
+            }
+            if (!invalid) return;
+        }
+        // Replay a malformed fit in column order to keep its first NaN and
+        // zero-filled tail. This is also the general polynomial evaluator.
+        std::fill(modelp.begin(), modelp.end(), 0.0f);
+        std::fill(model0.begin(), model0.end(), 0.0f);
         for (int i = 0; i < ns; ++i) {
             for (int j = 0; j < ns; ++j) {
-                const size_t pixel = static_cast<size_t>(j) * ns + i;
-                const size_t coefficient_offset = pixel * (npp + 1);
-                double value = 0.0;
-                for (int k = 0; k < npp; ++k) {
-                    value += basis[k] * PSF_coe[coefficient_offset + k];
-                }
-                double constant_value = 0.0;
-                constant_value += constant_basis * PSF_coe[coefficient_offset + npp];
-                model0[pixel] = static_cast<float>(constant_value);
-                modelp[pixel] = static_cast<float>(value);
-                if (std::isnan(modelp[pixel])) {
+                const std::size_t pixel = static_cast<std::size_t>(j) * ns + i;
+                if (evaluate(pixel, npp)) {
                     modelp[0] = modelp[pixel];
                     return;
                 }
@@ -3604,11 +3557,11 @@ namespace PSFModel {
         int ns = LensingConfig::ns;
         int step_psf = LensingConfig::step_psf;
 
-        if (map_width <= ns || map_height < ns ||
-            map_width < step_psf || map_height < step_psf) {
+        if (step_psf < ns + 2 || map_width < step_psf || map_height < step_psf
+            || LensingConfig::n_neighbor < 1 || LensingConfig::n_neighbor > LensingConfig::nstar_min_local) {
             MPIFailure::abortWorld(
                 "build hybrid PSF map",
-                "configured geometry cannot contain the PSF grid");
+                "check map size, step_psf >= ns + 2 and 1 <= n_neighbor <= nstar_min_local");
         }
         psfmap.assign(
             checkedElementCount(

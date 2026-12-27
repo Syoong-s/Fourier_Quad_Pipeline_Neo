@@ -1,10 +1,10 @@
 #include "process_main/ExternalCatalogReader.hpp"
+#include "general/NumericRow.hpp"
 
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <cstdlib>
-#include <sstream>
 #include <string>
 
 namespace ExternalCatalogReader {
@@ -28,16 +28,19 @@ ReaderState state;
 
 // ==========================================
 // Function: Convert one selected catalog token to a finite double
-// Method: Use strtod with full-token and range validation so malformed values are rejected.
+// Method: Consume decimals directly from the source string. Retain strtod
+//         for leading plus signs, hexadecimal input and range diagnostics.
 // ==========================================
-bool parseFiniteDouble(const std::string& token, double& value) {
+bool parseFiniteDouble(const char*& cursor, const char* end, double& value) {
+    if (NumericRow::consumeDecimal(cursor, end, value)) return true;
     errno = 0;
-    char* end = nullptr;
-    const double parsed = std::strtod(token.c_str(), &end);
-    if (end != token.c_str() + token.size() || errno == ERANGE
-        || !std::isfinite(parsed)) {
+    char* next = nullptr;
+    const double parsed = std::strtod(cursor, &next);
+    if (next == cursor || (next != end && !NumericRow::space(*next))
+        || errno == ERANGE || !std::isfinite(parsed)) {
         return false;
     }
+    cursor = next;
     value = parsed;
     return true;
 }
@@ -84,24 +87,20 @@ bool parseRecord(const std::string& line, Record& record) {
         return false;
     }
 
-    std::istringstream input(line);
+    const char* cursor = line.c_str();
+    const char* const end = cursor + line.size();
     Record parsed;
     for (std::size_t column = 1; column <= final_column; ++column) {
-        std::string token;
-        if (!(input >> token)) {
-            return false;
-        }
-        if (column == state.active_columns.ra_column_one_based
-            && !parseFiniteDouble(token, parsed.ra)) {
-            return false;
-        }
-        if (column == state.active_columns.dec_column_one_based
-            && !parseFiniteDouble(token, parsed.dec)) {
-            return false;
-        }
-        if (column == state.active_columns.zp_column_one_based
-            && !parseFiniteDouble(token, parsed.zp)) {
-            return false;
+        while (cursor != end && NumericRow::space(*cursor)) ++cursor;
+        if (cursor == end) return false;
+        if (column == state.active_columns.ra_column_one_based) {
+            if (!parseFiniteDouble(cursor, end, parsed.ra)) return false;
+        } else if (column == state.active_columns.dec_column_one_based) {
+            if (!parseFiniteDouble(cursor, end, parsed.dec)) return false;
+        } else if (column == state.active_columns.zp_column_one_based) {
+            if (!parseFiniteDouble(cursor, end, parsed.zp)) return false;
+        } else {
+            while (cursor != end && !NumericRow::space(*cursor)) ++cursor;
         }
     }
     record = parsed;

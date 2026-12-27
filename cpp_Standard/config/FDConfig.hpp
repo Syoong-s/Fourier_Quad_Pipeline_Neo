@@ -38,7 +38,7 @@ inline constexpr bool FD_USE_SWSE_DATA =    // Mode 3: star cut uses SWSE data m
 inline constexpr bool FD_PER_EXPOSURE_STAR_BAR = false;  // Fit one star bar per exposure when true.
 
 // ==================== Dimensions ====================
-inline constexpr int nmax_per_core = 20000000;  // Maximum sources reserved per MPI rank.
+inline constexpr int nmax_per_core = 20000000;  // Maximum accepted sources per MPI rank. Storage grows on demand.
 inline constexpr int fd_num = 21;          // spatial bins by field distortion
 inline constexpr int PDF_BINS = 4;         // equal-probability inner bins
 inline constexpr float gf_lim = 0.0015;      // spatial bin range ±gf_lim
@@ -54,7 +54,7 @@ inline constexpr int Km_iter = 100;        // k-means iterations
 inline constexpr float snrfcut = 4.0;  // Minimum Fourier signal-to-noise ratio.
 inline constexpr float snrlow = 0.0;  // Optional lower source-SNR bound; zero disables it.
 inline constexpr float snrhigh = 0.0;  // Optional upper source-SNR bound; zero disables it.
-inline constexpr float starcut = 20.0;  // Point-source size cut.
+inline constexpr float starcut = 20.0;  // Minimum number of fitted PSF stars in a shear row.
 inline constexpr float chi2_thresh = 0.01;  // Maximum exposure chi-square.
 inline constexpr float flagcut = 0.0;  // Maximum accepted source quality flag.
 inline constexpr float imaxcut = 64.0;  // Maximum source peak x coordinate.
@@ -95,6 +95,15 @@ inline constexpr int n_bad_ccds = 0;  // Number of excluded CCDs.
 
 // ==================== Chip-edge masking ====================
 inline constexpr int chip_mask_edge = 50;  // Mask this many pixels from every CCD edge.
+
+static_assert(nmax_per_core > 0 && fd_num > 0 && MAX_DUP > 0,
+              "FD needs positive source, spatial-bin and duplicate capacities");
+static_assert(NMAX >= 3 && (!FD_USE_PDF_STATIS || (PDF_BINS >= 2 && PDF_BINS <= NMAX)),
+              "FD PDF bins must fit the trial grid and leave an overflow bin");
+static_assert(!FD_USE_JACKKNIFE || (N_jack > 0 && nmax_total > 0),
+              "FD jackknife requires a positive region count and sample cap");
+static_assert(n_bad_ccds >= 0 && n_bad_ccds <= int(sizeof(bad_ccds) / sizeof(bad_ccds[0])),
+              "n_bad_ccds exceeds the configured detector list");
 
 }  // namespace FDConfig
 

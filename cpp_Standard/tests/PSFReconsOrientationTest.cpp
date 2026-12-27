@@ -1,6 +1,7 @@
 #include "process_main/PCAImageLayout.hpp"
 
 #include <cmath>
+#include <cstring>
 #include <cstdlib>
 #include <iostream>
 #include <string>
@@ -125,6 +126,39 @@ void testNumericalEquivalenceToLegacyPermutation() {
             "synthetic reconstruction must remain orientation-sensitive");
 }
 
+// ==========================================
+// Function: Check batched PCA moments against the original full-matrix loops
+// Method: Exercise asymmetric tile tails and a partial second sample block.
+//         Compare every bit, including the signs of zero and off-diagonals.
+// ==========================================
+void testCovarianceOrder() {
+    for (const int m : {1, 7, 63, 64, 65, 129}) {
+        std::vector<double> sum(m), products(m * m);
+        auto expectedSum = sum;
+        auto expected = products;
+        for (int n : {77, 9, 1}) {
+            std::vector<double> block(n * m);
+            for (int i = 0; i < n * m; ++i) {
+                block[i] = static_cast<float>(std::ldexp(std::sin(0.31 * i + n), i % 41 - 20));
+                if (i % 33 == 0) block[i] = -0.0;
+            }
+            PCAImageLayout::accumulateBlock(n, m, block.data(), sum.data(), products.data());
+            for (int j = 0; j < m; ++j) {
+                for (int i = 0; i < n; ++i) expectedSum[j] += block[i * m + j];
+                for (int k = 0; k < m; ++k) {
+                    double value = 0.0;
+                    for (int i = 0; i < n; ++i) value += block[i * m + j] * block[i * m + k];
+                    expected[j * m + k] += value;
+                }
+            }
+            require(std::memcmp(sum.data(), expectedSum.data(), m * sizeof(double)) == 0,
+                    "PCA first-moment summation order");
+            require(std::memcmp(products.data(), expected.data(), m * m * sizeof(double)) == 0,
+                    "PCA covariance summation order");
+        }
+    }
+}
+
 }  // namespace
 
 // ==========================================
@@ -133,6 +167,7 @@ void testNumericalEquivalenceToLegacyPermutation() {
 // ==========================================
 int main() {
     testPcaInputFeatureOrder();
+    testCovarianceOrder();
     testNumericalEquivalenceToLegacyPermutation();
     std::cout << "PSFRecons orientation tests passed\n";
     return EXIT_SUCCESS;

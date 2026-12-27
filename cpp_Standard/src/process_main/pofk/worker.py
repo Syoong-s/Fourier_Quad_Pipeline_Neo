@@ -1,4 +1,4 @@
-"""Measure one CCD from its Stage 3 photometry stamps and Stage 5 real-space PSF."""
+"""Measure CCDs in order from Stage 3 photometry stamps and Stage 5 real-space PSFs."""
 import argparse
 from pathlib import Path
 import os
@@ -95,15 +95,25 @@ def compress(stamps, source_info, psf, output, mask_radius=1):
             np.savetxt(handle, packets, fmt=["%d"] + ["%.17g"] * 28)
 
 
-# Resolve the three explicit CCD input products supplied by the MPI driver.
+# ==========================================
+# Function: Measure a batch of independent CCD products.
+# Method: Reuse imports only. Each call opens and closes its own FITS files.
+# ==========================================
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("stamps", "source-info", "psf", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--mask-radius", type=int, choices=(1, 2), default=1,
                         help="iterative mask neighborhood radius: 1=3x3, 2=5x5 (default: 1)")
+    parser.add_argument("--next-chip", nargs=4, type=Path, action="append", default=[],
+                        metavar=("STAMPS", "SOURCE_INFO", "PSF", "OUTPUT"),
+                        help="another CCD with the same mask radius")
     args = parser.parse_args()
-    compress(args.stamps, args.source_info, args.psf, args.output, args.mask_radius)
+    for chip in [(args.stamps, args.source_info, args.psf, args.output), *args.next_chip]:
+        try:
+            compress(*chip, args.mask_radius)
+        except Exception as exc:
+            raise RuntimeError(f"POFK measurement failed for {chip[0]}") from exc
 
 
 if __name__ == "__main__":

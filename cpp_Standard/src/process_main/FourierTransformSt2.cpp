@@ -3,11 +3,14 @@
 #include "process_main/MPIFailure.hpp"
 #include "process_main/OutputFile.hpp"
 #include "general/OutputLayout.hpp"
+#include "general/NumericRow.hpp"
+#include <array>
+#include <limits>
 #include "LensingConfig.hpp"
 #include "RuntimeConfig.hpp"
 #include "process_main/UniversalUtils.hpp"
 #include "process_main/Universalblock.hpp"
-#include "process_main/FitsIO.hpp"
+#include "process_main/PowerCube.hpp"
 #include "process_main/ImageProcessing.hpp"
 #include <iostream>
 #include <vector>
@@ -51,7 +54,7 @@ static void chipProcessFourierTSt2(
     int nsource = 0;
     std::string info_filename = OutputLayout::chipPath(
         dirOutput, "stamps/dat_SrcInfo", raw_prefix, "_source_info.dat");
-    std::vector<std::vector<float>> source_para;
+    std::vector<std::array<float, LensingConfig::src_npara>> source_para;
     std::vector<bool> bad_source_para;
 
     std::ifstream fin(info_filename);
@@ -67,37 +70,40 @@ static void chipProcessFourierTSt2(
     }
 
     std::string line;
-    int iflag_col = LensingConfig::iflag + 1; // 10 columns
+    constexpr int columns = LensingConfig::iflag + 1;
+    std::vector<float> values;
     while (std::getline(fin, line)) {
         if (line.empty()) continue;
-        std::stringstream ss(line);
-        std::vector<float> row(LensingConfig::src_npara, 0.0f);
+        auto& row = source_para.emplace_back();
         bool bad_source = false;
-        for (int i = 0; i < iflag_col; ++i) {
+        if (NumericRow::tryDecimal(line, columns, values)) {
+            std::copy(values.begin(), values.end(), row.begin());
+        } else {
+            // Replay accepts the two additional Stage 6 fields and preserves
+            // the established handling of non-finite source metadata.
+            std::istringstream fallback(line);
             std::string token;
-            if (!(ss >> token)) {
-                MPIFailure::abortWorld(
-                    "parse Stage-3 source-info row", info_filename);
+            for (int i = 0; i < columns; ++i) {
+                if (!(fallback >> token)) {
+                    MPIFailure::abortWorld("parse Stage-3 source-info row", info_filename);
+                }
+                char* end = nullptr;
+                row[i] = std::strtof(token.c_str(), &end);
+                if (end != token.c_str() + token.size()) {
+                    MPIFailure::abortWorld("parse Stage-3 source-info token", info_filename);
+                }
+                bad_source = bad_source || !std::isfinite(row[i]);
             }
-
-            char* token_end = nullptr;
-            const float value = std::strtof(token.c_str(), &token_end);
-            if (token_end != token.c_str() + token.size()) {
-                MPIFailure::abortWorld(
-                    "parse Stage-3 source-info token", info_filename);
-            }
-            row[i] = value;
-            bad_source = bad_source || !std::isfinite(value);
+            if (bad_source) row.fill(-99999.0f);
         }
-        if (bad_source) {
-            std::fill(row.begin(), row.end(), -99999.0f);
-        }
-        source_para.push_back(std::move(row));
         bad_source_para.push_back(bad_source);
+    }
+    if (fin.bad() || source_para.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        MPIFailure::abortWorld("read Stage 3 source table", info_filename);
     }
     fin.close();
 
-    nsource = source_para.size();
+    nsource = static_cast<int>(source_para.size());
     if (nsource == 0) {
         // Write header and return
         MainIO::OutputFile fout(info_filename);
@@ -106,89 +112,26 @@ static void chipProcessFourierTSt2(
         return;
     }
 
-    std::vector<float> source_coll;
-    std::string source_fits = OutputLayout::chipPath(
-        dirOutput, "stamps/fits_Src", raw_prefix, "_source.fits");
-    FitsIO::StampCubeShape sourceShape;
-    if (!FitsIO::readStampCube(source_fits, sourceShape, source_coll)
-        || !sourceShape.matches(ns, ns, nsource)) {
-        MPIFailure::abortWorld(
-            "read source cube with expected shape " + std::to_string(ns) + "x"
-                + std::to_string(ns) + "x" + std::to_string(nsource),
-            source_fits);
-    }
-
-    std::vector<float> noise_coll;
-    std::string noise_fits = OutputLayout::chipPath(
-        dirOutput, "stamps/fits_Noise", raw_prefix, "_noise.fits");
-    FitsIO::StampCubeShape noiseShape;
-    if (!FitsIO::readStampCube(noise_fits, noiseShape, noise_coll)
-        || !noiseShape.matches(ns, ns, nsource)) {
-        MPIFailure::abortWorld(
-            "read noise cube with expected shape " + std::to_string(ns) + "x"
-                + std::to_string(ns) + "x" + std::to_string(nsource),
-            noise_fits);
-    }
-
-    const std::size_t stamp_size =
-        static_cast<std::size_t>(ns) * static_cast<std::size_t>(ns);
-    std::vector<float> power_coll(
-        static_cast<std::size_t>(nsource) * stamp_size, 0.0f);
-    std::vector<float> source_power_batch;
-    std::vector<float> noise_power_batch;
-    std::vector<double> center_power_batch;
-    std::vector<float> source_p(stamp_size);
-    std::vector<float> raw_source_p(stamp_size);
-    std::vector<float> noise_p(stamp_size);
-
-    for (std::size_t first = 0; first < static_cast<std::size_t>(nsource);
-         first += ImageProcessing::power_fft_batch_size) {
-        const int count = static_cast<int>(std::min(
-            static_cast<std::size_t>(ImageProcessing::power_fft_batch_size),
-            static_cast<std::size_t>(nsource) - first));
-        ImageProcessing::getPowerBatch(
-            ns, ns, source_coll, first, count, source_power_batch, &center_power_batch);
-        const float* prepared_noise = noise_coll.data() + first * stamp_size;
-        if constexpr (LensingConfig::NstampType != 3) {
-            ImageProcessing::getPowerBatch(
-                ns, ns, noise_coll, first, count, noise_power_batch);
-            prepared_noise = noise_power_batch.data();
-        }
-
-        for (int local = 0; local < count; ++local) {
-            const int i = static_cast<int>(first) + local;
-            if (bad_source_para[i]) continue;
-            const std::size_t batch_offset = static_cast<std::size_t>(local) * stamp_size;
-            const std::size_t output_offset = (first + local) * stamp_size;
-            std::copy_n(source_power_batch.data() + batch_offset,
-                        stamp_size, raw_source_p.data());
+    PowerCube::transform<PowerCube::Kind::Sources>(
+        OutputLayout::chipPath(dirOutput, "stamps/fits_Src", raw_prefix, "_source.fits"),
+        OutputLayout::chipPath(dirOutput, "stamps/fits_Noise", raw_prefix, "_noise.fits"),
+        OutputLayout::chipPath(dirOutput, "stamps/fits_SrcP", raw_prefix, "_source_p.fits"),
+        ns, nsource, lensing.gal_smooth, smoothing_weights,
+        [&](int i, const std::vector<float>& raw, double dc) {
+            if (bad_source_para[i]) return false;
             const float center = ImageProcessing::logSmoothedPowerCenter(
-                ns, ns, raw_source_p, &smoothing_weights);
-            const float pc = static_cast<float>(center_power_batch[local]);
+                ns, ns, raw, &smoothing_weights);
+            const float pc = static_cast<float>(dc);
             source_para[i][10] = std::sqrt(std::max(pc, center));
             source_para[i][11] = source_para[i][10] / source_para[i][3] * ns;
             for (int j = 0; j <= LensingConfig::iSNR_F; ++j) {
                 if (!std::isfinite(source_para[i][j])) {
                     std::fill(source_para[i].begin(), source_para[i].end(), -99999.0f);
-                    bad_source_para[i] = true;
-                    break;
+                    return false;
                 }
             }
-            if (bad_source_para[i]) continue;
-
-            std::copy_n(prepared_noise + batch_offset, stamp_size, noise_p.data());
-            if (!std::all_of(noise_p.begin(), noise_p.end(),
-                             [](float value) { return std::isfinite(value); })) {
-                MPIFailure::abortWorld("prepare source noise power", noise_fits);
-            }
-            if (!ImageProcessing::correctPower(
-                    ns, raw_source_p, noise_p, lensing.gal_smooth,
-                    source_p, &smoothing_weights)) {
-                MPIFailure::abortWorld("build corrected source power", noise_fits);
-            }
-            std::copy_n(source_p.data(), stamp_size, power_coll.data() + output_offset);
-        }
-    }
+            return true;
+        });
 
     MainIO::OutputFile fout(info_filename);
     fout << "ig xp yp sigma peak imax jmax half_light_flux half_light_area flag flux2 SNR_F\n";
@@ -199,13 +142,6 @@ static void chipProcessFourierTSt2(
         fout << "\n";
     }
     fout.close();
-
-    std::string power_fits = OutputLayout::chipPath(
-        dirOutput, "stamps/fits_SrcP", raw_prefix, "_source_p.fits");
-    if (!FitsIO::writeStampCube(power_fits, ns, ns, nsource, power_coll)) {
-        MainIO::failOutput("write FFT2 source power FITS", power_fits,
-                           "FitsIO::writeStampCube returned false");
-    }
 }
 
 // ==========================================

@@ -6,6 +6,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <limits>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -163,6 +166,66 @@ void testSelectedPlanes() {
     }
 }
 
+// ==========================================
+// Function: Check growth, short final batches, random access and publication
+// Method: Compare every byte of a three-batch cube with its fixed-depth
+//         counterpart. Abandon a partial replacement and try invalid offsets.
+// ==========================================
+void testStreaming() {
+    constexpr int nx = 13, ny = 7, count = 139, plane = nx * ny;
+    const auto expected = makeCube(nx, ny, count);
+    TemporaryFitsFile whole("cube_whole"), streamed("cube_streamed");
+    require(FitsIO::writeStampCube(whole.path(), nx, ny, count, expected), "fixed cube");
+    const auto bytes = [](const std::string& path) {
+        std::ifstream file(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(file), {});
+    };
+    const auto reference = bytes(whole.path());
+    require(!reference.empty(), "empty reference cube");
+    FitsIO::StampCubeWriter output(streamed.path(), nx, ny);
+    std::vector<float> image(plane);
+    for (int i = 0; i < count; ++i) {
+        std::copy_n(expected.data() + i * plane, plane, image.data());
+        output.append(image);
+    }
+    require(!std::filesystem::exists(streamed.path()), "premature publication");
+    output.finish(count);
+    require(reference == bytes(streamed.path()), "FITS bytes changed on growth");
+    {
+        FitsIO::StampCubeWriter partial(streamed.path(), nx, ny, count);
+        partial.append(image);
+    }
+    require(reference == bytes(streamed.path()), "abandoned writer replaced a published cube");
+    FitsIO::StampCubeShape shape;
+    FitsIO::StampCubeReader input;
+    require(input.open(streamed.path(), shape) && shape.matches(nx, ny, count), "stream shape");
+    for (int first : {129, 0, 60, 100}) {
+        require(input.read(first, 10, image), "read partial cube");
+        require(image.size() == plane * 10
+                && std::equal(image.begin(), image.end(), expected.begin() + first * plane),
+                "range or plane ordering changed");
+    }
+    const std::vector<int> subset{count-1, 4, 5, 6, 0, 1, 64, 65};
+    require(input.readSelected(subset, image) && image.size() == subset.size() * plane,
+            "gather selected stamp ranges");
+    for (std::size_t i = 0; i < subset.size(); ++i) {
+        require(std::equal(image.data() + i * plane, image.data() + (i + 1) * plane,
+                           expected.data() + subset[i] * plane), "selection changed stamp order");
+    }
+    require(!input.readSelected({3, -1}, image) && image.empty(), "negative selection index");
+    require(!input.readSelected({4, count}, image) && image.empty(), "selection past EOF");
+    require(input.readSelected({}, image) && image.empty(), "empty selection");
+    require(!input.read(count - 1, 2, image) && image.empty(), "read past EOF");
+    require(!input.read(0, -1, image) && !input.read(0, 0, image), "empty range");
+    require(!input.read(std::numeric_limits<std::size_t>::max(), 1, image), "overflowing offset");
+    require(input.close() && !input.read(0, 1, image), "read after close");
+
+    TemporaryFitsFile empty("empty_selection");
+    FitsIO::StampCubeWriter noSelection(empty.path(), nx, ny);
+    noSelection.finish(0);
+    require(!std::filesystem::exists(empty.path()), "published empty selection");
+}
+
 }  // namespace
 
 // ==========================================
@@ -173,6 +236,7 @@ void testSelectedPlanes() {
 int main() {
     testNonSquareRoundTrip();
     testSelectedPlanes();
+    testStreaming();
     std::cout << "StampCubeIO tests passed\n";
     return EXIT_SUCCESS;
 }

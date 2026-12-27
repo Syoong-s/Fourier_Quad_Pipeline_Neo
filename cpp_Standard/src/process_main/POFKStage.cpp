@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -43,7 +44,11 @@ constexpr int fatalFlags = invalidSource | unavailableCalibration | measurementF
 // ==========================================
 class ChipScratch {
 public:
-    explicit ChipScratch(const fs::path& output) {
+    // ==========================================
+    // Function: Isolate each detector in a batch
+    // Method: Create a unique scratch directory next to its destination catalogue.
+    // ==========================================
+    explicit ChipScratch(const fs::path& output) : catalogue(output) {
         auto pattern = (output.parent_path() / ("." + output.filename().string() + ".XXXXXX")).string();
         if (!mkdtemp(pattern.data())) throw std::runtime_error("create POFK scratch: " + std::string(std::strerror(errno)));
         directory = pattern;
@@ -55,6 +60,7 @@ public:
     ChipScratch(const ChipScratch&) = delete;
     ChipScratch& operator=(const ChipScratch&) = delete;
     fs::path directory;
+    const fs::path catalogue;
 };
 
 // ==========================================
@@ -168,30 +174,46 @@ void writeCatalogue(const fs::path& packets, const fs::path& temporary, const fs
 }
 
 // ==========================================
-// Function: Measure one detector using its matching pipeline products.
-// Method: Use the chip-list entry only for its name and product root.
+// Function: Measure a bounded set of detectors with one interpreter startup
+// Method: Keep per-chip scratch files and catalog publication independent.
+//         External worker overrides retain the original single-chip interface.
 // ==========================================
-void measureChip(const std::string& chipName, const std::string& root) {
-    const std::string prefix = UniversalUtils::getPrefix(chipName);
-    const auto path = [&](const char* product, const char* suffix) {
-        return OutputLayout::chipPath(root, product, prefix, suffix);
-    };
-    const fs::path output = path(OutputLayout::PHOTOMETRY_CATALOGUE_DIRECTORY, "_photometry.cat");
-    ChipScratch scratch(output);
-    const auto packets = scratch.directory / "measurements";
-    const char* override_path = std::getenv("FQ_POFK_WORKER");
-    const auto worker = override_path && *override_path ? fs::path(override_path)
-        : fs::read_symlink("/proc/self/exe").parent_path() / "src/process_main/pofk/worker.py";
+void measureChips(const std::vector<std::string>& images, const std::string& root) {
+    if (images.empty()) return;
+    const std::string overridePath = environmentOr("FQ_POFK_WORKER", "");
+    const auto worker = overridePath.empty()
+        ? fs::read_symlink("/proc/self/exe").parent_path() / "src/process_main/pofk/worker.py"
+        : fs::path(overridePath);
     if (!fs::is_regular_file(worker)) throw std::runtime_error("missing POFK pixel worker " + worker.string());
-    std::vector<std::string> arguments{
-        environmentOr("FQ_POFK_PYTHON", "python3"), "-B", worker.string(),
-        "--stamps", path(OutputLayout::PHOTOMETRY_STAMP_DIRECTORY, "_photometry.fits"),
-        "--source-info", path("stamps/dat_SrcInfo", "_source_info.dat"),
-        "--psf", path(OutputLayout::REAL_PSF_DIRECTORY, "_PSF_real_cubic.dat"),
-        "--mask-radius", std::to_string(RuntimeConfigStore::get().lensing.pofk_mask_radius),
-        "--output", packets.string()};
-    runWorker(arguments);
-    writeCatalogue(packets, scratch.directory / "catalogue", output);
+
+    const std::size_t batch = overridePath.empty() ? 16 : 1;
+    for (std::size_t start = 0; start < images.size(); start += batch) {
+        std::deque<ChipScratch> chips;
+        std::vector<std::string> arguments{environmentOr("FQ_POFK_PYTHON", "python3"), "-B", worker.string()};
+        for (std::size_t i = start; i < std::min(images.size(), start + batch); ++i) {
+            const auto prefix = UniversalUtils::getPrefix(images[i]);
+            const auto path = [&](const char* product, const char* suffix) {
+                return OutputLayout::chipPath(root, product, prefix, suffix);
+            };
+            chips.emplace_back(path(OutputLayout::PHOTOMETRY_CATALOGUE_DIRECTORY, "_photometry.cat"));
+            const auto stamps = path(OutputLayout::PHOTOMETRY_STAMP_DIRECTORY, "_photometry.fits");
+            const auto info = path("stamps/dat_SrcInfo", "_source_info.dat");
+            const auto psf = path(OutputLayout::REAL_PSF_DIRECTORY, "_PSF_real_cubic.dat");
+            const auto packets = (chips.back().directory / "measurements").string();
+            if (i == start) {
+                arguments.insert(arguments.end(), {
+                    "--stamps", stamps, "--source-info", info, "--psf", psf,
+                    "--mask-radius", std::to_string(RuntimeConfigStore::get().lensing.pofk_mask_radius),
+                    "--output", packets});
+            } else {
+                arguments.insert(arguments.end(), {"--next-chip", stamps, info, psf, packets});
+            }
+        }
+        runWorker(arguments);
+        for (const auto& chip : chips) {
+            writeCatalogue(chip.directory / "measurements", chip.directory / "catalogue", chip.catalogue);
+        }
+    }
 }
 }  // namespace
 
@@ -206,10 +228,7 @@ void processExposure(int exposure_index) {
         std::vector<std::string> images;
         std::string root;
         UniversalUtils::getImageList(location, images, root);
-        for (const auto& image : images) {
-            location = image;
-            measureChip(image, root);
-        }
+        measureChips(images, root);
     } catch (const std::exception& e) {
         MPIFailure::abortWorld("Stage 8 POFK", location + ": " + e.what());
     }

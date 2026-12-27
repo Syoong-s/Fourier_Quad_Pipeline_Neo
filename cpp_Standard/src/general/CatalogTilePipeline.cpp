@@ -89,14 +89,32 @@ void broadcastInputs(std::vector<InputFile>& inputs, std::vector<std::uint64_t>&
     int count = static_cast<int>(inputs.size());
     MPI_Bcast(&count, 1, MPI_INT, 0, mpi.communicator);
     inputs.resize(static_cast<std::size_t>(count));
-    for (auto& input : inputs) {
-        std::string path = input.path.string();
-        broadcastString(path, 0);
-        if (mpi.rank != 0) input.path = std::move(path);
-        std::uint64_t position[] = {input.data_offset, input.data_line};
-        MPI_Bcast(position, 2, MPI_UINT64_T, 0, mpi.communicator);
-        input.data_offset = position[0];
-        input.data_line = position[1];
+    constexpr int block = 4096;
+    for (int first = 0; first < count;) {
+        const int n = std::min(block, count - first);
+        std::vector<std::string> paths;
+        std::vector<std::uint64_t> positions(2 * n);
+        if (mpi.rank == 0) {
+            paths.reserve(n);
+            for (int i = 0; i < n; ++i) {
+                const auto& input = inputs[first + i];
+                paths.push_back(input.path.string());
+                positions[2 * i] = input.data_offset;
+                positions[2 * i + 1] = input.data_line;
+            }
+        }
+        std::string error;
+        if (!MPIUtils::broadcastStrings(paths, 0, error)) throw std::runtime_error(error);
+        MPI_Bcast(positions.data(), 2 * n, MPI_UINT64_T, 0, mpi.communicator);
+        if (mpi.rank != 0) {
+            for (int i = 0; i < n; ++i) {
+                auto& input = inputs[first + i];
+                input.path = std::move(paths[i]);
+                input.data_offset = positions[2 * i];
+                input.data_line = positions[2 * i + 1];
+            }
+        }
+        first += n;
     }
     if (strategy == ReadStrategy::ByteRanges) {
         file_sizes.resize(static_cast<std::size_t>(count));

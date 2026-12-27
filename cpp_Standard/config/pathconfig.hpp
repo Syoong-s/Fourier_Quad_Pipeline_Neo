@@ -72,7 +72,6 @@ inline const std::string& EXTCAT_OUTPUT_DIRECTORY =
 
 namespace ProcessRearrConfig {
 
-inline constexpr std::string_view SKIP_DIRECTORY_NAME = "";  // Excluded scan root.
 inline constexpr std::string_view SUBCAT_PREFIX = "subcat_";  // Partition prefix.
 inline constexpr std::string_view SUBCAT_EXTENSION = ".cat";  // Partition extension.
 inline constexpr std::string_view SUMMARY_FILENAME = "catalog_summary.txt";  // Summary output.

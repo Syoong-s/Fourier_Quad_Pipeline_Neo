@@ -1,5 +1,6 @@
 #include "process_main/UniversalUtils.hpp"
 #include "general/CatalogTileNaming.hpp"
+#include "general/ExposureList.hpp"
 #include "process_main/PSFStarSelection.hpp"
 #include "process_main/LinearSolve.hpp"
 #include "process_main/MPIFailure.hpp"
@@ -209,6 +210,18 @@ namespace UniversalUtils {
         const std::size_t x_offset = static_cast<std::size_t>(x) * x_terms_;
         const std::size_t y_offset = static_cast<std::size_t>(y) * y_terms_;
         double value = 0.0;
+        // Constant trip counts let the compiler unroll the default CCD basis.
+        // Keep both multiplications and the coefficient traversal in fit order.
+        if (x_terms_ == 3 && term_count_ == 12) {
+            for (int py = 0; py < 4; ++py) {
+                const double y_power = y_powers_[y_offset + py];
+                for (int px = 0; px < 3; ++px) {
+                    const double basis = x_powers_[x_offset + px] * y_power;
+                    value += basis * coefficients[3 * py + px];
+                }
+            }
+            return value;
+        }
         int term = 0;
         for (int py = 0; py < y_terms_; ++py) {
             const double y_power = y_powers_[y_offset + py];
@@ -431,47 +444,57 @@ namespace UniversalUtils {
 
     // ==========================================
     // Function: Fit a 2D plane and optionally return the covariance of its coefficients
-    // Method: Factor the [1, x, y] design matrix with column-scaled rank-revealing QR and solve
-    //         directly; zero the coefficients and report the diagnostics on any non-Normal status.
+    // Method: Reuse a column-scaled QR only for an identical ordered coordinate
+    //         sequence. Always refit the observations and residual variance.
     // Note:   numerical_fix F3. Same cure as fit2D. The legacy float normal equations plus an
     //         explicit single-precision inverse destroyed the plane fit whenever the sample sat far
     //         from the origin -- on raw pixel coordinates cond(A^T A) reached 2.3e8, which is what
     //         made the published sigabc differ by 70% in bb and change sign in cc.
     // ==========================================
     bool findSlope2D(const std::vector<Point3D>& points, double& aa, double& bb, double& cc,
-                     std::array<double, 6>* covariance) {
+                     std::array<double, 6>* covariance, PlaneFitCache* cache) {
         aa = 0.0; bb = 0.0; cc = 0.0;
         int n = static_cast<int>(points.size());
         if (n < 3) {
             return false;
         }
 
-        Eigen::MatrixXd design(n, 3);
+        PlaneFitCache temporary;
+        auto& fit = cache ? *cache : temporary;
+        auto& design = fit.design;
+        auto& solver = fit.solver;
+        auto& diagnostics = fit.diagnostics;
+        bool reuse = fit.ready && design.rows() == n;
         Eigen::VectorXd rhs(n);
         for (int i = 0; i < n; ++i) {
-            design(i, 0) = 1.0;
-            design(i, 1) = points[i].x;
-            design(i, 2) = points[i].y;
+            if (reuse && (design(i, 1) != points[i].x || design(i, 2) != points[i].y)) reuse = false;
             rhs(i) = points[i].z;
         }
-
-        if (!design.allFinite() || !rhs.allFinite()) {
+        if (!rhs.allFinite()) {
             LinearSolve::reportFailure("UniversalUtils::findSlope2D",
                                        LinearSolve::SolveStatus::FailedSolver);
             return false;
         }
 
-        LinearSolve::LeastSquaresQR solver;
-        LinearSolve::SolveDiagnostics diagnostics;
-        LinearSolve::SolveStatus status = solver.factorize(design, diagnostics);
-        if (status != LinearSolve::SolveStatus::Normal) {
-            LinearSolve::reportFailure("UniversalUtils::findSlope2D", status,
-                                       LinearSolve::diagnosticsContext(diagnostics));
-            return false;
+        if (!reuse) {
+            fit.ready = false;
+            design.resize(n, 3);
+            for (int i = 0; i < n; ++i) {
+                design(i, 0) = 1.0;
+                design(i, 1) = points[i].x;
+                design(i, 2) = points[i].y;
+            }
+            const auto status = solver.factorize(design, diagnostics);
+            if (status != LinearSolve::SolveStatus::Normal) {
+                LinearSolve::reportFailure("UniversalUtils::findSlope2D", status,
+                                           LinearSolve::diagnosticsContext(diagnostics));
+                return false;
+            }
+            fit.ready = true;
         }
 
         Eigen::VectorXd solution;
-        status = solver.solve(rhs, solution);
+        const auto status = solver.solve(rhs, solution);
         if (status != LinearSolve::SolveStatus::Normal) {
             LinearSolve::reportFailure("UniversalUtils::findSlope2D", status,
                                        LinearSolve::diagnosticsContext(diagnostics));
@@ -763,32 +786,10 @@ namespace UniversalUtils {
     void getImageList(const std::string& expo_file_path,
                       std::vector<std::string>& image_files,
                       std::string& dir_output) {
-        image_files.clear();
-        std::ifstream infile(expo_file_path);
-        if (!infile.is_open()) {
-            MPIFailure::abortWorld("read exposure chip list", expo_file_path);
+        std::string error;
+        if (!ExposureList::loadImageList(expo_file_path, image_files, error)) {
+            MPIFailure::abortWorld("read exposure chip list", error);
         }
-        std::string line;
-        while (std::getline(infile, line)) {
-           // 1. 去除行尾的 \r, 空格, 或制表符 \t
-            while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) {
-                line.pop_back();
-            }
-        
-            // 只有非空行才放进去
-            if (!line.empty()) {
-                image_files.push_back(line);
-            }
-            // Original Version：
-            // image_files.push_back(line);
-        }
-        infile.close();
-
-        if (image_files.empty()) {
-            MPIFailure::abortWorld("validate exposure chip list",
-                                   expo_file_path + " contains no image entries");
-        }
-
         dir_output = getDir(image_files[0], 3);
     }
 }

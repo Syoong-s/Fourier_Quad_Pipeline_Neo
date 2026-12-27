@@ -172,6 +172,14 @@ When updating an existing INI, change an explicit photometry-only selector from 
 
 ---
 
+### Choosing PSF products
+
+For a standard stellar fit, use `ext_psf = 0`. The local polynomial (`psf_type = 1`) supports optional PCA residuals. The hybrid option (`psf_type = 2`) uses a residual grid and also requires the Stage 5 polynomial table for its quality score. A fixed external PSF supplies shear measurements without a training-star count. The default FD star-count cut excludes those measurements.
+
+See [PSF diagnostics and restarts](CPP_PIPELINE_PARAMETERS.md#psf-diagnostics-and-restarts) for the meaning of `poly_chi2`, external calibration limits and Stage 7 replays. The [architecture and validation guide](ARCHITECTURE_VALIDATION.md) covers memory use, parallel execution and regression tests.
+
+For Stage 8 photometry, keep `[init].science_root` pointed at the original archives during Stage 3 if the split CCDs lack zeropoints. Check [photometric calibration](CPP_PIPELINE_PARAMETERS.md#photometric-calibration) when the log reports `signed=0`.
+
 ## Common Run Recipes
 
 Merge the relevant snippet below into your `pipeline.ini` and launch with `mpirun -np 4 ./Fourier_Quad_Pipe --config /path/to/pipeline.ini`.
@@ -292,6 +300,8 @@ For a fixed mask, this is algebraically equivalent to the layered local-mean int
 Stage 8 writes each CCD catalogue to `<dataset-root>/stamps/cat_photometry/<exposure>/<chip-prefix>_photometry.cat`. The 33 columns are quality flags, six signed fluxes, 21 lower-triangular covariance entries and `flux error lo68 hi68 mag`. Position and source ID come from the corresponding source-info row. Common flux units have zeropoint 22.5. Every unavailable numeric measurement in this final catalogue is written as the literal `-99999.9`. A measured nonpositive flux retains its signed value and has `mag = -99999.9`. An unflagged measurement has `flags = 0`. Bits 8 (stamp contains masked pixels) and 16 (PSF evaluated outside the calibration-star footprint) are informational and can be combined. Bits 4 (invalid source or stamp, including an entirely masked stamp), 32 (unavailable calibration) and 64 (measurement or inference failure) invalidate total flux. Non-finite pixel values and other measurement failures retain the existing failure handling. To select successful total fluxes including flagged-but-measured targets, require `(flags & 100) == 0`. For magnitudes also require positive flux.
 
 The native build needs Python 3 with NumPy, SciPy, and Astropy for the pixel worker. `FQ_POFK_PYTHON` selects the interpreter (default `python3`); `FQ_POFK_WORKER` overrides the packaged `src/process_main/pofk/worker.py` path relative to the executable. The Docker and Apptainer launchers mount the same source tree, and newly built images include these Python dependencies.
+
+The bundled worker handles up to 16 detectors sequentially per Python process. Its input files, measurements and catalogues remain separate for each detector. A custom worker set with `FQ_POFK_WORKER` receives one detector per invocation. Deploy the matching Python sources together with the native executable.
 
 ### Updating POFK mask redistribution
 

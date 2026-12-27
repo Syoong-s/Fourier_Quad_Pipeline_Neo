@@ -111,26 +111,24 @@ void testKeyedHeadLookup(const std::filesystem::path& root) {
     double crval[2] = {0.0, 0.0};
     double pu[2][LensingConfig::npd] = {{0.0}, {0.0}};
 
-    int error = 0;
-    Astrometry::readAstrometryPara(
-        head.string(), 1, crpix, cd, crval, pu, LensingConfig::npd, error);
-    require(error == 0 && crpix[0] == 10.0 && cd[0][0] == 1.0,
+    using Status = Astrometry::HeaderStatus;
+    const auto read = [&](int ccd) {
+        return Astrometry::readAstrometryPara(head.string(), ccd, crpix, cd, crval, pu,
+                                              LensingConfig::npd);
+    };
+    require(read(1) == Status::Valid && crpix[0] == 10.0 && cd[0][0] == 1.0,
             "CCDNUM 1 resolved a positional row");
-
-    error = 0;
-    Astrometry::readAstrometryPara(
-        head.string(), 7, crpix, cd, crval, pu, LensingConfig::npd, error);
-    require(error == 0 && crpix[0] == 70.0 && cd[0][0] == 7.0,
+    require(read(7) == Status::Valid && crpix[0] == 70.0 && cd[0][0] == 7.0,
             "CCDNUM 7 did not resolve its keyed row");
-
-    error = 0;
-    Astrometry::readAstrometryPara(
-        head.string(), 3, crpix, cd, crval, pu, LensingConfig::npd, error);
-    require(error == 1, "invalid keyed row must remain invalid");
-    error = 0;
-    Astrometry::readAstrometryPara(
-        head.string(), 9, crpix, cd, crval, pu, LensingConfig::npd, error);
-    require(error == 1, "absent keyed row must fail lookup");
+    require(read(3) == Status::Rejected, "invalid keyed row must remain invalid");
+    require(read(9) == Status::Unavailable, "absent keyed row must fail lookup");
+    std::ofstream(head, std::ios::app) << "9 1 10 20 1 0\n";
+    require(read(9) == Status::Unavailable, "truncated keyed row must fail lookup");
+    std::ofstream(head, std::ios::app) << "10 1 1 2 1 0 0 1\n";
+    require(read(9) == Status::Unavailable, "truncated row consumed next chip's identity");
+    writeKeyedHead(head);
+    std::ofstream(head, std::ios::app) << "9 1 10 20 1 2 2 4\n";
+    require(read(9) == Status::Unavailable, "singular CD accepted as a fitted WCS");
 }
 
 // ==========================================

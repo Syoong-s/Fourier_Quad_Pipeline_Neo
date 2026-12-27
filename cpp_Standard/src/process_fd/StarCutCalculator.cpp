@@ -56,8 +56,9 @@ void allreduceSum(const std::vector<T>& local, std::vector<T>& global,
     while (offset < local.size()) {
         const int chunk = static_cast<int>(
             std::min(max_chunk, local.size() - offset));
-        MPI_Allreduce(local.data() + offset, global.data() + offset, chunk,
-                      datatype, MPI_SUM, MPIScheduler::state.communicator);
+        const void* source = &local == &global ? MPI_IN_PLACE : local.data() + offset;
+        MPI_Allreduce(source, global.data() + offset, chunk, datatype, MPI_SUM,
+                      MPIScheduler::state.communicator);
         offset += static_cast<std::size_t>(chunk);
     }
 }
@@ -92,7 +93,8 @@ void StarCutCalculator::calculateGlobalStarCut(const FDData& data,
 
     for (int idx = 0; idx < data.ng; ++idx) {
         int j = int((data.star_mag[idx] - fc::mag_min_val) / mag_bin_w);
-        int i = int((data.sizerel[idx] - fc::size_min) / size_bin_w);
+        const float bin = (data.sizerel[idx] - fc::size_min) / size_bin_w;
+        const int i = (bin > -1.0f && bin < ns) ? static_cast<int>(bin) : -1;
         if (j >= 0 && j < nm) {
             mag_count[j]++;
             if (i >= 0 && i < ns)
@@ -231,9 +233,7 @@ void StarCutCalculator::calculateGlobalStarCutAuto(
     const std::size_t magnitude_elements = checkedElementCount(
         {exposure_count, static_cast<std::size_t>(nm)},
         "allocate FD exposure magnitude counts");
-    std::vector<int> hist3d(histogram_elements, 0);
     std::vector<int> global_hist3d(histogram_elements, 0);
-    std::vector<int> mag_count3d(magnitude_elements, 0);
     std::vector<int> global_mag_count3d(magnitude_elements, 0);
     const auto magnitudeIndex = [nm](int iex, int magnitude_bin) {
         return static_cast<std::size_t>(iex - 1)
@@ -253,16 +253,17 @@ void StarCutCalculator::calculateGlobalStarCutAuto(
         int iex = data.iexpo[idx];
         if (iex < 1 || iex > global_max_iex) continue;
         int j = int((data.star_mag[idx] - fc::mag_min_val) / mag_bin_w);
-        int i = int((data.sizerel[idx] - fc::size_min) / size_bin_w);
+        const float bin = (data.sizerel[idx] - fc::size_min) / size_bin_w;
+        const int i = (bin > -1.0f && bin < ns) ? static_cast<int>(bin) : -1;
         if (j >= 0 && j < nm) {
-            mag_count3d[magnitudeIndex(iex, j)]++;
+            global_mag_count3d[magnitudeIndex(iex, j)]++;
             if (i >= 0 && i < ns)
-                hist3d[histogramIndex(iex, j, i)]++;
+                global_hist3d[histogramIndex(iex, j, i)]++;
         }
     }
 
-    allreduceSum(hist3d, global_hist3d, MPI_INT);
-    allreduceSum(mag_count3d, global_mag_count3d, MPI_INT);
+    allreduceSum(global_hist3d, global_hist3d, MPI_INT);
+    allreduceSum(global_mag_count3d, global_mag_count3d, MPI_INT);
 
     // Per-exposure peak analysis
     std::vector<float> S_init_arr(exposure_count, fc::default_s_init);
@@ -321,6 +322,9 @@ void StarCutCalculator::calculateGlobalStarCutAuto(
             }
         }
     }
+
+    std::vector<int>().swap(global_hist3d);
+    std::vector<int>().swap(global_mag_count3d);
 
     // Initialize mean using stage1_snr
     std::vector<float> local_sum_arr(exposure_count, 0.0f);
@@ -503,9 +507,10 @@ void StarCutCalculator::calculateGlobalStarCutAuto(
                   << " exposures." << std::endl;
 }
 
-// ------------------------------------------------------------------
-// Apply single global star cut in-place
-// ------------------------------------------------------------------
+// ==========================================
+// Function: Apply one global star cut in place
+// Method: Compact selected estimators and the coordinates used in jackknife modes.
+// ==========================================
 void StarCutCalculator::applySingleStarCut(FDData& data, float S_cut) {
     int write_idx = 0;
     for (int idx = 0; idx < data.ng; ++idx) {
@@ -513,8 +518,10 @@ void StarCutCalculator::applySingleStarCut(FDData& data, float S_cut) {
         if (data.sizerel[idx] <= S_cut && data.src_snr[idx] > 20.0) continue;
         data.x1[write_idx]  = data.x1[idx];
         data.x2[write_idx]  = data.x2[idx];
-        data.rra[write_idx]  = data.rra[idx];
-        data.ddec[write_idx] = data.ddec[idx];
+        if constexpr (fc::FD_USE_JACKKNIFE) {
+            data.rra[write_idx]  = data.rra[idx];
+            data.ddec[write_idx] = data.ddec[idx];
+        }
 
         if constexpr (!fc::FD_USE_SWSE_DATA) {
             // PDF modes (1 & 2): keep raw shear and response variables
@@ -565,8 +572,10 @@ void StarCutCalculator::applyAdvancedCuts(FDData& data,
         // Keep this galaxy
         data.x1[write_idx]  = data.x1[idx];
         data.x2[write_idx]  = data.x2[idx];
-        data.rra[write_idx]  = data.rra[idx];
-        data.ddec[write_idx] = data.ddec[idx];
+        if constexpr (fc::FD_USE_JACKKNIFE) {
+            data.rra[write_idx]  = data.rra[idx];
+            data.ddec[write_idx] = data.ddec[idx];
+        }
 
         if constexpr (!fc::FD_USE_SWSE_DATA) {
             data.y1[write_idx]  = data.y1[idx];

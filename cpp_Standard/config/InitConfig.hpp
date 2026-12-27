@@ -41,7 +41,7 @@ inline constexpr const char* DQ_STEM_REPLACE_FROM = "ood";
 inline constexpr const char* DQ_STEM_REPLACE_TO = "ooi";
 
 inline constexpr const char* EXISTING = "fail";  // Existing-output policy.
-inline constexpr int F77_MAX_PATH = 0;  // Generated-path compatibility limit; zero disables it.
+inline constexpr int F77_MAX_PATH = 0;  // A positive limit also disallows whitespace in generated paths.
 
 }  // namespace InitConfig
 

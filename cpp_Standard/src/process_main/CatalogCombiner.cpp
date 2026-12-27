@@ -3,6 +3,7 @@
 #include "process_main/OutputFile.hpp"
 #include "process_main/MPIFailure.hpp"
 #include "general/OutputLayout.hpp"
+#include "general/NumericRow.hpp"
 #include "LensingConfig.hpp"
 #include "RuntimeConfig.hpp"
 #include "process_main/UniversalUtils.hpp"
@@ -123,6 +124,7 @@ std::size_t determinePairedDataRows(const std::string& filename_shear,
 // ==========================================
 bool parseShearRow(const std::string& line, int num_cols,
                    std::vector<float>& cat) {
+    if (NumericRow::tryDecimal(line, num_cols, cat)) return true;
     std::stringstream stream(line);
     for (int column = 0; column < num_cols; ++column) {
         if (!(stream >> cat[column])) return false;

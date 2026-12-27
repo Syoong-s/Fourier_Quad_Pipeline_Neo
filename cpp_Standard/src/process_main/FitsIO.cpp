@@ -4,6 +4,7 @@
 #include <fitsio.h>
 #include <iostream>
 #include <cstdio>
+#include <chrono>
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -995,15 +996,51 @@ namespace FitsIO {
     }
 
     // ==========================================
-    // Function: Read one contiguous three-dimensional stamp cube
-    // Method: Derive all axes from the FITS header, require positive
-    //         (x, y, stamp) dimensions, and read the row-major planes once.
+    // Structure: Own one open cube and any unpublished output
+    // Method: Close on early returns and remove unfinished temporary files.
     // ==========================================
-    bool readStampCube(const std::string& filename, StampCubeShape& shape,
-                       std::vector<float>& stamps) {
-        shape = {};
-        stamps.clear();
+    struct CubeFile {
+        fitsfile* handle = nullptr;
+        std::string pending;
 
+        // ==========================================
+        // Function: Return the CFITSIO close status to the caller
+        // Method: Release the handle once even when the caller reports a close error.
+        // ==========================================
+        int close() {
+            int status = 0;
+            if (handle) fits_close_file(handle, &status);
+            handle = nullptr;
+            return status;
+        }
+
+        // ==========================================
+        // Function: Clean up after a failed or abandoned cube write
+        // Method: Close before removing the unpublished sibling file.
+        // ==========================================
+        ~CubeFile() {
+            close();
+            if (!pending.empty()) {
+                std::error_code ignored;
+                std::filesystem::remove(pending, ignored);
+            }
+        }
+    };
+
+    // ==========================================
+    // Function: Own an initially closed cube for the reader lifetime
+    // Method: Keep construction and destruction here where CubeFile is complete.
+    // ==========================================
+    StampCubeReader::StampCubeReader() : file_(std::make_unique<CubeFile>()) {}
+    StampCubeReader::~StampCubeReader() = default;
+
+    // ==========================================
+    // Function: Validate a stamp cube before allocating any pixel buffers
+    // Method: Reject unsupported axes and products before exposing its shape.
+    // ==========================================
+    bool StampCubeReader::open(const std::string& filename, StampCubeShape& shape) {
+        shape = {};
+        if (!close()) return false;
         fitsfile* fptr = nullptr;
         int status = 0;
         fits_open_file(&fptr, filename.c_str(), READONLY, &status);
@@ -1056,24 +1093,91 @@ namespace FitsIO {
             return false;
         }
 
-        stamps.resize(elementCount);
-        long fpixel[3] = {1, 1, 1};
-        float nullval = 0.0f;
-        int anynull = 0;
-        fits_read_pix(fptr, TFLOAT, fpixel, fitsElementCount, &nullval,
-                      stamps.data(), &anynull, &status);
-        if (status != 0) {
-            printError(status);
-            closeAfterFailure(fptr);
-            shape = {};
+        file_->handle = fptr;
+        shape_ = shape;
+        return true;
+    }
+
+    // ==========================================
+    // Function: Read complete adjacent planes
+    // Method: Check the requested range before converting to one-based FITS axes.
+    // ==========================================
+    bool StampCubeReader::read(std::size_t first, int count, std::vector<float>& stamps) {
+        if (!file_->handle || count <= 0 || count > shape_.count
+            || first > static_cast<std::size_t>(shape_.count - count)) {
             stamps.clear();
             return false;
         }
+        const std::size_t n = static_cast<std::size_t>(shape_.nx) * shape_.ny * count;
+        stamps.resize(n);
+        if (readPlanes(first, n, stamps.data())) return true;
+        stamps.clear();
+        return false;
+    }
 
-        int closeStatus = 0;
-        fits_close_file(fptr, &closeStatus);
-        if (closeStatus != 0) {
-            printError(closeStatus);
+    // ==========================================
+    // Function: Gather a subset of a cube in the requested catalog order
+    // Method: Validate every index, then read consecutive runs directly to
+    //         their final offsets without materializing all unselected planes.
+    // ==========================================
+    bool StampCubeReader::readSelected(const std::vector<int>& indices, std::vector<float>& stamps) {
+        stamps.clear();
+        if (!file_->handle || indices.size() > static_cast<std::size_t>(shape_.count)) return false;
+        for (const int i : indices) {
+            if (i < 0 || i >= shape_.count) return false;
+        }
+        const std::size_t plane = static_cast<std::size_t>(shape_.nx) * shape_.ny;
+        stamps.resize(indices.size() * plane);
+        for (std::size_t begin = 0; begin < indices.size();) {
+            std::size_t end = begin + 1;
+            while (end < indices.size() && indices[end] == indices[end - 1] + 1) ++end;
+            if (!readPlanes(indices[begin], (end - begin) * plane, stamps.data() + begin * plane)) {
+                stamps.clear();
+                return false;
+            }
+            begin = end;
+        }
+        return true;
+    }
+
+    // ==========================================
+    // Function: Read a previously checked stamp range into final storage
+    // Method: Convert the start plane to one-based FITS coordinates once per run.
+    // ==========================================
+    bool StampCubeReader::readPlanes(std::size_t first, std::size_t pixels, float* destination) {
+        long fpixel[3] = {1, 1, static_cast<long>(first) + 1};
+        float nullval = 0.0f;
+        int anynull = 0;
+        int status = 0;
+        fits_read_pix(file_->handle, TFLOAT, fpixel, static_cast<LONGLONG>(pixels),
+                      &nullval, destination, &anynull, &status);
+        if (status != 0) {
+            printError(status);
+            return false;
+        }
+        return true;
+    }
+
+    // ==========================================
+    // Function: Finish reading a cube
+    // Method: Report buffered I/O failures while the caller can still react.
+    // ==========================================
+    bool StampCubeReader::close() {
+        shape_ = {};
+        const int status = file_->close();
+        if (status != 0) printError(status);
+        return status == 0;
+    }
+
+    // ==========================================
+    // Function: Read one complete three-dimensional stamp cube
+    // Method: Use the same validation and range reader as the streaming stages.
+    // ==========================================
+    bool readStampCube(const std::string& filename, StampCubeShape& shape,
+                       std::vector<float>& stamps) {
+        StampCubeReader input;
+        if (!input.open(filename, shape) || !input.read(0, shape.count, stamps)
+            || !input.close()) {
             shape = {};
             stamps.clear();
             return false;
@@ -1082,65 +1186,135 @@ namespace FitsIO {
     }
 
     // ==========================================
+    // Function: Prepare a known-depth or growing stamp cube
+    // Method: Validate the layout immediately. Delay creation until the first
+    //         nonempty write so empty selections still publish no FITS image.
+    // ==========================================
+    StampCubeWriter::StampCubeWriter(const std::string& filename, int nx, int ny, int count)
+        : file_(std::make_unique<CubeFile>()), filename_(filename), shape_{nx, ny, count} {
+        std::size_t n = 0;
+        LONGLONG ignored = 0;
+        if (count < 0 || !stampCubeElementCount(nx, ny, std::max(1, count), n, ignored)) {
+            MainIO::failOutput("validate stamp cube", filename, "invalid axes or element count");
+        }
+        planeSize_ = static_cast<std::size_t>(nx) * ny;
+    }
+
+    // ==========================================
+    // Function: Discard an incomplete cube when leaving scope
+    // Method: Delegate cleanup to CubeFile. Only finish publishes an output.
+    // ==========================================
+    StampCubeWriter::~StampCubeWriter() = default;
+
+    // ==========================================
+    // Function: Append complete planes without collecting a whole CCD
+    // Method: Write FFT batches directly. Coalesce individual selected stamps
+    //         so growing the FITS header costs at most one resize per batch.
+    // ==========================================
+    void StampCubeWriter::append(const std::vector<float>& stamps) {
+        if (!file_ || stamps.empty() || stamps.size() % planeSize_ != 0) {
+            MainIO::failOutput("append stamp cube", filename_, "invalid plane buffer or closed writer");
+        }
+        if (shape_.count > 0 || (buffer_.empty() && stamps.size() > planeSize_)) {
+            write(stamps);
+            return;
+        }
+        buffer_.insert(buffer_.end(), stamps.begin(), stamps.end());
+        if (buffer_.size() / planeSize_ >= 64) {
+            write(buffer_);
+            buffer_.clear();
+        }
+    }
+
+    // ==========================================
+    // Function: Write the next contiguous planes to a temporary sibling file
+    // Method: Check the new depth before narrowing. Only extend the final axis
+    //         when the number of selected sources was unknown at creation.
+    // ==========================================
+    void StampCubeWriter::write(const std::vector<float>& stamps) {
+        const std::size_t count = stamps.size() / planeSize_;
+        const int limit = shape_.count > 0 ? shape_.count : std::numeric_limits<int>::max();
+        std::size_t n = 0;
+        LONGLONG ignored = 0;
+        if (count > static_cast<std::size_t>(limit - written_)
+            || !stampCubeElementCount(shape_.nx, shape_.ny,
+                                      written_ + static_cast<int>(count), n, ignored)) {
+            MainIO::failOutput("append stamp cube", filename_, "stamp count exceeds supported depth");
+        }
+
+        const int next = written_ + static_cast<int>(count);
+        long axes[3] = {shape_.nx, shape_.ny, shape_.count > 0 ? shape_.count : next};
+        int status = 0;
+        if (!file_->handle) {
+            const std::filesystem::path target(filename_);
+            const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+            const auto temp = target.parent_path() / (".fq-" + std::to_string(stamp)
+                                                     + "-" + target.filename().string());
+            fits_create_file(&file_->handle, temp.c_str(), &status);
+            if (status != 0) failFitsOutput("create stamp cube", filename_, status);
+            file_->pending = temp.string();
+
+            fits_write_imghdr(file_->handle, FLOAT_IMG, 3, axes, &status);
+            char format[] = "STAMP_CUBE";
+            char order[] = "X,Y,STAMP";
+            fits_update_key(file_->handle, TSTRING, "FQFMT", format,
+                            "Fourier_Quad stamp collection format", &status);
+            fits_update_key(file_->handle, TSTRING, "FQORDER", order,
+                            "FITS axis semantic order", &status);
+        } else if (shape_.count == 0) {
+            fits_resize_img(file_->handle, FLOAT_IMG, 3, axes, &status);
+        }
+
+        long first[3] = {1, 1, written_ + 1};
+        fits_write_pix(file_->handle, TFLOAT, first, static_cast<LONGLONG>(stamps.size()),
+                       const_cast<float*>(stamps.data()), &status);
+        if (status != 0) failFitsOutput("write stamp cube", filename_, status);
+        written_ = next;
+    }
+
+    // ==========================================
+    // Function: Publish a complete stamp cube
+    // Method: Flush the final batch and check the catalog depth and CFITSIO
+    //         close status before replacing any previous file at the target.
+    // ==========================================
+    void StampCubeWriter::finish(int count) {
+        if (!file_) MainIO::failOutput("close stamp cube", filename_, "already closed");
+        if (!buffer_.empty()) write(buffer_);
+        if (written_ != count || (shape_.count > 0 && shape_.count != count)) {
+            MainIO::failOutput("close stamp cube", filename_, "stamp count does not match catalog");
+        }
+        if (written_ > 0) {
+            const int status = file_->close();
+            if (status != 0) failFitsOutput("close stamp cube", filename_, status);
+            std::error_code error;
+            std::filesystem::rename(file_->pending, filename_, error);
+            if (error) MainIO::failOutput("publish stamp cube", filename_, error.message());
+            file_->pending.clear();
+        }
+        file_.reset();
+    }
+
+    // ==========================================
     // Function: Write one contiguous three-dimensional stamp cube
-    // Method: Validate the exact collection size, create axes
-    //         (x, y, stamp), add format metadata, and write all pixels once.
+    // Method: Keep the full-cube interface for consumers that already own it.
     // ==========================================
     bool writeStampCube(const std::string& filename, int nx, int ny, int count,
                         const std::vector<float>& stamps) {
-        std::size_t elementCount = 0;
-        LONGLONG fitsElementCount = 0;
-        if (!stampCubeElementCount(nx, ny, count, elementCount,
-                                   fitsElementCount)) {
-            MainIO::failOutput(
-                "validate stamp cube", filename,
-                "nx, ny, and count must be positive and their product must fit supported storage");
+        std::size_t n = 0;
+        LONGLONG ignored = 0;
+        if (!stampCubeElementCount(nx, ny, count, n, ignored) || stamps.size() != n) {
+            MainIO::failOutput("validate stamp cube", filename, "invalid stamp collection size");
         }
-        if (stamps.size() != elementCount) {
-            MainIO::failOutput(
-                "validate stamp cube", filename,
-                "stamp collection size does not equal count * ny * nx");
-        }
-
-        fitsfile* fptr = nullptr;
-        int status = 0;
-        const std::string createName = "!" + filename;
-        fits_create_file(&fptr, createName.c_str(), &status);
-        if (status != 0) {
-            failFitsOutput("create stamp cube", filename, status);
-        }
-
-        int bitpix = FLOAT_IMG;
-        int naxis = 3;
-        long naxes[3] = {nx, ny, count};
-        fits_write_imghdr(fptr, bitpix, naxis, naxes, &status);
-
-        char format[] = "STAMP_CUBE";
-        char order[] = "X,Y,STAMP";
-        fits_update_key(fptr, TSTRING, "FQFMT", format,
-                        "Fourier_Quad stamp collection format", &status);
-        fits_update_key(fptr, TSTRING, "FQORDER", order,
-                        "FITS axis semantic order", &status);
-
-        long fpixel[3] = {1, 1, 1};
-        fits_write_pix(fptr, TFLOAT, fpixel, fitsElementCount,
-                       const_cast<float*>(stamps.data()), &status);
-        if (status != 0) {
-            failFitsOutput("write stamp cube", filename, status);
-        }
-
-        int closeStatus = 0;
-        fits_close_file(fptr, &closeStatus);
-        if (closeStatus != 0) {
-            failFitsOutput("close stamp cube", filename, closeStatus);
-        }
+        StampCubeWriter output(filename, nx, ny, count);
+        output.append(stamps);
+        output.finish(count);
         return true;
     }
 
     // ==========================================
     // Function: Compact selected stamp planes into one output cube
-    // Method: Preserve input order, copy only matching planes, and delegate
-    //         the single contiguous FITS write to writeStampCube.
+    // Method: Preserve input order and copy only a bounded batch of matching
+    //         planes to the correctly sized cube at a time.
     // ==========================================
     bool writeSelectedStampCube(const std::string& filename, int nx, int ny,
                                 const std::vector<float>& stamps,
@@ -1171,8 +1345,10 @@ namespace FitsIO {
         }
 
         const std::size_t planeSize = static_cast<std::size_t>(nx) * ny;
+        StampCubeWriter output(filename, nx, ny, selectedCount);
         std::vector<float> selected;
-        selected.reserve(static_cast<std::size_t>(selectedCount) * planeSize);
+        const std::size_t batch = static_cast<std::size_t>(std::min(64, selectedCount)) * planeSize;
+        selected.reserve(batch);
         for (int stamp = 0; stamp < inputCount; ++stamp) {
             if (selection[stamp] != selectedValue) {
                 continue;
@@ -1180,8 +1356,14 @@ namespace FitsIO {
             const std::size_t offset = static_cast<std::size_t>(stamp) * planeSize;
             selected.insert(selected.end(), stamps.begin() + offset,
                             stamps.begin() + offset + planeSize);
+            if (selected.size() == batch) {
+                output.append(selected);
+                selected.clear();
+            }
         }
-        return writeStampCube(filename, nx, ny, selectedCount, selected);
+        if (!selected.empty()) output.append(selected);
+        output.finish(selectedCount);
+        return true;
     }
 
     // ==========================================

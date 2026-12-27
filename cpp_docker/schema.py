@@ -53,9 +53,13 @@ COMMON = OrderedDict([
         ('science_root', ('path', 'Raw Science FITS/FZ archive root.')),
         ('dq_root', ('path', 'Raw DQ FITS/FZ archive root.')),
         ('output_root', ('path', 'Dataset output root; science, dqmask, stamps, result, astrometry and expolists share this mount.')),
+        ('decomtype', ('int', 'Science and DQ archives. 1 uses the same archive, 2 uses separate roots (default).')),
+        ('init_dq', ('int', 'Extract Science only (0) or include DQ images (1, default).')),
+        ('science_ext', ('extension', 'Science FITS extension number or EXTNAME. An empty value disables filtering.')),
+        ('dq_ext', ('extension', 'DQ FITS extension number or EXTNAME. Quote numeric names to preserve them.')),
         ('datasets', ('datasets', 'Comma-separated TARGET:EXPRESSION entries; quoted basename substrings support &&, ||, and parentheses.')),
         ('existing', ('fail|resume|overwrite', 'Existing dataset policy.')),
-        ('f77_max_path', ('nonnegative', 'Maximum generated path length; 0 disables the guard.')),
+        ('f77_max_path', ('nonnegative', 'A positive length limit also disallows whitespace in generated paths. Zero disables both F77 restrictions.')),
     ])),
 ])
 LENSING_COMMON = OrderedDict([
@@ -74,7 +78,8 @@ LENSING_COMMON = OrderedDict([
     ('chipny', ('positive', 'Physical CCD height in pixels; positive.')),
 ])
 LENSING_ADDITIONAL = OrderedDict([
-    ('astrometry_trivial', ('int', 'Astrometry: 0 for Gaia, 1 for identity mapping.')),
+    ('astrometry_trivial', ('int', '0 fits Gaia matches. 1 uses the input linear WCS with zero PU distortion.')),
+    ('astrometry_use_sip', ('int', 'Stage 1 Gaia projection. 0 disables SIP (default), 1 reads valid TAN-SIP coefficients.')),
     ('astrometry_cat_type', ('int', 'Gaia layout: 1 for legacy large tiles, 2 for one-degree tiles.')),
     ('include_flat', ('int', 'Super-flat correction: 0 off, 1 on.')),
     ('include_mask', ('int', 'Mask mode: 0, 1, 2 or 3.')),

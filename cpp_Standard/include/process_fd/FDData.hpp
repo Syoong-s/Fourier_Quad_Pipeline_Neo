@@ -3,6 +3,7 @@
 
 #include "FDConfig.hpp"
 
+#include <algorithm>
 #include <vector>
 
 // ==========================================
@@ -30,20 +31,55 @@ struct FDData {
     std::vector<int>   labels;
 
     // ==========================================
-    // Function: Allocate all per-source FD arrays to one shared capacity.
-    // Method: Resize every aligned field together so a single source index
-    //         addresses shear and metadata consistently.
+    // Function: Grow aligned source fields for the active FD mode
+    // Method: Allocate only on demand. The configured bound applies to accepted
+    //         rows, so a manager or an idle worker consumes no catalogue space.
     // ==========================================
     void reserve(int capacity) {
-        x1.resize(capacity); x2.resize(capacity);
-        y1.resize(capacity); y2.resize(capacity);
-        de1.resize(capacity); de2.resize(capacity);
-        ww.resize(capacity);
-        star_mag.resize(capacity);
-        sizerel.resize(capacity); src_snr.resize(capacity);
-        rra.resize(capacity); ddec.resize(capacity);
-        iexpo.resize(capacity); snrf.resize(capacity);
-        labels.resize(capacity);
+        const auto grow = [capacity](auto& column) {
+            column.reserve(capacity);
+            column.resize(capacity);
+        };
+        grow(x1); grow(x2);
+        grow(y1); grow(y2);
+        grow(de1); grow(de2);
+        grow(star_mag);
+        grow(sizerel); grow(src_snr);
+        if constexpr (FDConfig::FD_USE_SWSE_DATA) grow(ww);
+        if constexpr (FDConfig::FD_PER_EXPOSURE_STAR_BAR) {
+            grow(iexpo); grow(snrf);
+        }
+        if constexpr (FDConfig::FD_USE_JACKKNIFE) {
+            grow(rra); grow(ddec);
+        }
+    }
+
+    // ==========================================
+    // Function: Make room for one additional accepted row
+    // Method: Double the active extent up to the per-rank limit. Keep the
+    //         current row index unchanged until every field has been stored.
+    // ==========================================
+    bool ensureRow() {
+        if (ng >= FDConfig::nmax_per_core) return false;
+        if (static_cast<std::size_t>(ng) >= x1.size()) {
+            const int next = ng > FDConfig::nmax_per_core / 2
+                ? FDConfig::nmax_per_core : std::max(1024, ng * 2);
+            reserve(std::min(FDConfig::nmax_per_core, next));
+        }
+        return true;
+    }
+
+    // ==========================================
+    // Function: Release fields consumed by the stellar-locus selection
+    // Method: Leave only compacted estimators and optional sky coordinates.
+    // ==========================================
+    void finishSelection() {
+        std::vector<float>().swap(star_mag);
+        std::vector<float>().swap(sizerel);
+        std::vector<float>().swap(src_snr);
+        std::vector<float>().swap(snrf);
+        std::vector<float>().swap(ww);
+        std::vector<int>().swap(iexpo);
     }
 };
 

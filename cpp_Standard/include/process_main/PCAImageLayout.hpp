@@ -2,9 +2,44 @@
 #define PCA_IMAGE_LAYOUT_HPP
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 
 namespace PCAImageLayout {
+
+// ==========================================
+// Function: Accumulate a block's first and second moments in sample order
+// Method: Update adjacent covariance columns together. Each lane sums the
+//         samples in the original order before adding the block total. Use
+//         symmetry only for the product of the two finite residual pixels.
+// ==========================================
+inline void accumulateBlock(int samples, int pixels, const double* block,
+                            double* sum, double* sumProducts) {
+    for (int i = 0; i < samples; ++i) {
+        const auto* row = block + static_cast<std::size_t>(i) * pixels;
+        for (int j = 0; j < pixels; ++j) sum[j] += row[j];
+    }
+
+    constexpr int width = 64;
+    for (int j = 0; j < pixels; ++j) {
+        for (int first = j; first < pixels; first += width) {
+            const int count = std::min(width, pixels - first);
+            std::array<double, width> products{};
+            for (int i = 0; i < samples; ++i) {
+                const auto* row = block + static_cast<std::size_t>(i) * pixels;
+                const double left = row[j];
+                for (int lane = 0; lane < count; ++lane) {
+                    products[lane] += left * row[first + lane];
+                }
+            }
+            for (int lane = 0; lane < count; ++lane) {
+                const int k = first + lane;
+                sumProducts[static_cast<std::size_t>(j) * pixels + k] += products[lane];
+                if (j != k) sumProducts[static_cast<std::size_t>(k) * pixels + j] += products[lane];
+            }
+        }
+    }
+}
 
 // ==========================================
 // Function: Copy one residual stamp into a PCA sample row

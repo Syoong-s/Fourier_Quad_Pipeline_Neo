@@ -22,7 +22,7 @@ Edit `cpp_docker/project.json` to map your host directories into container paths
 | :--- | :--- |
 | `source` | Path to the C++ Makefile directory (`"../cpp_Standard"`). |
 | `image` | OCI toolchain image reference (pin a tag or `@sha256:...` digest for production). |
-| `ranks` | MPI process count for `fqctl.py run` (minimum `2`). |
+| `ranks` | MPI process count for `fqctl.py run` (minimum `1`). A single rank reads and measures its own FD input. |
 | `build_jobs` | Parallel compiler jobs (`make -j`) during `fqctl.py build`. |
 | `run_directory` | Output directory for generated `pipeline.ini` and `cpppipeline.env` (outside the source tree). |
 | `mounts` | List of host-to-container bind mounts (`host`, `container`, `mode`, optional `create`). |
@@ -81,6 +81,7 @@ python3 cpp_docker/fqctl.py run --json /shared/project/project.json
 
 **Execution Guarantees:**
 - Launches `mpirun -np <ranks> /workspace/src_pipe/Fourier_Quad_Pipe --config /fq-config/pipeline.ini`.
+- Defaults to `OMPI_MCA_plm=isolated` for a local Docker run so that Open MPI can launch all ranks in one container without SSH. An explicit value in `environment` takes precedence. The default is absent from the generated HPC environment.
 - Mounts the C++ source tree and generated INI **read-only** (`ro`) during execution.
 - Runs under your host `UID:GID` so output files written to `rw` mounts have normal host ownership.
 

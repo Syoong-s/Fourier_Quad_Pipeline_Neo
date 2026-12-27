@@ -294,15 +294,16 @@ void writeAtomic(const fs::path& path, const std::string& content) {
 }
 
 // ==========================================
-// Function: Reject paths the legacy F77 reader cannot consume safely
-// Method: Enforce no whitespace and the configured fixed-character limit.
+// Function: Validate generated paths for line-based lists and optional F77 use
+// Method: Reject control characters. The native reader accepts embedded
+//         spaces in a path. Enable the legacy restrictions with a positive limit.
 // ==========================================
 void validatePipelinePath(const fs::path& path, int f77_max_path) {
     const std::string text = path.string();
-    if (std::any_of(text.begin(), text.end(), [](unsigned char character) {
-            return std::isspace(character) != 0;
+    if (std::any_of(text.begin(), text.end(), [f77_max_path](unsigned char ch) {
+            return std::iscntrl(ch) || (f77_max_path > 0 && std::isspace(ch));
         })) {
-        throw std::runtime_error("pipeline path contains whitespace: " + text);
+        throw std::runtime_error("unsupported character in pipeline path: " + text);
     }
     if (f77_max_path > 0 && text.size() > static_cast<std::size_t>(f77_max_path)) {
         throw std::runtime_error("pipeline path exceeds the configured F77 limit: " + text);
@@ -372,7 +373,7 @@ void publishPipelineLists(const Config& config, const fs::path& target_root,
         if (list_input.bad()) {
             throw std::runtime_error("I/O failure reading per-exposure list: " + list_path.string());
         }
-        top_list << '"' << list_path.string() << '"' << "     " << chip_count << '\n';
+        top_list << std::quoted(list_path.string()) << "     " << chip_count << '\n';
     }
 
     const fs::path top_path = config.output_root / ("expo_" + config.target + ".list");
@@ -615,7 +616,7 @@ void normalizeAndValidateConfig(Config& config) {
     else if (config.decom_type == 1) config.dq_root = config.science_root;
     else config.dq_root = PathUtils::normalizedAbsolute(config.dq_root);
     config.output_root = PathUtils::normalizedAbsolute(config.output_root);
-    validatePipelinePath(config.output_root / config.target, 0);
+    validatePipelinePath(config.output_root / config.target, config.f77_max_path);
 }
 
 // ==========================================

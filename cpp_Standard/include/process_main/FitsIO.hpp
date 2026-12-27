@@ -4,6 +4,7 @@
 #include "process_main/SkyProfiles.hpp"
 
 #include <array>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -54,6 +55,47 @@ namespace FitsIO {
             return nx == expectedNx && ny == expectedNy
                 && count == expectedCount;
         }
+    };
+
+    struct CubeFile;
+
+    // ==========================================
+    // Class: Read bounded ranges of a validated stamp cube
+    // Method: Keep one CFITSIO handle and use zero-based plane offsets.
+    // ==========================================
+    class StampCubeReader {
+    public:
+        StampCubeReader();
+        ~StampCubeReader();
+        bool open(const std::string& filename, StampCubeShape& shape);
+        bool read(std::size_t first, int count, std::vector<float>& stamps);
+        bool readSelected(const std::vector<int>& indices, std::vector<float>& stamps);
+        bool close();
+    private:
+        bool readPlanes(std::size_t first, std::size_t pixels, float* destination);
+        std::unique_ptr<CubeFile> file_;
+        StampCubeShape shape_;
+    };
+
+    // ==========================================
+    // Class: Stream stamp planes to a single FITS image
+    // Method: Keep the known depth for FFTs. For a selection of unknown size
+    //         (count=0), grow the image in batches and validate at finish.
+    // ==========================================
+    class StampCubeWriter {
+    public:
+        StampCubeWriter(const std::string& filename, int nx, int ny, int count = 0);
+        ~StampCubeWriter();
+        void append(const std::vector<float>& stamps);
+        void finish(int count);
+    private:
+        void write(const std::vector<float>& stamps);
+        std::unique_ptr<CubeFile> file_;
+        std::string filename_;
+        StampCubeShape shape_;
+        std::size_t planeSize_ = 0;
+        int written_ = 0;
+        std::vector<float> buffer_;
     };
 
     // Utility to print cfitsio errors

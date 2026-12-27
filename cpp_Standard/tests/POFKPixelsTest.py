@@ -3,6 +3,7 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 from astropy.io import fits
@@ -92,6 +93,29 @@ class POFKPixelsTest(unittest.TestCase):
         fits.PrimaryHDU().writeto(self.stamps)
         worker.compress(self.stamps, self.info, self.psf, self.out)
         self.assertIn("# status=empty", self.out.read_text())
+
+    # ==========================================
+    # Function: Verify the multi-chip CLI keeps every CCD independent
+    # Method: Check full packet text against a standalone run and follow
+    #         a calibrated CCD with an empty CCD in the same interpreter.
+    # ==========================================
+    def test_chip_batch(self):
+        self.write_point_sources()
+        worker.compress(self.stamps, self.info, self.psf, self.out, 2)
+        reference = self.out.read_bytes()
+        second = self.out.parent / "empty stamps.fits"
+        info = self.out.parent / "empty info.dat"
+        result = self.out.parent / "empty output"
+        info.write_text(STAGE3_HEADER + "\n")
+        fits.PrimaryHDU().writeto(second)
+        self.out.unlink()
+        args = ["worker", "--stamps", self.stamps, "--source-info", self.info,
+                "--psf", self.psf, "--output", self.out, "--mask-radius", 2,
+                "--next-chip", second, info, self.psf, result]
+        with patch.object(sys, "argv", list(map(str, args))):
+            worker.main()
+        self.assertEqual(self.out.read_bytes(), reference)
+        self.assertIn("# status=empty", result.read_text())
 
     # ==========================================
     # Function: Verify per-row flux, RMS and quality flags without auxiliary products

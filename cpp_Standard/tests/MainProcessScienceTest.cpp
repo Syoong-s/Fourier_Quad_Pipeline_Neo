@@ -6,6 +6,7 @@
 #include "process_main/PSFModel.hpp"
 #include "process_main/PSFMorphology.hpp"
 #include "process_main/SourceExtractor.hpp"
+#include "process_main/UniversalUtils.hpp"
 
 #include <fitsio.h>
 #include <algorithm>
@@ -16,6 +17,7 @@
 #include <iostream>
 #include <limits>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -679,6 +681,79 @@ void checkLocalNoiseCalibration() {
 }
 
 // ==========================================
+// Function: Check both scan directions at and beyond 64-pixel boundaries
+// Method: Require the original column-first order, diagonal growth and a
+//         complete mask on a non-square image with two partial final words.
+// ==========================================
+void checkIslandOrder(const std::filesystem::path& root) {
+    constexpr int nx = 135, ny = 131;
+    const std::vector<std::pair<int,int>> centers{{5,128}, {63,63}, {63,99}, {124,8}, {133,129}};
+    const auto dir = root / "islands";
+    std::filesystem::create_directories(dir / "stamps/cat_Orig/test");
+    std::vector<float> image(nx * ny);
+    std::vector<int> expected(image.size(), 1);
+    for (const auto& [x,y] : centers) {
+        for (int j = -1; j <= 1; ++j) {
+            for (int i = -1; i <= 1; ++i) {
+                const int k = (y+j)*nx + x+i;
+                image[k] = (i || j) ? 5.f : 10.f;
+                expected[k] = 2;
+            }
+        }
+    }
+    // This group touches the second object only across a diagonal.
+    for (int d = 2; d <= 5; ++d) {
+        image[(63+d)*nx + 63+d] = 5.f;
+        expected[(63+d)*nx + 63+d] = 2;
+    }
+    image[0] = 30.f;
+    expected[0] = 0;
+    image[2] = std::numeric_limits<float>::infinity();
+    for (int mode : {1, 2}) {
+        std::vector<int> mask(image.size(), 1);
+        mask[0] = 0;
+        SourceExtractor::StampNoise sigma;
+        sigma.plane.assign(image.size(), 1.f);
+        int error = 0;
+        SourceExtractor::getExpoCatalog(dir.string(), "test_1", nx, ny, 1, mode,
+                                        sigma, mask, image, error);
+        require(error == 0 && mask == expected, "island membership or edge mask changed");
+        std::ifstream raw(dir / "stamps/cat_Orig/test/test_1.cat");
+        std::string header;
+        std::getline(raw, header);
+        double x, y, area, half, sig, total, flux, peak, radius;
+        for (const auto& [cx,cy] : centers) {
+            require((raw >> x >> y >> area >> half >> sig >> total >> flux >> peak >> radius)
+                        && x == cx+1 && y == cy+1 && area == (cx == 63 && cy == 63 ? 13 : 9),
+                    "island seed order or diagonal membership changed");
+        }
+        require(!(raw >> x), "duplicate detection in a partial word");
+    }
+}
+
+// ==========================================
+// Function: Check plane fits across repeated and changing sample geometries
+// Method: Compare every coefficient and covariance with an uncached solve.
+//         Include a different shape with the same number of points.
+// ==========================================
+void checkPlaneReuse() {
+    UniversalUtils::PlaneFitCache cache;
+    for (int k : {1, 2, 3, 4, 1}) {
+        std::vector<Point3D> points;
+        for (int i = 0; i < 35; ++i) {
+            const int width = k >= 3 ? 7 : 5;
+            points.push_back({double(i % width), double(i / width), std::sin(0.3 * k * i)});
+        }
+        std::array<double, 6> expectedCov{}, actualCov{};
+        double a, b, c, x, y, z;
+        require(UniversalUtils::findSlope2D(points, a, b, c, &expectedCov) &&
+                UniversalUtils::findSlope2D(points, x, y, z, &actualCov, &cache) &&
+                a == x && b == y && c == z && expectedCov == actualCov,
+                "stale plane geometry, data or residual variance");
+    }
+}
+
+// ==========================================
 // Function: Trace one threshold crossing through both Stage 3 catalogues
 // Method: Plant weak sources and marginal PSF candidates on opposite
 //         amplifiers. Test both orders of significance and sky projection
@@ -799,6 +874,19 @@ void checkDetectionSigma(const std::filesystem::path& root) {
             std::getline(star, header);
             require((star >> id >> x >> y >> flux) && x == expected + 1 && y == bright + 1 &&
                     flux >= LensingConfig::SNR_PSF, "wrong PSF candidate selected");
+            if (!projected) {
+                // Every test row corresponds to an existing plane. Only the
+                // last has a finite SNR with a positive half-light area.
+                star.close();
+                src.close();
+                std::ofstream(out / "stamps/dat_SrcInfo/test/test_1_source_info.dat")
+                    << "header\n1 22 42 1 1 1 1 0 0 0\n2 22 42 1 1 1 1 100 0 0\n"
+                    << "3 22 42 1 1 1 1 " << 2 * LensingConfig::SNR_PSF << " 1 0\n";
+                se::genStarCandidate(out.string(), "test_1", stars, code);
+                std::ifstream kept(out / "stamps/dat_StarCanInfo/test/test_1_star_can_info.dat");
+                require(stars == 1 && std::getline(kept, header) && (kept >> id) && id == 3,
+                        "zero-area candidate admitted to PSF selection");
+            }
         }
         if (mode == 2) {
             // Hold the blind catalogue and the fitted sky fixed. Put each
@@ -831,6 +919,47 @@ void checkDetectionSigma(const std::filesystem::path& root) {
                         "projected threshold did not preserve the published local sigma and S/N");
             }
             require(faint == 1, "incorrect marginal projected membership");
+        }
+        if (mode == 2) {
+            // A late row in a second tile removes the first bright island.
+            // Repeat with a wide row that forces the bounded cache to replay.
+            const auto position = [&](int cx, double zp) {
+                double a, d, px = cx + 1.2, py = bright + .9;
+                Astrometry::coordinateTransferPU(a, d, px, py, 1, pix, cd, ref, pu, LensingConfig::npd);
+                std::ostringstream line;
+                line << std::setprecision(16) << a << ' ' << d << ' ' << zp;
+                return line.str();
+            };
+            const std::string other = (root / "second.cat").string();
+            const std::string first = (root / "first.cat").string();
+            const std::string retained = position(right, 0.2);
+            std::ofstream(first) << "ra dec zp\nbroken\n151 1 0.2\n"
+                                 << position(left, 0.2) << '\n' << retained << '\n';
+            for (bool wide : {false, true}) {
+                std::ofstream(other) << "second header\n" << position(left, 0.9)
+                                     << (wide ? std::string(9 * 1024 * 1024, ' ') : "") << '\n';
+                auto labels = mask;
+                int accepted = 0;
+                NumericalRecipes::seedRandom(811);
+                se::genSourceExtCatalog(out.string(), {first, other}, 2, "test_1", nx, ny,
+                                        image, labels, sigma, pix, cd, ref, pu, accepted, code);
+                require(accepted == 1 && labels[bright * nx + left] == 0 &&
+                        labels[bright * nx + right] == 2, "cross-tile deblending failed");
+                std::ifstream rows(out / "stamps/dat_SrcInfo/test/test_1_source_info.dat");
+                std::ifstream originals(out / "stamps/cat_Orig/test/test_1_orig.cat");
+                std::string line;
+                int id = 0;
+                require(std::getline(rows, line) && (rows >> id) && id == 3 &&
+                        std::getline(originals, line) && line == "ra dec zp" &&
+                        std::getline(originals, line) && line == retained &&
+                        !std::getline(originals, line), "projected ID, row or header changed");
+            }
+            int accepted = -1, rejected = 1;
+            se::genSourceExtCatalog(out.string(), {}, 0, "test_1", nx, ny, image, mask,
+                                    sigma, pix, cd, ref, pu, accepted, rejected);
+            std::ifstream empty(out / "stamps/cat_Orig/test/test_1_orig.cat");
+            require(accepted == 0 && std::getline(empty, header) && header == "# invalid astrometry" &&
+                    !std::getline(empty, header), "rejected WCS left stale projected rows");
         }
     }
 }
@@ -881,6 +1010,7 @@ int main(int argc, char** argv) {
         require(argc == 2, "provide a private test directory");
         auto config = makeDefaultRuntimeConfig();
         config.lensing.ccd_split = 2;
+        config.lensing.deblending = 1;
         std::string error;
         require(applyRuntimeConfigText("[lensing]\next_cat=1\ndetection_sigma_type=2\nprojected_sigma_tau=0.01\n",
                                        "projection.ini",config,error), "configure projection shrinkage");
@@ -895,6 +1025,8 @@ int main(int argc, char** argv) {
         checkBlanks();
         checkLocalBlanks();
         checkLocalNoiseCalibration();
+        checkPlaneReuse();
+        checkIslandOrder(argv[1]);
         checkDetectionSigma(argv[1]);
         checkSourceFill();
         checkFitWeights();

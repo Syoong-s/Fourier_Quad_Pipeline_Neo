@@ -95,9 +95,14 @@ namespace Astrometry {
     // Helpers inside proc_astrometry.f
     void getAstrometryTrivial(const std::vector<std::string>& imageFiles, int nchip, const std::string& dirOutput);
     void getAstrometry(const std::vector<std::string>& imageFiles, int nchip, const std::string& dirOutput);
-    void readAstrometryPara(const std::string& filename, int ccdnum,
-                            double cRPIX[2], double cD[2][2], double cRVAL[2],
-                            double PU[2][LensingConfig::npd], int npd, int& procError);
+    // ==========================================
+    // Type: Distinguish a failed fit from an inaccessible WCS
+    // Method: Only an explicit rejection permits a projected chip to be skipped.
+    // ==========================================
+    enum class HeaderStatus { Valid, Rejected, Unavailable };
+    HeaderStatus readAstrometryPara(const std::string& filename, int ccdnum,
+                                    double cRPIX[2], double cD[2][2], double cRVAL[2],
+                                    double PU[2][LensingConfig::npd], int npd);
 }
 
 #endif // ASTROMETRY_HPP

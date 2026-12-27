@@ -5,11 +5,12 @@ from tempfile import TemporaryDirectory
 import unittest
 
 import numpy as np
+from scipy.fft import irfft2, rfft2
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src/process_main/pofk"))
 from empirical import EmpiricalPSF, measure_stamp, redistribute_masked_weights, UnavailablePSF
-from response import EmpiricalOperator, solve_empirical_kernels
+from response import EmpiricalOperator, _finite_convolution, solve_empirical_kernels
 
 
 def iterative_interpolation(masked, radius):
@@ -37,6 +38,23 @@ def iterative_interpolation(masked, radius):
 
 
 class POFKEmpiricalTest(unittest.TestCase):
+    # ==========================================
+    # Function: Validate the separable FFT over varying active sets
+    # Method: Compare both normal and inverse spectra to the full 2D padded transform.
+    # ==========================================
+    def test_finite_convolution(self):
+        rng = np.random.default_rng(3301)
+        gram = np.abs(rfft2(rng.normal(size=(128, 128))))**2 / 128**2
+        for count in (1, 3, 7, 37):
+            padded = np.zeros((count, 128, 128))
+            padded[:, :64, :64] = rng.normal(size=(count, 64, 64))
+            padded[0, 0, 0], padded[0, 63, 63] = 3., -4.
+            for spectrum in (gram, 1./(.0007 + gram)):
+                expected = irfft2(rfft2(padded)*spectrum, s=(128, 128))
+                observed = _finite_convolution(padded[:, :64, :64], spectrum)
+                np.testing.assert_allclose(observed, expected[:, :64, :64],
+                                           rtol=2e-13, atol=2e-13)
+
     def test_iterative_mask_weights(self):
         rng = np.random.default_rng(412)
         weights = rng.normal(size=(6, 9, 11))

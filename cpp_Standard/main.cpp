@@ -60,12 +60,17 @@ std::string resolveExposureList(const RuntimeConfig& config,const InitConfig::Da
     }
     return PathUtils::normalizedAbsolute(path).string();
 }
+// ==========================================
+// Function: Derive the default output root for the FD writer
+// Method: Read the first accessible exposure with the same line parser
+//         used by main and rearr, including unquoted paths with spaces.
+// ==========================================
 std::string deriveDatasetRootFromExpoList(const std::string& list) {
     std::vector<ExposureList::Entry> exposures; std::string error;
     if (!ExposureList::loadPipelineList(list,exposures,0,error)) return "";
     for (const auto& exposure:exposures) {
         std::vector<std::string> images;
-        if (!ExposureList::loadPathList(exposure.path,images,0,error)) continue;
+        if (!ExposureList::loadImageList(exposure.path,images,error,true)) continue;
         std::filesystem::path root;
         if (!PathUtils::parentAtLevel(images.front(),3,root,error)) continue;
         return PathUtils::normalizedAbsolute(root).string();
@@ -190,7 +195,8 @@ int main(int argc,char* argv[]) {
                 fd_expo_list=std::filesystem::absolute(list_dir/runtime_config.process.rearranged_expo_list_filename)
                     .lexically_normal().string();
             } else fd_expo_list=runtime_config.process.fd_expo_list;
-            const auto dataset_root=deriveDatasetRootFromExpoList(selected_exposure_list);
+            // Only rank zero constructs and writes the FD output directory.
+            const auto dataset_root=rank==0 ? deriveDatasetRootFromExpoList(selected_exposure_list) : std::string{};
             if (rank==0) std::cout<<"Running process_fd: expo_list="<<fd_expo_list<<" dataset_root="<<dataset_root<<std::endl;
             return_code=process_fd(fd_expo_list,runtime_config,dataset_root,*external_layout);
         }

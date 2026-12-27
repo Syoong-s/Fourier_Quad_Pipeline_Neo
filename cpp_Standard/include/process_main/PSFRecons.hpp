@@ -7,8 +7,9 @@
 #include "process_main/LinearSolve.hpp"
 
 namespace PSFRecons {
-    // Stage 6 main entry: coordinates PSF fitting and reconstruction across chips and exposures
+    // Stage 5 coordinates fitting and reconstruction across chips and exposures.
     void chipPSFRecons(int nexpo);
+    void loadPcaModel();
 
     // ==========================================
     // Function: Fit residual PCA for one physical CCD
@@ -22,6 +23,10 @@ namespace PSFRecons {
     // Hierarchical PSF model reconstruction at a specific position (x, y) on a CCD chip
     void getPSFModelHierarchical(int i_ccd, double x, double y, float refactor, 
                                  const std::vector<double>& local_coe, std::vector<float>& psf_model);
+
+    // Add the residual layer in place after evaluating the polynomial quality.
+    void addPcaResidual(int ccd, double x, double y, float refactor,
+                        std::vector<float>& model, std::vector<float>& scratch);
 
     // PSF interpolation with covariance matrix (future use: error propagation)
     LinearSolve::SolveStatus itpNormPSFCov(

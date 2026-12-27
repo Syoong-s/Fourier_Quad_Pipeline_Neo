@@ -16,7 +16,7 @@ namespace LensingConfig {
     constexpr int chipny = 4094;  // Science CCD height used for PSF coordinates.
 
     // Stage control parameters
-    constexpr int ASTROMETRY_trivial = 0;  // Use Gaia astrometry; one selects identity mapping.
+    constexpr int ASTROMETRY_trivial = 0;  // 0 fits Gaia matches. 1 keeps the linear WCS with zero PU.
     constexpr int ASTROMETRY_use_sip = 0;  // Set to 1 to apply FITS SIP distortion to the initial Gaia projection.
     // ==========================================
     // Configuration: Astrometric reference catalog layout
@@ -98,12 +98,12 @@ namespace LensingConfig {
     constexpr double psf_loo_min_denom = 1.0e-6;  // Minimum leave-one-out denominator.
     // ==========================================
 
-    constexpr int step_psf = 100;  // PSF star spatial sampling step.
+    constexpr int step_psf = 100;  // Hybrid grid spacing, at least ns + 2 for metadata.
     constexpr int deblending = 1;  // Enable source deblending when one.
-    constexpr int n_neighbor = 5;  // Neighbor count used by deblending.
+    constexpr int n_neighbor = 5;  // Nearest fitted stars for hybrid PSF residuals.
 
     constexpr int PSF_type = 1;  // One selects local polynomial; two selects hybrid PSF.
-    constexpr int PSF_Ms = 0;  // Enable PCA/multi-scale PSF reconstruction when one.
+    constexpr int PSF_Ms = 0;  // Apply PCA residuals only to internal type 1 fits.
     // ==========================================
     
     // Stamp dimensions
@@ -124,7 +124,7 @@ namespace LensingConfig {
     // Maximum number of flux-ranked image detections passed to astrometric pattern matching.
     // This is a scientific selection limit, not a catalog-storage capacity limit.
     constexpr int n_user_max = 500;  // Bright detections used for astrometric matching.
-    constexpr int ngal_max = 2000;  // Initial galaxy-vector reservation hint.
+    constexpr int ngal_max = 2000;  // Initial projected-candidate reservation hint during deblending.
     constexpr int nstar_max = 1000;  // Initial star-vector reservation hint.
     constexpr int src_npara = 12;  // Source-catalog metadata field count.
 
@@ -287,6 +287,7 @@ namespace LensingConfig {
                   "AstroCatType must be 1 or 2");
     static_assert(ASTROMETRY_use_sip == 0 || ASTROMETRY_use_sip == 1,
                   "ASTROMETRY_use_sip must be 0 or 1");
+    static_assert(nblocks > 0, "PCA requires at least one spatial block per axis");
     static_assert(PreprocsType == 1 || PreprocsType == 2,
                   "PreprocsType must be 1 or 2");
     static_assert(DetectionSigmaType == 1 || DetectionSigmaType == 2,

@@ -40,7 +40,7 @@ namespace PreProcess {
                 const std::vector<int>& weight, double& aa, double& bb, double& cc, int& ierror,
                 double sig_scale);
 
-    void locateDefects(int nx, int ny, const std::vector<float>& array, std::vector<float>& normap,
+    void locateDefects(int nx, int ny, std::vector<float> map, std::vector<float>& normap,
                        std::vector<int>& weight, int area_max, int area_thresh, int& ierror,
                        int ccd_split = 2);
 

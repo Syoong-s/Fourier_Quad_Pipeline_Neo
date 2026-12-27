@@ -16,10 +16,6 @@ namespace SourceExtractor {
     bool buildSigmaMap(int nx, int ny, int ccdSplit, const std::vector<double>& coefficients,
                        std::vector<float>& sigmap);
     
-    void deBlending(const std::vector<std::string>& sortFile, int sortNum, int nx, int ny, std::vector<int>& weight,
-                    const double cRPIX[2], const double cD[2][2], const double cRVAL[2],
-                    const double PU[2][LensingConfig::npd], int& procError);
-                    
     void fillPatch(int nx, int ny, std::vector<int>& map, int ix, int iy, int old_v, int new_v);
     
     // Blind detection and its catalogue use the same significance.

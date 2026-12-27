@@ -23,14 +23,23 @@ bool loadPipelineList(const std::string& filename,
                       std::string& error);
 
 // ==========================================
-// Function: Load a path-only exposure list
-// Method: Parse whitespace-delimited paths in file order and enforce a
-//         caller-supplied entry limit.
+// Function: Load a path-only partition list
+// Method: Accept whitespace-delimited tokens and double-quoted paths.
 // ==========================================
 bool loadPathList(const std::string& filename,
                   std::vector<std::string>& paths,
                   std::size_t max_entries,
                   std::string& error);
+
+// ==========================================
+// Function: Read image paths published by the initializer
+// Method: Preserve internal spaces in each line. Dataset discovery needs
+//         only the first non-empty record of an exposure.
+// ==========================================
+bool loadImageList(const std::string& filename,
+                   std::vector<std::string>& images,
+                   std::string& error,
+                   bool first_only = false);
 
 }  // namespace ExposureList
 

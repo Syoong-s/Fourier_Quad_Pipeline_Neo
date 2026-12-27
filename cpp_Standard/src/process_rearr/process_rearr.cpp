@@ -3,9 +3,9 @@
 #include "general/ExposureList.hpp"
 #include "general/MPIUtils.hpp"
 #include "general/MPIScheduler.hpp"
+#include "general/NumericRow.hpp"
 #include "general/PathUtils.hpp"
 #include "process_rearr/CatalogRearranger.hpp"
-#include "general/MPIScheduler.hpp"
 #include "ProcessRearrConfig.hpp"
 
 #include <mpi.h>
@@ -43,12 +43,13 @@ struct PreparedInputs {
 };
 
 // ==========================================
-// Structure: Store locally read rows in contiguous column-major-independent form
+// Structure: Store locally read rows in pages across exposure boundaries
 // Method: Keep row-major values plus deterministic source keys while counting
 //         skipped files and malformed records for the collective report.
 // ==========================================
 struct LocalRows {
-    std::vector<double> values;
+    explicit LocalRows(std::size_t columns) : values(columns) {}
+    ProcessRearr::CatalogRows values;
     std::vector<std::uint64_t> source_exposures;
     std::vector<std::uint64_t> source_rows;
     std::uint64_t missing_catalogs = 0;
@@ -56,34 +57,46 @@ struct LocalRows {
 };
 
 // ==========================================
-// Structure: Describe row and flattened-element MPI Alltoallv layouts
-// Method: Build row counts first, then validate int-safe value and metadata
-//         multipliers before entering the variable-count collectives.
+// Class: Express each MPI transfer in whole catalog rows
+// Method: Commit contiguous datatypes once for the numeric row and its three
+//         integral keys. MPI displacements no longer scale with row width.
 // ==========================================
-struct TransferPlan {
-    std::vector<int> send_rows;
-    std::vector<int> receive_rows;
-    std::vector<int> send_row_displacements;
-    std::vector<int> receive_row_displacements;
-    std::vector<int> send_values;
-    std::vector<int> receive_values;
-    std::vector<int> send_value_displacements;
-    std::vector<int> receive_value_displacements;
-    std::vector<int> send_metadata;
-    std::vector<int> receive_metadata;
-    std::vector<int> send_metadata_displacements;
-    std::vector<int> receive_metadata_displacements;
-    int total_send_rows = 0;
-    int total_receive_rows = 0;
+struct RowTypes {
+    MPI_Datatype values = MPI_DATATYPE_NULL;
+    MPI_Datatype keys = MPI_DATATYPE_NULL;
+    RowTypes() = default;
+    RowTypes(const RowTypes&) = delete;
+    RowTypes& operator=(const RowTypes&) = delete;
+
+    // ==========================================
+    // Function: Construct the row types for a collective exchange
+    // Method: Commit the numeric payload and the three integer keys separately.
+    // ==========================================
+    bool create(int columns) {
+        return MPI_Type_contiguous(columns, MPI_DOUBLE, &values) == MPI_SUCCESS
+            && MPI_Type_commit(&values) == MPI_SUCCESS
+            && MPI_Type_contiguous(3, MPI_UINT64_T, &keys) == MPI_SUCCESS
+            && MPI_Type_commit(&keys) == MPI_SUCCESS;
+    }
+
+    // ==========================================
+    // Function: Release both MPI types after the last exchange
+    // Method: Free only handles created during setup, including partial failures.
+    // ==========================================
+    ~RowTypes() {
+        if (values != MPI_DATATYPE_NULL) MPI_Type_free(&values);
+        if (keys != MPI_DATATYPE_NULL) MPI_Type_free(&keys);
+    }
 };
 
 // ==========================================
 // Structure: Store rows owned by this rank after MPI redistribution
-// Method: Keep the numeric table flat while unpacking partition and stable
+// Method: Retain the numeric table while unpacking partition and stable
 //         source keys into parallel arrays used by sorting and output.
 // ==========================================
 struct ReceivedRows {
-    std::vector<double> values;
+    explicit ReceivedRows(std::size_t columns) : values(columns) {}
+    ProcessRearr::CatalogRows values;
     std::vector<int> partitions;
     std::vector<std::uint64_t> source_exposures;
     std::vector<std::uint64_t> source_rows;
@@ -156,41 +169,32 @@ bool resolveCatalogPathFromImage(const std::string& exposure_list_path,
                                  fs::path& dataset_root,
                                  fs::path& catalog_path,
                                  std::string& error) {
-    std::ifstream input(exposure_list_path);
-    if (!input.is_open()) {
-        error = "process_rearr cannot open per-exposure list: "
-                + exposure_list_path;
+    std::vector<std::string> images;
+    if (!ExposureList::loadImageList(exposure_list_path, images, error, true)) {
+        error = "process_rearr " + error;
         return false;
     }
-    std::string line;
-    while (std::getline(input, line)) {
-        line = stripMatchingQuotes(trimWhitespace(line));
-        if (line.empty()) {
-            continue;
-        }
-        const fs::path image_path(line);
-        fs::path great_grandparent;
-        if (!PathUtils::parentAtLevel(
-                image_path, 3, great_grandparent, error)) {
-            error = "process_rearr image path has fewer than three parent "
-                    "levels: " + line;
-            return false;
-        }
-        dataset_root = PathUtils::normalizedAbsolute(great_grandparent);
-        const std::string basename = image_path.filename().string();
-        const std::size_t underscore = basename.find_last_of('_');
-        if (underscore == std::string::npos || underscore == 0) {
-            error = "process_rearr image basename lacks an exposure suffix: "
-                    + basename;
-            return false;
-        }
-        const std::string prefix = basename.substr(0, underscore);
-        catalog_path = dataset_root / "result" / (prefix + "_all.cat");
-        error.clear();
-        return true;
+    const auto& line = images.front();
+    const fs::path image_path(line);
+    fs::path great_grandparent;
+    if (!PathUtils::parentAtLevel(
+            image_path, 3, great_grandparent, error)) {
+        error = "process_rearr image path has fewer than three parent "
+                "levels: " + line;
+        return false;
     }
-    error = "process_rearr per-exposure list is empty: " + exposure_list_path;
-    return false;
+    dataset_root = PathUtils::normalizedAbsolute(great_grandparent);
+    const std::string basename = image_path.filename().string();
+    const std::size_t underscore = basename.find_last_of('_');
+    if (underscore == std::string::npos || underscore == 0) {
+        error = "process_rearr image basename lacks an exposure suffix: "
+                + basename;
+        return false;
+    }
+    const std::string prefix = basename.substr(0, underscore);
+    catalog_path = dataset_root / "result" / (prefix + "_all.cat");
+    error.clear();
+    return true;
 }
 
 // ==========================================
@@ -325,16 +329,16 @@ bool readCatalogJob(const PreparedInputs& prepared,
     }
 
     std::string line;
+    std::vector<double> parsed;
     std::uint64_t line_number = 1;
     while (std::getline(input, line)) {
         ++line_number;
-        if (trimWhitespace(line).empty()) {
+        if (line.find_first_not_of(" \t\r\n\f\v") == std::string::npos) {
             continue;
         }
-        std::vector<double> parsed;
         std::string row_error;
-        if (!ProcessRearr::parseCatalogRow(line, schema.all_columns,
-                                           parsed, row_error)) {
+        if (!NumericRow::tryDecimal(line, schema.all_columns, parsed)
+            && !ProcessRearr::parseCatalogRow(line, schema.all_columns, parsed, row_error)) {
             ++rows.malformed_rows;
             if (ProcessRearrConfig::SKIP_MALFORMED_ROWS) {
                 continue;
@@ -343,52 +347,13 @@ bool readCatalogJob(const PreparedInputs& prepared,
                     + ": " + row_error;
             return false;
         }
-        rows.values.insert(rows.values.end(), parsed.begin(), parsed.end());
+        rows.values.append(parsed);
         rows.source_exposures.push_back(static_cast<std::uint64_t>(exposure));
         rows.source_rows.push_back(line_number);
     }
     if (input.bad()) {
         error = "I/O error while reading catalog: " + catalog_path;
         return false;
-    }
-    error.clear();
-    return true;
-}
-
-// ==========================================
-// Function: Bin all local rows on the full-sky grid
-// Method: Reuse the validated layout and preserve each row's tile index for
-//         later partition lookup without recomputing coordinate boundaries.
-// ==========================================
-bool binLocalRows(const LocalRows& rows,
-                  const PipelineCatalog::RearrCatalogSchema& schema,
-                  std::vector<std::uint64_t>& tile_counts,
-                  std::vector<std::size_t>& row_tiles,
-                  std::string& error) {
-    tile_counts.assign(ProcessRearrConfig::SKY_TILE_COUNT, 0);
-    const std::size_t row_count = rows.source_rows.size();
-    row_tiles.resize(row_count);
-    if (rows.values.size() != row_count * schema.all_columns) {
-        error = "local row buffer has inconsistent dimensions";
-        return false;
-    }
-
-    for (std::size_t row = 0; row < row_count; ++row) {
-        const double ra =
-            rows.values[row * schema.all_columns + schema.ra_column];
-        const double dec =
-            rows.values[row * schema.all_columns + schema.dec_column];
-        std::size_t tile = 0;
-        if (!ProcessRearr::skyTileIndex(ra, dec, tile, error)) {
-            error = "local row " + std::to_string(row) + ": " + error;
-            return false;
-        }
-        if (tile_counts[tile] == std::numeric_limits<std::uint64_t>::max()) {
-            error = "one sky tile exceeds uint64 row capacity";
-            return false;
-        }
-        ++tile_counts[tile];
-        row_tiles[row] = tile;
     }
     error.clear();
     return true;
@@ -414,27 +379,114 @@ bool sumTileCounts(const std::vector<std::uint64_t>& counts,
 }
 
 // ==========================================
-// Function: Build row counts for destination ranks
-// Method: Map partition p to rank (p-1) mod world_size and reject any invalid
-//         assignment before the first all-to-all collective.
+// Function: Count populated tiles in one word of the sky mask
+// Method: Use the compiler's population count where available. The C++17
+//         fallback clears one set bit per iteration.
 // ==========================================
-bool buildSendRowCounts(const std::vector<int>& row_partitions,
-                        int world_size,
-                        TransferPlan& plan,
-                        std::string& error) {
-    plan.send_rows.assign(static_cast<std::size_t>(world_size), 0);
-    for (const int partition : row_partitions) {
-        if (partition <= 0) {
-            error = "a local row has no positive partition assignment";
+int population(std::uint64_t bits) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_popcountll(bits);
+#else
+    int n = 0;
+    for (; bits; bits &= bits - 1) ++n;
+    return n;
+#endif
+}
+
+// ==========================================
+// Function: Assign rows to weighted sky partitions on every rank
+// Method: Use the union of occupied 0.1 degree bins to construct identical
+//         compact indices. Sum only their weights, split on rank zero and
+//         broadcast the assignments. A single partition needs no sky grid.
+// ==========================================
+bool assignRowPartitions(const LocalRows& rows,
+                         const PipelineCatalog::RearrCatalogSchema& schema,
+                         std::uint64_t total_rows,
+                         std::size_t partition_count,
+                         std::vector<int>& assignments,
+                         std::string& error) {
+    const auto comm = MPIScheduler::state.communicator;
+    const bool root = MPIScheduler::state.rank == 0;
+    const std::size_t n = rows.source_rows.size();
+    bool ok = rows.values.size() == n && rows.values.columns() == schema.all_columns
+              && schema.ra_column < schema.all_columns && schema.dec_column < schema.all_columns;
+    if (!ok) error = "local row buffer has inconsistent dimensions";
+    if (!collectiveSuccess(ok, error, "row-dimensions")) return false;
+    assignments.assign(n, 1);
+    if (partition_count == 1) return true;
+
+    constexpr auto bins = ProcessRearrConfig::SKY_TILE_COUNT;
+    std::vector<std::uint64_t> occupied((bins + 63) / 64, 0);
+    for (std::size_t i = 0; i < n; ++i) {
+        const auto* row = rows.values[i];
+        std::size_t tile = 0;
+        if (!ProcessRearr::skyTileIndex(row[schema.ra_column], row[schema.dec_column], tile, error)) {
+            error = "local row " + std::to_string(i) + ": " + error;
+            ok = false;
+            break;
+        }
+        assignments[i] = static_cast<int>(tile);
+        occupied[tile / 64] |= std::uint64_t{1} << (tile % 64);
+    }
+    if (!collectiveSuccess(ok, error, "bin")) return false;
+    if (MPI_Allreduce(MPI_IN_PLACE, occupied.data(), static_cast<int>(occupied.size()),
+                      MPI_UINT64_T, MPI_BOR, comm) != MPI_SUCCESS) {
+        error = "MPI_Allreduce failed for occupied sky tiles";
+        return false;
+    }
+
+    std::vector<int> offsets(occupied.size());
+    int active = 0;
+    for (std::size_t word = 0; word < occupied.size(); ++word) {
+        offsets[word] = active;
+        active += population(occupied[word]);
+    }
+    std::vector<std::uint64_t> weights(active, 0);
+    for (int& tile : assignments) {
+        // The prefix and lower bits count exactly the active IDs below this one.
+        const std::size_t word = tile / 64;
+        const auto lower = (std::uint64_t{1} << (tile % 64)) - 1;
+        tile = offsets[word] + population(occupied[word] & lower);
+        ++weights[tile];
+    }
+    if (MPI_Reduce(root ? MPI_IN_PLACE : weights.data(), root ? weights.data() : nullptr,
+                   active, MPI_UINT64_T, MPI_SUM, 0, comm) != MPI_SUCCESS) {
+        error = "MPI_Reduce failed for sky tile weights";
+        return false;
+    }
+
+    std::vector<int> partitions(active);
+    if (root) {
+        std::uint64_t sum = 0;
+        ok = sumTileCounts(weights, sum, error);
+        if (ok && sum != total_rows) {
+            error = "process_rearr row count changed between catalog read and binning";
+            ok = false;
+        }
+        if (ok) {
+            std::vector<int> ids;
+            ids.reserve(active);
+            for (std::size_t word = 0; word < occupied.size(); ++word) {
+                if (!occupied[word]) continue;
+                for (int bit = 0; bit < 64; ++bit) {
+                    if ((occupied[word] >> bit) & 1)
+                        ids.push_back(static_cast<int>(word * 64 + bit));
+                }
+            }
+            ok = ProcessRearr::buildTilePartitions(ids, weights, partition_count, partitions, error);
+        }
+    }
+    if (!collectiveSuccess(ok, error, "partition")) return false;
+    if (MPI_Bcast(partitions.data(), active, MPI_INT, 0, comm) != MPI_SUCCESS) {
+        error = "MPI_Bcast failed for weighted sky partitions";
+        return false;
+    }
+    for (int& index : assignments) {
+        index = partitions[index];
+        if (index <= 0 || static_cast<std::size_t>(index) > partition_count) {
+            error = "row maps to an invalid weighted k-d partition";
             return false;
         }
-        const int destination = (partition - 1) % world_size;
-        if (plan.send_rows[static_cast<std::size_t>(destination)]
-            == std::numeric_limits<int>::max()) {
-            error = "one MPI destination exceeds int row-count capacity";
-            return false;
-        }
-        ++plan.send_rows[static_cast<std::size_t>(destination)];
     }
     error.clear();
     return true;
@@ -470,148 +522,112 @@ bool buildDisplacements(const std::vector<int>& counts,
 }
 
 // ==========================================
-// Function: Multiply MPI row counts and displacements by a record width
-// Method: Validate every product against int limits before generating the
-//         flattened value or metadata Alltoallv layout.
+// Function: Exchange complete rows and their partition and source keys
+// Method: Plan the final receiving ranges once. Send consecutive batches of
+//         local rows, advancing each sender's output cursor independently.
+//         Ranks with fewer rows participate with empty sends until the end.
 // ==========================================
-bool scaleTransferLayout(const std::vector<int>& row_counts,
-                         const std::vector<int>& row_displacements,
-                         std::size_t width,
-                         std::vector<int>& element_counts,
-                         std::vector<int>& element_displacements,
-                         std::string& error) {
-    if (width == 0
-        || width > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
-        error = "MPI record width must fit a positive int";
-        return false;
-    }
-    element_counts.resize(row_counts.size());
-    element_displacements.resize(row_displacements.size());
-    for (std::size_t index = 0; index < row_counts.size(); ++index) {
-        const long long count = static_cast<long long>(row_counts[index])
-                                * static_cast<long long>(width);
-        const long long displacement =
-            static_cast<long long>(row_displacements[index])
-            * static_cast<long long>(width);
-        if (count > std::numeric_limits<int>::max()
-            || displacement > std::numeric_limits<int>::max()) {
-            error = "flattened MPI transfer exceeds int count/displacement range";
-            return false;
-        }
-        element_counts[index] = static_cast<int>(count);
-        element_displacements[index] = static_cast<int>(displacement);
-    }
-    error.clear();
-    return true;
-}
-
-// ==========================================
-// Function: Complete receive counts and flattened transfer layouts
-// Method: Exchange row counts, derive displacements, then build value-width
-//         and three-field metadata layouts with collective-safe validation.
-// ==========================================
-bool completeTransferPlan(std::size_t column_count,
-                          TransferPlan& plan,
-                          std::string& error) {
-    const MPI_Comm communicator = MPIScheduler::state.communicator;
-    const std::size_t world_size = plan.send_rows.size();
-    plan.receive_rows.assign(world_size, 0);
-    if (MPI_Alltoall(plan.send_rows.data(), 1, MPI_INT,
-                     plan.receive_rows.data(), 1, MPI_INT,
-                     communicator)
-        != MPI_SUCCESS) {
-        error = "MPI_Alltoall failed for process_rearr row counts";
-        return false;
-    }
-    if (!buildDisplacements(plan.send_rows, plan.send_row_displacements,
-                            plan.total_send_rows, error)
-        || !buildDisplacements(plan.receive_rows, plan.receive_row_displacements,
-                               plan.total_receive_rows, error)
-        || !scaleTransferLayout(plan.send_rows, plan.send_row_displacements,
-                                column_count, plan.send_values,
-                                plan.send_value_displacements, error)
-        || !scaleTransferLayout(plan.receive_rows, plan.receive_row_displacements,
-                                column_count, plan.receive_values,
-                                plan.receive_value_displacements, error)
-        || !scaleTransferLayout(plan.send_rows, plan.send_row_displacements, 3,
-                                plan.send_metadata,
-                                plan.send_metadata_displacements, error)
-        || !scaleTransferLayout(plan.receive_rows, plan.receive_row_displacements, 3,
-                                plan.receive_metadata,
-                                plan.receive_metadata_displacements, error)) {
-        return false;
-    }
-    error.clear();
-    return true;
-}
-
-// ==========================================
-// Function: Pack and exchange complete rows plus partition/source metadata
-// Method: Group row-major values by destination, send doubles and three uint64
-//         metadata fields with matching Alltoallv layouts, then unpack keys.
-// ==========================================
-bool exchangeRows(const LocalRows& local_rows,
-                  const std::vector<int>& row_partitions,
+bool exchangeRows(LocalRows& local_rows,
+                  std::vector<int>& row_partitions,
                   const PipelineCatalog::RearrCatalogSchema& schema,
-                  const TransferPlan& plan,
                   ReceivedRows& received,
                   std::string& error) {
-    const int world_size = MPIScheduler::state.size;
-    const MPI_Comm communicator = MPIScheduler::state.communicator;
+    const int ranks = MPIScheduler::state.size;
+    const auto comm = MPIScheduler::state.communicator;
     const std::size_t local_count = local_rows.source_rows.size();
-    if (local_rows.values.size() != local_count * schema.all_columns
-        || local_rows.source_exposures.size() != local_count
-        || row_partitions.size() != local_count
-        || plan.total_send_rows != static_cast<int>(local_count)) {
-        error = "local buffers do not match the MPI transfer plan";
+    const std::size_t columns = schema.all_columns;
+    bool ok = local_rows.values.size() == local_count
+              && local_rows.source_exposures.size() == local_count
+              && row_partitions.size() == local_count;
+    if (!ok) error = "inconsistent buffers for catalog transfer";
+    if (!collectiveSuccess(ok, error, "transfer-input")) return false;
+    if (ranks == 1) {
+        received.values = std::move(local_rows.values);
+        received.partitions = std::move(row_partitions);
+        received.source_exposures = std::move(local_rows.source_exposures);
+        received.source_rows = std::move(local_rows.source_rows);
+        return true;
+    }
+
+    constexpr auto max_count = static_cast<std::size_t>(std::numeric_limits<int>::max());
+    RowTypes types;
+    ok = columns > 0 && columns <= max_count && local_count <= max_count
+         && types.create(static_cast<int>(columns));
+    if (!ok) error = "MPI catalog dimensions exceed the supported range or datatype creation failed";
+    if (!collectiveSuccess(ok, error, "transfer-types")) return false;
+
+    std::vector<int> send(ranks), expected(ranks), offsets;
+    for (const int partition : row_partitions) ++send[(partition - 1) % ranks];
+    int receive_count = 0;
+    ok = MPI_Alltoall(send.data(), 1, MPI_INT, expected.data(), 1, MPI_INT, comm) == MPI_SUCCESS;
+    if (!ok) error = "MPI_Alltoall failed for catalog row counts";
+    if (ok) ok = buildDisplacements(expected, offsets, receive_count, error);
+    if (!collectiveSuccess(ok, error, "transfer-plan")) return false;
+
+    double* receive_values = received.values.prepareReceive(receive_count);
+    std::vector<std::uint64_t> receive_metadata(static_cast<std::size_t>(receive_count) * 3);
+    std::vector<int> ends(ranks), take(ranks), starts(ranks), cursor(ranks);
+    for (int peer = 0; peer < ranks; ++peer) ends[peer] = offsets[peer] + expected[peer];
+
+    // Bound the numeric send buffer to 8 MiB, or one unusually wide row.
+    constexpr std::size_t budget = 8 * 1024 * 1024;
+    const std::size_t batch = std::max<std::size_t>(1, budget / sizeof(double) / columns);
+    int longest = static_cast<int>(local_count);
+    if (MPI_Allreduce(MPI_IN_PLACE, &longest, 1, MPI_INT, MPI_MAX, comm) != MPI_SUCCESS) {
+        error = "MPI_Allreduce failed for catalog length";
         return false;
     }
+    std::vector<double> send_values(std::min(local_count, batch) * columns);
+    std::vector<std::uint64_t> send_metadata(std::min(local_count, batch) * 3);
 
-    std::vector<double> send_values(local_rows.values.size());
-    std::vector<std::uint64_t> send_metadata(local_count * 3);
-    std::vector<int> cursor = plan.send_row_displacements;
-    for (std::size_t row = 0; row < local_count; ++row) {
-        const int destination = (row_partitions[row] - 1) % world_size;
-        const std::size_t packed_row = static_cast<std::size_t>(
-            cursor[static_cast<std::size_t>(destination)]++);
-        std::copy_n(local_rows.values.begin()
-                        + static_cast<std::ptrdiff_t>(row * schema.all_columns),
-                    schema.all_columns,
-                    send_values.begin()
-                        + static_cast<std::ptrdiff_t>(packed_row * schema.all_columns));
-        send_metadata[packed_row * 3] =
-            static_cast<std::uint64_t>(row_partitions[row]);
-        send_metadata[packed_row * 3 + 1] = local_rows.source_exposures[row];
-        send_metadata[packed_row * 3 + 2] = local_rows.source_rows[row];
+    for (std::size_t first = 0; first < static_cast<std::size_t>(longest); first += batch) {
+        const auto last = std::min(first + batch, local_count);
+        std::fill(send.begin(), send.end(), 0);
+        for (std::size_t row = first; row < last; ++row) {
+            ++send[(row_partitions[row] - 1) % ranks];
+        }
+        // All prefixes are bounded by the number of rows in this batch.
+        std::exclusive_scan(send.begin(), send.end(), starts.begin(), 0);
+        cursor = starts;
+        for (std::size_t row = first; row < last; ++row) {
+            const int partition = row_partitions[row];
+            const std::size_t index = cursor[(partition - 1) % ranks]++;
+            std::copy_n(local_rows.values[row], columns, send_values.data() + index * columns);
+            send_metadata[3 * index] = static_cast<std::uint64_t>(partition);
+            send_metadata[3 * index + 1] = local_rows.source_exposures[row];
+            send_metadata[3 * index + 2] = local_rows.source_rows[row];
+        }
+        local_rows.values.releaseBefore(last);
+        ok = MPI_Alltoall(send.data(), 1, MPI_INT, take.data(), 1, MPI_INT, comm) == MPI_SUCCESS;
+        for (int peer = 0; peer < ranks; ++peer) {
+            if (take[peer] < 0 || take[peer] > ends[peer] - offsets[peer]) ok = false;
+        }
+        if (!ok) error = "invalid catalog receive range";
+        if (!collectiveSuccess(ok, error, "transfer-range")) return false;
+
+        const int values_status = MPI_Alltoallv(
+            send_values.data(), send.data(), starts.data(), types.values,
+            receive_values, take.data(), offsets.data(), types.values, comm);
+        const int keys_status = MPI_Alltoallv(
+            send_metadata.data(), send.data(), starts.data(), types.keys,
+            receive_metadata.data(), take.data(), offsets.data(), types.keys, comm);
+        ok = values_status == MPI_SUCCESS && keys_status == MPI_SUCCESS;
+        if (!ok) error = "MPI_Alltoallv failed while redistributing catalog rows";
+        if (!collectiveSuccess(ok, error, "transfer-data")) return false;
+        for (int peer = 0; peer < ranks; ++peer) offsets[peer] += take[peer];
     }
-
-    received.values.resize(static_cast<std::size_t>(plan.total_receive_rows)
-                           * schema.all_columns);
-    std::vector<std::uint64_t> receive_metadata(
-        static_cast<std::size_t>(plan.total_receive_rows) * 3);
-    const int value_status =
-        MPI_Alltoallv(send_values.data(), plan.send_values.data(),
-                      plan.send_value_displacements.data(), MPI_DOUBLE,
-                      received.values.data(), plan.receive_values.data(),
-                      plan.receive_value_displacements.data(), MPI_DOUBLE,
-                      communicator);
-    const int metadata_status =
-        MPI_Alltoallv(send_metadata.data(), plan.send_metadata.data(),
-                      plan.send_metadata_displacements.data(), MPI_UINT64_T,
-                      receive_metadata.data(), plan.receive_metadata.data(),
-                      plan.receive_metadata_displacements.data(), MPI_UINT64_T,
-                      communicator);
-    if (value_status != MPI_SUCCESS || metadata_status != MPI_SUCCESS) {
-        error = "MPI_Alltoallv failed while redistributing process_rearr rows";
+    if (offsets != ends) {
+        error = "incomplete receive range after catalog exchange";
         return false;
     }
+    std::vector<std::uint64_t>().swap(local_rows.source_exposures);
+    std::vector<std::uint64_t>().swap(local_rows.source_rows);
+    std::vector<int>().swap(row_partitions);
 
-    const std::size_t receive_count =
-        static_cast<std::size_t>(plan.total_receive_rows);
     received.partitions.resize(receive_count);
     received.source_exposures.resize(receive_count);
     received.source_rows.resize(receive_count);
-    for (std::size_t row = 0; row < receive_count; ++row) {
+    for (std::size_t row = 0; row < received.partitions.size(); ++row) {
         if (receive_metadata[row * 3] == 0
             || receive_metadata[row * 3]
                    > static_cast<std::uint64_t>(std::numeric_limits<int>::max())) {
@@ -659,7 +675,7 @@ bool writeLocalPartitions(const ReceivedRows& received,
                           std::vector<double>& ra_max,
                           std::string& error) {
     const std::size_t row_count = received.partitions.size();
-    if (received.values.size() != row_count * schema.all_columns
+    if (received.values.size() != row_count || received.values.columns() != schema.all_columns
         || received.source_exposures.size() != row_count
         || received.source_rows.size() != row_count) {
         error = "received row buffers have inconsistent dimensions";
@@ -691,7 +707,7 @@ bool writeLocalPartitions(const ReceivedRows& received,
         if (indices.empty()) {
             continue;
         }
-        ProcessRearr::sortRowIndices(received.values, schema.all_columns,
+        ProcessRearr::sortRowIndices(received.values,
                                      schema.ra_column, schema.dec_column,
                                      received.source_exposures,
                                      received.source_rows, indices);
@@ -708,19 +724,22 @@ bool writeLocalPartitions(const ReceivedRows& received,
 
         const std::size_t summary_index = partition - 1;
         counts[summary_index] = static_cast<std::uint64_t>(indices.size());
+        std::string formatted;
         for (const std::size_t row : indices) {
-            for (std::size_t column = 0; column < schema.all_columns; ++column) {
-                if (column != 0) {
-                    output << ' ';
+            const double* values = received.values[row];
+            if (NumericRow::tryFormat(values, schema.all_columns,
+                                      ProcessRearrConfig::OUTPUT_PRECISION, formatted)) {
+                output << formatted;
+            } else {
+                for (std::size_t column = 0; column < schema.all_columns; ++column) {
+                    if (column != 0) output << ' ';
+                    output << values[column];
                 }
-                output << received.values[row * schema.all_columns + column];
+                output << '\n';
             }
-            output << '\n';
 
-            const double dec =
-                received.values[row * schema.all_columns + schema.dec_column];
-            const double ra =
-                received.values[row * schema.all_columns + schema.ra_column];
+            const double dec = values[schema.dec_column];
+            const double ra = values[schema.ra_column];
             dec_min[summary_index] = std::min(dec_min[summary_index], dec);
             dec_max[summary_index] = std::max(dec_max[summary_index], dec);
             ra_min[summary_index] = std::min(ra_min[summary_index], ra);
@@ -747,6 +766,7 @@ bool reduceAndWriteSummary(const PreparedInputs& prepared,
                            const std::vector<double>& local_dec_max,
                            const std::vector<double>& local_ra_min,
                            const std::vector<double>& local_ra_max,
+                           std::vector<std::string>& catalog_paths,
                            std::string& error) {
     const int rank = MPIScheduler::state.rank;
     const MPI_Comm communicator = MPIScheduler::state.communicator;
@@ -799,6 +819,8 @@ bool reduceAndWriteSummary(const PreparedInputs& prepared,
             if (global_counts[index] == 0) {
                 continue;
             }
+            catalog_paths.push_back(
+                (fs::path(prepared.output_directory) / subcatalogFilename(index + 1)).string());
             output << std::setw(6) << index + 1 << "  "
                    << std::setw(8) << global_counts[index] << "  "
                    << std::setw(9) << global_dec_min[index] << "  "
@@ -819,47 +841,21 @@ bool reduceAndWriteSummary(const PreparedInputs& prepared,
 
 
 // ==========================================
-// Function: Generate a new expo list from the rearranged output directory
-// Method: Walk the output directory recursively, skip the configured skip
-//         directory (Large_Field), collect every .cat file, and write their
-//         absolute paths as quoted lines to the caller-supplied list file path.
+// Function: Publish the current run's partition list
+// Method: Use only successfully written, nonempty partitions from the global
+//         summary. Leave stale and unrelated files in the directory untouched.
 // ==========================================
-bool generateRearrangedExpoList(const std::string& output_directory,
+bool generateRearrangedExpoList(std::vector<std::string>& catalog_paths,
                                 const std::string& list_file_path,
                                 std::string& error) {
-    const fs::path output_dir(output_directory);
     const fs::path list_path(list_file_path);
-
-    std::vector<std::string> catalog_paths;
-    const std::string skip_dir(ProcessRearrConfig::SKIP_DIRECTORY_NAME);
-
-    std::error_code walk_error;
-    for (auto iterator = fs::recursive_directory_iterator(
-             output_dir, fs::directory_options::skip_permission_denied,
-             walk_error);
-         iterator != fs::recursive_directory_iterator(); ++iterator) {
-        const fs::directory_entry& entry = *iterator;
-        if (entry.is_directory()) {
-            if (entry.path().filename() == skip_dir) {
-                iterator.disable_recursion_pending();
-            }
-            continue;
-        }
-        if (!entry.is_regular_file()) {
-            continue;
-        }
-        if (entry.path().extension()
-            == ProcessRearrConfig::SUBCAT_EXTENSION) {
-            catalog_paths.push_back(
-                fs::absolute(entry.path()).lexically_normal().string());
-        }
-    }
-    if (walk_error) {
-        error = "process_rearr failed to walk output directory: "
-                + output_directory + ": " + walk_error.message();
+    std::error_code directory_error;
+    fs::create_directories(list_path.parent_path(), directory_error);
+    if (directory_error) {
+        error = "process_rearr cannot create expo list directory: "
+                + list_path.parent_path().string() + ": " + directory_error.message();
         return false;
     }
-
     std::sort(catalog_paths.begin(), catalog_paths.end());
 
     std::ofstream output(list_path, std::ios::trunc);
@@ -869,7 +865,7 @@ bool generateRearrangedExpoList(const std::string& output_directory,
         return false;
     }
     for (const std::string& path : catalog_paths) {
-        output << '"' << path << '"' << '\n';
+        output << std::quoted(path) << '\n';
     }
     output.close();
     if (!output) {
@@ -951,7 +947,7 @@ int process_rearr(const std::string& exposure_list,
         return 1;
     }
 
-    LocalRows local_rows;
+    LocalRows local_rows(schema.all_columns);
     bool local_read_success = true;
     std::string local_read_error;
     MPIScheduler::distribute(
@@ -991,89 +987,24 @@ int process_rearr(const std::string& exposure_list,
                   << global_read_rows << std::endl;
     }
 
-    std::vector<std::uint64_t> local_tile_counts;
-    std::vector<std::size_t> row_tiles;
-    local_success = binLocalRows(local_rows, schema, local_tile_counts,
-                                 row_tiles, local_error);
-    if (!collectiveSuccess(local_success, local_error, "bin")) {
-        return 1;
-    }
-
-    std::vector<std::uint64_t> global_tile_counts(
-        ProcessRearrConfig::SKY_TILE_COUNT, 0);
-    if (MPI_Allreduce(local_tile_counts.data(), global_tile_counts.data(),
-                      static_cast<int>(ProcessRearrConfig::SKY_TILE_COUNT),
-                      MPI_UINT64_T, MPI_SUM, communicator)
-        != MPI_SUCCESS) {
-        if (rank == 0) {
-            std::cerr << "process_rearr: MPI_Allreduce failed for sky tiles"
-                      << std::endl;
-        }
-        return 1;
-    }
-    std::vector<std::uint64_t>().swap(local_tile_counts);
-
-    std::uint64_t total_rows = 0;
-    local_success = sumTileCounts(global_tile_counts, total_rows, local_error);
-    if (local_success && total_rows != global_read_rows) {
-        local_success = false;
-        local_error =
-            "process_rearr row count changed between catalog read and binning";
-    }
-    const std::size_t partition_count =
-        local_success ? ProcessRearr::partitionCount(total_rows) : 0;
-    std::vector<int> tile_partitions;
-    if (local_success) {
-        local_success = ProcessRearr::buildTilePartitions(
-            global_tile_counts, partition_count, tile_partitions, local_error);
-    }
-    if (!collectiveSuccess(local_success, local_error, "partition")) {
-        return 1;
-    }
-    std::vector<std::uint64_t>().swap(global_tile_counts);
-
-    std::vector<int> row_partitions(row_tiles.size(), 0);
-    for (std::size_t row = 0; row < row_tiles.size(); ++row) {
-        row_partitions[row] = tile_partitions[row_tiles[row]];
-        if (row_partitions[row] <= 0
-            || static_cast<std::size_t>(row_partitions[row]) > partition_count) {
-            local_success = false;
-            local_error = "row maps to an invalid weighted k-d partition";
-            break;
-        }
-    }
-    std::vector<std::size_t>().swap(row_tiles);
-    std::vector<int>().swap(tile_partitions);
-    if (!collectiveSuccess(local_success, local_error, "map")) {
-        return 1;
-    }
-
-    TransferPlan transfer_plan;
-    local_success = buildSendRowCounts(row_partitions, world_size,
-                                       transfer_plan, local_error);
-    if (!collectiveSuccess(local_success, local_error, "send-counts")) {
-        return 1;
-    }
-    local_success = completeTransferPlan(schema.all_columns, transfer_plan,
-                                         local_error);
-    if (!collectiveSuccess(local_success, local_error, "transfer-plan")) {
-        return 1;
-    }
+    const std::uint64_t total_rows = global_read_rows;
+    const std::size_t partition_count = ProcessRearr::partitionCount(total_rows);
+    std::vector<int> row_partitions;
+    local_success = assignRowPartitions(local_rows, schema, total_rows, partition_count,
+                                         row_partitions, local_error);
+    if (!collectiveSuccess(local_success, local_error, "map")) return 1;
 
     if (rank == 0) {
         std::cout << "process_rearr: redistributing rows" << std::endl;
     }
-    ReceivedRows received;
+    ReceivedRows received(schema.all_columns);
     local_success = exchangeRows(local_rows, row_partitions, schema,
-                                 transfer_plan,
                                  received, local_error);
     if (!collectiveSuccess(local_success, local_error, "redistribute")) {
         return 1;
     }
     const std::uint64_t local_missing = local_rows.missing_catalogs;
     const std::uint64_t local_malformed = local_rows.malformed_rows;
-    local_rows = LocalRows{};
-    std::vector<int>().swap(row_partitions);
 
     local_success = true;
     if (rank == 0) {
@@ -1108,9 +1039,10 @@ int process_rearr(const std::string& exposure_list,
         return 1;
     }
 
+    std::vector<std::string> catalog_paths;
     local_success = reduceAndWriteSummary(
         prepared, local_summary_counts, local_dec_min, local_dec_max,
-        local_ra_min, local_ra_max, local_error);
+        local_ra_min, local_ra_max, catalog_paths, local_error);
     if (!collectiveSuccess(local_success, local_error, "summary")) {
         return 1;
     }
@@ -1146,7 +1078,7 @@ int process_rearr(const std::string& exposure_list,
             fs::absolute(list_dir
                          / runtime_config.process.rearranged_expo_list_filename)
                 .lexically_normal().string();
-        if (!generateRearrangedExpoList(prepared.output_directory,
+        if (!generateRearrangedExpoList(catalog_paths,
                                         rearranged_list_path,
                                         local_error)) {
             local_success = false;

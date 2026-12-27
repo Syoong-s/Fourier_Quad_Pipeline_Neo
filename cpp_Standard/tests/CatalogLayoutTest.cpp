@@ -1,11 +1,15 @@
 #include "CatalogLayout.hpp"
 #include "LensingConfig.hpp"
+#include "general/NumericRow.hpp"
 #include "process_fd/FDMagnitudeSelector.hpp"
 #include "process_fd/ShearCatalogReader.hpp"
 #include "process_main/ExternalCatalogReader.hpp"
 #include "process_rearr/CatalogRearranger.hpp"
 
 #include <cstdio>
+#include <cstring>
+#include <iomanip>
+#include <limits>
 #include <cmath>
 #include <fstream>
 #include <iostream>
@@ -233,6 +237,14 @@ void testReorderedProjection(int& failures) {
                && std::fabs(record.ra - 123.25) < 1.0e-12
                && std::fabs(record.dec + 45.5) < 1.0e-12,
            "reader should assign reordered ZP/RA/Dec values correctly", failures);
+    expect(ExternalCatalogReader::parseRecord("\t+0.75 0x1.edp6 -45.5\r trailing", record)
+               && record.zp == 0.75 && record.ra == 123.25 && record.dec == -45.5,
+           "valid alternate syntax or unselected text lost", failures);
+    for (const char* invalid : {"1 20", "1 20 -3x", "1 -inf 2", "1 3 NaN", "1e-350 10 20"}) {
+        expect(!ExternalCatalogReader::parseRecord(invalid, record)
+                   && record.zp == 0.75 && record.ra == 123.25 && record.dec == -45.5,
+               "invalid external row replaced a prior record", failures);
+    }
 }
 
 // ==========================================
@@ -476,6 +488,40 @@ void testRearrRowWidth(int& failures) {
     }
 }
 
+// ==========================================
+// Function: Compare buffered decimal I/O to the original catalog parsers
+// Method: Check precision boundaries, signed zero, exponents, bad widths and
+//         malformed values. Older standard libraries take the stream path.
+// ==========================================
+void testDecimalIO(int& failures) {
+    const std::vector<double> values = {0.0, -0.0, 0.000099999999998, 0.0001,
+        -1.0000000005, 1234567890.5, 1e-100, 1e100, 1e200, 0.99999999994};
+    std::string text;
+    if (NumericRow::tryFormat(values.data(), values.size(), 10, text)) {
+        std::ostringstream stream;
+        stream << std::setprecision(10);
+        for (std::size_t i = 0; i < values.size(); ++i) stream << (i ? " " : "") << values[i];
+        expect(text == stream.str() + "\n", "decimal output differs", failures);
+        std::vector<double> legacy, parsed;
+        std::string error;
+        expect(ProcessRearr::parseCatalogRow(text, values.size(), legacy, error)
+                   && NumericRow::tryDecimal(text, values.size(), parsed)
+                   && std::memcmp(parsed.data(), legacy.data(), values.size()*sizeof(double)) == 0,
+               "decimal input differs from rearrangement parser", failures);
+    }
+    std::vector<float> row, legacy;
+    const std::string floats = "\t-0.00  6.99999990e-3  0.10000000149\r\n";
+    if (NumericRow::tryDecimal(floats, 3, row, 1.0e30f)) {
+        expect(ShearCatalogReader::parseCatalogRow(floats, 3, legacy)
+                   && std::memcmp(row.data(), legacy.data(), row.size()*sizeof(float)) == 0,
+               "decimal input differs from FD parser", failures);
+    }
+    for (const char* bad : {"", "1", "1 2 3", "1\t2x", "1e 2", "NaN 2", "0 inf",
+                            "1-2", "1e31 1", "1e-150 1", "0x1.8p2 5"}) {
+        expect(!NumericRow::tryDecimal(bad, 2, row, 1.0e30f), "bad decimal accepted", failures);
+    }
+}
+
 }  // namespace
 
 // ==========================================
@@ -500,6 +546,7 @@ int main() {
     testFdMagnitudeSelection(failures);
     testSelectedMagnitudeReader(failures);
     testFdRowWidth(failures);
+    testDecimalIO(failures);
     testRearrRowWidth(failures);
 
     if (failures != 0) {

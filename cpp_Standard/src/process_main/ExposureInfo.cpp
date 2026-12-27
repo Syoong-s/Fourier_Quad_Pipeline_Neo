@@ -72,11 +72,8 @@ void getExpoInfo(const std::vector<std::string>& imageFiles, int nchip, const st
         double cD[2][2] = {{0.0, 0.0}, {0.0, 0.0}};
         double cRVAL[2] = {0.0, 0.0};
         double PU[2][LensingConfig::npd] = {{0.0}, {0.0}};
-        int ierror = 0;
-
-        Astrometry::readAstrometryPara(
-            fastro, ccdnum, cRPIX, cD, cRVAL, PU, LensingConfig::npd, ierror);
-        if (ierror != 0) {
+        if (Astrometry::readAstrometryPara(fastro, ccdnum, cRPIX, cD, cRVAL, PU,
+                                           LensingConfig::npd) != Astrometry::HeaderStatus::Valid) {
             MPIFailure::abortWorld(
                 "read exposure astrometry",
                 fastro + " ccdnum=" + std::to_string(ccdnum));

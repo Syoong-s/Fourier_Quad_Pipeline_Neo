@@ -23,6 +23,9 @@ namespace PSFModel {
     }
 
     struct PcaCacheState {
+        // Physical CCDNUM minus one maps to a compact model slot, or -1
+        // when the detector uses the local polynomial alone.
+        std::vector<int> detector_slots;
         std::vector<double> components;
         std::vector<double> mean_psf;
         std::vector<float> poly_coefs;
@@ -33,9 +36,10 @@ namespace PSFModel {
         // Method: Clear every aligned array and reset the load marker together.
         // ==========================================
         void clear() {
-            components.clear();
-            mean_psf.clear();
-            poly_coefs.clear();
+            std::vector<int>().swap(detector_slots);
+            std::vector<double>().swap(components);
+            std::vector<double>().swap(mean_psf);
+            std::vector<float>().swap(poly_coefs);
             data_loaded = false;
         }
     };
@@ -65,17 +69,46 @@ namespace PSFModel {
                               double& dmax, int stride);
     void getPowerAll(int nx, int ny, const std::vector<float>& power, std::array<double, 2>& e, double& size, float thresh_ratio);
 
-    // Helpers to access global components flat layout
+    // ==========================================
+    // Function: Share the existing detector exclusions between PCA passes
+    // Method: Use physical CCD identifiers consistently on writer and reader.
+    // ==========================================
+    inline bool skipPcaDetector(int ccd) {
+        return ccd == 2 || ccd == 61;
+    }
+
+    // ==========================================
+    // Function: Identify the spatial block in a PCA coefficient file
+    // Method: Preserve single-digit suffixes and delimit longer block indices.
+    // ==========================================
+    inline std::string pcaBlockSuffix(int bx, int by) {
+        return std::to_string(bx) + (LensingConfig::nblocks > 9 ? "_" : "") + std::to_string(by);
+    }
+
+    // ==========================================
+    // Function: Address a component in the flat PCA cache
+    // Method: Promote the first index before multiplying the runtime extents.
+    // ==========================================
     inline size_t getCompIndex(int ccd_idx, int k_idx, int j_idx) {
-        return (ccd_idx * LensingConfig::nsns + k_idx) * LensingConfig::n_pcs + j_idx;
+        return (static_cast<size_t>(ccd_idx) * LensingConfig::nsns + k_idx) * LensingConfig::n_pcs + j_idx;
     }
 
+    // ==========================================
+    // Function: Address a mean image pixel in the flat PCA cache
+    // Method: Use one complete stamp per physical detector.
+    // ==========================================
     inline size_t getMeanIndex(int ccd_idx, int k_idx) {
-        return ccd_idx * LensingConfig::nsns + k_idx;
+        return static_cast<size_t>(ccd_idx) * LensingConfig::nsns + k_idx;
     }
 
+    // ==========================================
+    // Function: Address a spatial coefficient in the flat PCA cache
+    // Method: Match the configured block grid and the mode-major disk order.
+    // ==========================================
     inline size_t getPolyIndex(int ccd_idx, int bx_idx, int by_idx, int u_idx, int j_idx) {
-        return (((ccd_idx * 2 + bx_idx) * 2 + by_idx) * LensingConfig::n_pcs + u_idx) * LensingConfig::npp6th + j_idx;
+        constexpr size_t side = LensingConfig::nblocks;
+        const auto block = (static_cast<size_t>(ccd_idx) * side + bx_idx) * side + by_idx;
+        return (block * LensingConfig::n_pcs + u_idx) * LensingConfig::npp6th + j_idx;
     }
 }
 

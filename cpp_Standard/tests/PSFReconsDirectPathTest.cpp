@@ -81,16 +81,11 @@ void writeLocalCoefficients(const std::filesystem::path& root,
 
 // ==========================================
 // Function: Initialize a PCA cache that requests polynomial-only fallback
-// Method: Allocate the physical CCD range and mark every first component invalid.
+// Method: Flag every physical detector as polynomial-only without allocating pixel arrays.
 // ==========================================
 void initializeFallbackPcaCache(int nmax_chip) {
-    PSFModel::pca_cache.components.assign(
-        static_cast<std::size_t>(nmax_chip)
-            * static_cast<std::size_t>(LensingConfig::nsns)
-            * static_cast<std::size_t>(LensingConfig::n_pcs),
-        -1.0e30);
-    PSFModel::pca_cache.mean_psf.clear();
-    PSFModel::pca_cache.poly_coefs.clear();
+    PSFModel::pca_cache.clear();
+    PSFModel::pca_cache.detector_slots.assign(nmax_chip, -1);
     PSFModel::pca_cache.data_loaded = true;
 }
 

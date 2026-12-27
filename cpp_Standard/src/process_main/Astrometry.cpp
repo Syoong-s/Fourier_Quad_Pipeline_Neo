@@ -1,6 +1,7 @@
 #include "process_main/Astrometry.hpp"
 #include "process_main/ProcessMainState.hpp"
 #include "process_main/OutputFile.hpp"
+#include "process_main/MPIFailure.hpp"
 #include "general/OutputLayout.hpp"
 #include "LensingConfig.hpp"
 #include "RuntimeConfig.hpp"
@@ -15,6 +16,7 @@
 #include <algorithm>
 #include <iomanip>
 #include <limits>
+#include <stdexcept>
 #include <utility>
 
 // Global/extern variables representing exposure filenames list (defined in main.cpp)
@@ -23,6 +25,66 @@ namespace Astrometry {
 
     namespace {
         constexpr std::size_t initial_astrometry_rows = 500;
+
+        // ==========================================
+        // Structure: Identify one term in the astrometric polynomial
+        // Method: Keep both exponents so forward and derivative evaluations share the basis.
+        // ==========================================
+        struct Exponents { int x, y; };
+
+        // ==========================================
+        // Function: Enumerate the PU basis in its serialized order
+        // Method: Start at degree two and descend in the first exponent.
+        //         The second coordinate uses the same terms with axes swapped.
+        // ==========================================
+        constexpr auto makePUTerms() {
+            std::array<Exponents, LensingConfig::npd> terms{};
+            int index = 0;
+            for (int order = 2; index < LensingConfig::npd; ++order) {
+                for (int y = 0; y <= order && index < LensingConfig::npd; ++y) {
+                    terms[index++] = {order - y, y};
+                }
+            }
+            return terms;
+        }
+        constexpr auto puTerms = makePUTerms();
+        constexpr int maxDegree = puTerms.empty() ? 1 : puTerms.back().x + puTerms.back().y;
+
+        // ==========================================
+        // Structure: Hold the powers at one point on the tangent plane
+        // Method: Size each axis for the highest degree in the configured basis.
+        // ==========================================
+        struct Powers {
+            double x[maxDegree + 1], y[maxDegree + 1];
+
+            // ==========================================
+            // Function: Reuse identical powers within one projection or derivative
+            // Method: Keep std::pow and the original product order. A recurrence
+            //         can change the last bit of a projection at a pixel boundary.
+            // ==========================================
+            Powers(double xi, double eta, int count) {
+                if (count < 0 || count > LensingConfig::npd) {
+                    throw std::invalid_argument("PU coefficient count exceeds the configured basis");
+                }
+                x[0] = y[0] = 1.0;
+                x[1] = xi;
+                y[1] = eta;
+                const int degree = count ? puTerms[count - 1].x + puTerms[count - 1].y : 1;
+                for (int k = 2; k <= degree; ++k) {
+                    x[k] = std::pow(xi, k);
+                    y[k] = std::pow(eta, k);
+                }
+            }
+        };
+
+        // ==========================================
+        // Function: Check that the chip linear transform can be inverted
+        // Method: Use the same determinant as the sky-to-pixel transform.
+        // ==========================================
+        bool invertibleCD(double a, double b, double c, double d) {
+            const double det = a * d - b * c;
+            return std::isfinite(det) && det != 0.0 && std::isfinite(1.0 / det);
+        }
     }
 
     // ==========================================
@@ -78,6 +140,11 @@ namespace Astrometry {
         eta = y / const1;
     }
 
+    // ==========================================
+    // Function: Evaluate PU distortion in either direction
+    // Method: Preserve three forward iterations and the original sequential
+    //         inverse updates. Share each power across both coordinates.
+    // ==========================================
     void mappingPU(double& xx, double& yy, double& xi, double& eta, int npd,
                    const double PU[2][LensingConfig::npd], int direc) {
         if (direc == 1) {
@@ -86,22 +153,11 @@ namespace Astrometry {
             for (int i = 0; i < 3; ++i) {
                 double dxi = 0.0;
                 double deta = 0.0;
-                int px = 0;
-                int py = 1;
-                int order = 1;
-                int n = 0;
-                while (n < npd) {
-                    if (py == order) {
-                        order++;
-                        px = order;
-                        py = 0;
-                    } else {
-                        px--;
-                        py++;
-                    }
-                    n++;
-                    dxi += PU[0][n - 1] * std::pow(xi, px) * std::pow(eta, py);
-                    deta += PU[1][n - 1] * std::pow(eta, px) * std::pow(xi, py);
+                const Powers p(xi, eta, npd);
+                for (int n = 0; n < npd; ++n) {
+                    const auto [px, py] = puTerms[n];
+                    dxi += PU[0][n] * p.x[px] * p.y[py];
+                    deta += PU[1][n] * p.y[px] * p.x[py];
                 }
                 xi = xx + dxi;
                 eta = yy + deta;
@@ -109,22 +165,11 @@ namespace Astrometry {
         } else {
             xx = xi;
             yy = eta;
-            int px = 0;
-            int py = 1;
-            int order = 1;
-            int n = 0;
-            while (n < npd) {
-                if (py == order) {
-                    order++;
-                    px = order;
-                    py = 0;
-                } else {
-                    px--;
-                    py++;
-                }
-                n++;
-                xx -= PU[0][n - 1] * std::pow(xi, px) * std::pow(eta, py);
-                yy -= PU[1][n - 1] * std::pow(eta, px) * std::pow(xi, py);
+            const Powers p(xi, eta, npd);
+            for (int n = 0; n < npd; ++n) {
+                const auto [px, py] = puTerms[n];
+                xx -= PU[0][n] * p.x[px] * p.y[py];
+                yy -= PU[1][n] * p.y[px] * p.x[py];
             }
         }
     }
@@ -394,26 +439,13 @@ namespace Astrometry {
         double dxx_deta = 0.0;
         double dyy_dxi = 0.0;
 
-        int px = 0;
-        int py = 1;
-        int order = 1;
-        int n = 0;
-        while (n < npd) {
-            if (py == order) {
-                order++;
-                px = order;
-                py = 0;
-            } else {
-                px--;
-                py++;
-            }
-            n++;
-
-            // Crucial Pitfalls Guard: guard terms when px or py are 0 to prevent std::pow error
-            double term1 = (px > 0) ? PU[0][n - 1] * px * std::pow(xi, px - 1) * std::pow(eta, py) : 0.0;
-            double term2 = (py > 0) ? PU[0][n - 1] * std::pow(xi, px) * py * std::pow(eta, py - 1) : 0.0;
-            double term3 = (px > 0) ? PU[1][n - 1] * px * std::pow(eta, px - 1) * std::pow(xi, py) : 0.0;
-            double term4 = (py > 0) ? PU[1][n - 1] * std::pow(eta, px) * py * std::pow(xi, py - 1) : 0.0;
+        const Powers p(xi, eta, npd);
+        for (int n = 0; n < npd; ++n) {
+            const auto [px, py] = puTerms[n];
+            const double term1 = px ? PU[0][n] * px * p.x[px - 1] * p.y[py] : 0.0;
+            const double term2 = py ? PU[0][n] * p.x[px] * py * p.y[py - 1] : 0.0;
+            const double term3 = px ? PU[1][n] * px * p.y[px - 1] * p.x[py] : 0.0;
+            const double term4 = py ? PU[1][n] * p.y[px] * py * p.x[py - 1] : 0.0;
 
             dxx_dxi -= term1;
             dxx_deta -= term2;
@@ -493,20 +525,11 @@ namespace Astrometry {
         dra = ra2 - ra1;
 
         if (dra > 180.0) {
-            std::vector<double> tmp(n);
-            for (int i = 0; i < n; ++i) {
-                if (a[i] < 180.0) {
-                    tmp[i] = a[i] + 360.0;
-                } else {
-                    tmp[i] = a[i];
-                }
-            }
-
-            ra1 = tmp[0];
-            ra2 = tmp[0];
-            for (int i = 0; i < n; ++i) {
-                ra1 = std::min(ra1, tmp[i]);
-                ra2 = std::max(ra2, tmp[i]);
+            ra1 = ra2 = a[0] < 180.0 ? a[0] + 360.0 : a[0];
+            for (int i = 1; i < n; ++i) {
+                const double unwrapped = a[i] < 180.0 ? a[i] + 360.0 : a[i];
+                ra1 = std::min(ra1, unwrapped);
+                ra2 = std::max(ra2, unwrapped);
             }
 
             dra = ra2 - ra1;
@@ -1350,21 +1373,10 @@ namespace Astrometry {
                 double xi_val = 0.0, eta_val = 0.0;
                 raDecToXiEta(ra[k][i], dec[k][i], xi_val, eta_val, cRVAL[0], cRVAL[1]);
 
-                int px = 0;
-                int py = 1;
-                int order = 1;
-                int nn = 0;
-                while (nn < npd) {
-                    if (py == order) {
-                        order++;
-                        px = order;
-                        py = 0;
-                    } else {
-                        px--;
-                        py++;
-                    }
-                    nn++;
-                    design(row, nn - 1) = std::pow(xi_val, px) * std::pow(eta_val, py);
+                const Powers p(xi_val, eta_val, npd);
+                for (int nn = 0; nn < npd; ++nn) {
+                    const auto [px, py] = puTerms[nn];
+                    design(row, nn) = p.x[px] * p.y[py];
                 }
 
                 int j = npd + ic * 3;
@@ -1403,27 +1415,15 @@ namespace Astrometry {
         std::vector<std::array<double, 2>> fitted_crpix = cRPIX;
         std::vector<std::array<std::array<double, 2>, 2>> fitted_cd = cD;
 
-        // Unpack PU into temporary storage so a later chip failure cannot expose partial results.
-        int px = 0;
-        int py = 1;
-        int order = 1;
-        int nn = 0;
-        while (nn < npd) {
-            if (py == order) {
-                order++;
-                px = order;
-                py = 0;
-            } else {
-                px--;
-                py++;
-            }
-            nn++;
-            const int eta_index = nn - 1 + order - py * 2;
+        // Reflect each degree's coefficient order for the eta axis.
+        for (int nn = 0; nn < npd; ++nn) {
+            const auto [px, py] = puTerms[nn];
+            const int eta_index = nn + px - py;
             if (eta_index < 0 || eta_index >= npd) {
                 return LinearSolve::SolveStatus::FailedSolver;
             }
-            fitted_pu[nn - 1][0] = vec1(nn - 1);
-            fitted_pu[nn - 1][1] = vec2(eta_index);
+            fitted_pu[nn][0] = vec1(nn);
+            fitted_pu[nn][1] = vec2(eta_index);
         }
 
         // Unpack chip-specific cD and cRPIX into temporary storage.
@@ -1483,15 +1483,8 @@ namespace Astrometry {
             if (valid[ic] == 0) continue;
 
             int n_stars = n[ic];
-            std::vector<double> a_stars(n_stars);
-            std::vector<double> d_stars(n_stars);
-            for (int i = 0; i < n_stars; ++i) {
-                a_stars[i] = ra[ic][i];
-                d_stars[i] = dec[ic][i];
-            }
-
             double ra_c = 0.0, dra = 0.0, dec_c = 0.0, ddec = 0.0;
-            getRaDecBound(n_stars, a_stars, d_stars, ra_c, dra, dec_c, ddec);
+            getRaDecBound(n_stars, ra[ic], dec[ic], ra_c, dra, dec_c, ddec);
 
             double crp[2] = {cRPIX[ic][0], cRPIX[ic][1]};
             double cdd[2][2] = {{cD[ic][0][0], cD[ic][0][1]}, {cD[ic][1][0], cD[ic][1][1]}};
@@ -1514,43 +1507,43 @@ namespace Astrometry {
 
     // ==========================================
     // Function: Read one physical CCDNUM row from an exposure astrometry header
-    // Method: Read the shared projection block once, then scan keyed chip rows so file order
-    //         has no semantic meaning.
+    // Method: Distinguish a recorded scientific rejection from an unreadable
+    //         solution, including an absent or truncated keyed row.
     // ==========================================
-    void readAstrometryPara(const std::string& filename, int ccdnum,
-                            double cRPIX[2], double cD[2][2], double cRVAL[2],
-                            double PU[2][LensingConfig::npd], int npd, int& procError) {
-        if (procError == 1) return;
-
+    HeaderStatus readAstrometryPara(const std::string& filename, int ccdnum,
+                                    double cRPIX[2], double cD[2][2], double cRVAL[2],
+                                    double PU[2][LensingConfig::npd], int npd) {
         std::ifstream ifs(filename);
-        if (!ifs) {
-            procError = 1;
-            return;
+        std::string line;
+        std::istringstream row;
+        // A truncated coefficient or CCD row must never consume the next key.
+        const auto readRow = [&](auto&... values) {
+            if (!std::getline(ifs, line)) return false;
+            row.clear();
+            row.str(line);
+            return static_cast<bool>((row >> ... >> values)) && (row >> std::ws).eof();
+        };
+        if (npd < 0 || npd > LensingConfig::npd || !readRow(cRVAL[0], cRVAL[1])
+            || !std::isfinite(cRVAL[0]) || !std::isfinite(cRVAL[1])) {
+            return HeaderStatus::Unavailable;
         }
-
-        if (!(ifs >> cRVAL[0] >> cRVAL[1])) {
-            procError = 1;
-            return;
-        }
-
         for (int i = 0; i < npd; ++i) {
-            if (!(ifs >> PU[0][i] >> PU[1][i])) {
-                procError = 1;
-                return;
-            }
+            if (!readRow(PU[0][i], PU[1][i]) || !std::isfinite(PU[0][i])
+                || !std::isfinite(PU[1][i])) return HeaderStatus::Unavailable;
         }
-
         int row_ccdnum = 0;
         int valid = 0;
-        while (ifs >> row_ccdnum >> valid
-                   >> cRPIX[0] >> cRPIX[1]
-                   >> cD[0][0] >> cD[0][1] >> cD[1][0] >> cD[1][1]) {
-            if (row_ccdnum == ccdnum) {
-                if (valid == 0) procError = 1;
-                return;
+        while (readRow(row_ccdnum, valid, cRPIX[0], cRPIX[1],
+                       cD[0][0], cD[0][1], cD[1][0], cD[1][1])) {
+            if (row_ccdnum != ccdnum) continue;
+            if (valid == 0) return HeaderStatus::Rejected;
+            if (valid != 1 || !std::isfinite(cRPIX[0]) || !std::isfinite(cRPIX[1])
+                || !invertibleCD(cD[0][0], cD[0][1], cD[1][0], cD[1][1])) {
+                return HeaderStatus::Unavailable;
             }
+            return HeaderStatus::Valid;
         }
-        procError = 1;
+        return HeaderStatus::Unavailable;
     }
 
     // ==========================================
@@ -1583,10 +1576,10 @@ namespace Astrometry {
                 || !std::isfinite(cRPIX2[slot][0]) || !std::isfinite(cRPIX2[slot][1])
                 || !std::isfinite(chip_cRVAL2[slot][0])
                 || !std::isfinite(chip_cRVAL2[slot][1])
-                || !std::isfinite(cD2[slot][0][0]) || !std::isfinite(cD2[slot][0][1])
-                || !std::isfinite(cD2[slot][1][0]) || !std::isfinite(cD2[slot][1][1])) {
-                std::cout << "Error： astro.dat error" << std::endl;
-                std::cerr << "Warning: cannot read trivial astro file: " << filename << std::endl;
+                || !invertibleCD(cD2[slot][0][0], cD2[slot][0][1],
+                                 cD2[slot][1][0], cD2[slot][1][1])) {
+                std::cerr << "Warning: missing or invalid trivial WCS: " << filename
+                          << " ccdnum=" << ccdnums[slot] << std::endl;
                 continue;
             }
             valid[slot] = 1;
@@ -1842,8 +1835,16 @@ namespace Astrometry {
                 nss, nchip, ra2, dec2, x2, y2, cRPIX2, cD2, cRVAL2,
                 PU, LensingConfig::npd, valid, &fit_diagnostics);
             if (fit_status == LinearSolve::SolveStatus::Normal) {
+                const auto fitted = valid;
                 checkAstrometryGlobal(nss, nchip, ra2, dec2, x2, y2,
                                       cRPIX2, cD2, cRVAL2, PU, LensingConfig::npd, valid);
+                for (int slot = 0; slot < nchip; ++slot) {
+                    if (fitted[slot] && !valid[slot]) {
+                        std::cerr << "Stage 2 astrometric reprojection outside matched sky bounds"
+                                  << " exposure=" << prefix_expo << " ccdnum=" << ccdnums[slot]
+                                  << " matched=" << nss[slot] << " action=MARK_CHIP_INVALID\n";
+                    }
+                }
             } else {
                 LinearSolve::reportFailure(
                     "Astrometry::measureAstrometryGlobal", fit_status,
@@ -1904,13 +1905,15 @@ namespace Astrometry {
         double PU[2][LensingConfig::npd];
 
         for (int ichip = 1; ichip <= nchip; ++ichip) {
-            int proc_error = 0;
             std::string head_filename = dirOutput + "/astrometry/Head/" + prefix_expo + ".head";
             const int ccdnum = UniversalUtils::getChipId(imageFiles[ichip - 1]);
-            readAstrometryPara(
-                head_filename, ccdnum, cRPIX, cD, cRVAL, PU, LensingConfig::npd, proc_error);
-
-            if (proc_error == 0) {
+            const auto status = readAstrometryPara(head_filename, ccdnum, cRPIX, cD, cRVAL, PU,
+                                                   LensingConfig::npd);
+            if (status == HeaderStatus::Unavailable) {
+                MPIFailure::abortWorld("read fitted astrometry",
+                                       head_filename + " ccdnum=" + std::to_string(ccdnum));
+            }
+            if (status == HeaderStatus::Valid) {
                 std::string prefix = UniversalUtils::getPrefix(imageFiles[ichip - 1]);
                 std::string norm_filename = OutputLayout::chipPath(
                     dirOutput, "stamps/Norm", prefix, "_norm.fits");
